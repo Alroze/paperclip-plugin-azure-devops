@@ -73,3 +73,6 @@ export function fromWorker(raw: unknown): AdoConnection[] | null {
   if (!Array.isArray(raw)) return null;
   return raw.map((x) => { const c = rec(x); const role = c.botRole; return { id: String(c.id), name: String(c.name ?? 'Azure DevOps'), methodKey: String(c.methodKey ?? ''), botRole: role === 'author' || role === 'reviewer' ? role : null, ownership: String(c.ownership ?? ''), companyOwned: c.ownership === 'company' && c.enabled !== false, health: String(c.health ?? 'unknown'), message: null }; });
 }
+
+/** The Connections page next to this settings page (…/company/settings/azure-devops becomes …/company/settings/connections). */
+export const connectionsHref = (): string => (typeof window !== 'undefined' ? window.location.pathname.replace(/\/[^/]*\/?$/, '/connections') : '/company/settings/connections');

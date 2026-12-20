@@ -2830,7 +2830,8 @@
       ],
       "featured": false,
       "branding": {
-        "logoUrl": "/brands/apps/api-key-generic.svg"
+        "logoUrl": "https://cdn.simpleicons.org/azuredevops/0078D7",
+        "darkLogoUrl": "https://cdn.simpleicons.org/azuredevops/4DA3FF"
       },
       "urlPatterns": [
         "https://dev.azure.com/*",

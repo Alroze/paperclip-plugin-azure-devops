@@ -4,10 +4,11 @@ import { usePluginAction } from '@paperclipai/plugin-sdk/ui';
 import { Banner, Btn, Chip } from './kit.tsx';
 import { call, type AgentMeta, type SecretMeta } from './api.ts';
 import { computeSteps, matchSecrets, progress, randomSecret, suggestRoles, type Role, type StepStatus } from './setup.ts';
+import { connectionsHref, type AdoConnection } from './connections.ts';
 import { applyGitPath, applyToolProfiles, chipsEnabled, enableChips, ensureSecret, gitPathApplied, toolAccessApplied } from './setupApi.ts';
 
 type Cfg = Record<string, any>;
-interface Props { companyId: string; cfg: Cfg; setCfg: (patch: Cfg) => void; getCfg: () => Cfg; save: (c: Cfg) => Promise<void>; secrets: SecretMeta[]; reloadSecrets: () => Promise<SecretMeta[]>; agents: AgentMeta[]; overview: any; refresh: () => void }
+interface Props { connections: AdoConnection[]; companyId: string; cfg: Cfg; setCfg: (patch: Cfg) => void; getCfg: () => Cfg; save: (c: Cfg) => Promise<void>; secrets: SecretMeta[]; reloadSecrets: () => Promise<SecretMeta[]>; agents: AgentMeta[]; overview: any; refresh: () => void }
 
 /** Bridge errors arrive as plain objects; say what is wrong in words a person can act on. */
 export function friendly(e: unknown): string {
@@ -23,7 +24,7 @@ const TONE: Record<StepStatus, string> = { done: 'success', warn: 'danger', todo
 const ref = (secretId: string) => ({ type: 'secret_ref', secretId });
 const ADO = (org: string) => `https://dev.azure.com/${org}`;
 
-export function Wizard({ companyId, cfg, setCfg, getCfg, save, secrets, reloadSecrets, agents, overview, refresh }: Props) {
+export function Wizard({ connections, companyId, cfg, setCfg, getCfg, save, secrets, reloadSecrets, agents, overview, refresh }: Props) {
   const detect = usePluginAction('detect-org');
   const discover = usePluginAction('discover');
   const test = usePluginAction('test-connection');
@@ -52,7 +53,14 @@ export function Wizard({ companyId, cfg, setCfg, getCfg, save, secrets, reloadSe
   const tools = overview?.tools ?? [];
   const orgName: string = cfg.organization?.name ?? '';
   const ids = cfg.identities ?? {};
-  const identitiesConfigured = ['author', 'reviewer'].every((r) => { const i = ids[r]; return i && (i.kind === 'pat' ? i.patRef : i.tenantId && i.clientSecretRef && (i.clientIdRef || i.clientId)); });
+  const settingsIdentities = ['author', 'reviewer'].every((r) => { const i = ids[r]; return i && (i.kind === 'pat' ? i.patRef : i.tenantId && i.clientSecretRef && (i.clientIdRef || i.clientId)); });
+  // Connections page first: a company-owned connection per bot role, chosen for background work, replaces the identities stored in plugin settings.
+  const connFor = (role: 'author' | 'reviewer') => connections.filter((c) => c.companyOwned && c.botRole === role);
+  const chosenFor = (role: 'author' | 'reviewer'): string | undefined => cfg.background?.[role]?.connectionId;
+  const connectionsReady = (['author', 'reviewer'] as const).every((r) => connFor(r).length > 0);
+  const connectionsChosen = (['author', 'reviewer'] as const).every((r) => !!chosenFor(r));
+  const anyConnection = connections.some((c) => c.companyOwned);
+  const identitiesConfigured = settingsIdentities || connectionsChosen;
   const conns: any[] = overview?.identities ?? [];
   const identitiesOk = conns.length === 2 && conns.every((c) => c.lastOkAt && !c.lastErrorCode);
   const permissionReport = useMemo(() => {
@@ -74,7 +82,7 @@ export function Wizard({ companyId, cfg, setCfg, getCfg, save, secrets, reloadSe
   useEffect(() => { if (overview?.configured) toolAccessApplied(call, companyId, rolesObj, scope).then(setToolsApplied).catch(() => setToolsApplied(null)); else setToolsApplied(false); }, [companyId, rolesObj, overview?.configured, scope]);
 
   const steps = computeSteps({
-    orgName, tenantId: ids.author?.tenantId || (ids.author?.kind === 'pat' || credMode === 'pat' ? 'pat' : ''), identitiesConfigured: !!identitiesConfigured, identitiesOk, identityError: conns.find((c) => c.lastErrorCode)?.lastErrorCode,
+    orgName, tenantId: connectionsChosen ? 'connections' : ids.author?.tenantId || (ids.author?.kind === 'pat' || credMode === 'pat' ? 'pat' : ''), identitiesConfigured: !!identitiesConfigured, identitiesOk, identityError: conns.find((c) => c.lastErrorCode)?.lastErrorCode,
     projects: (cfg.projects ?? []).length, authors: rolesObj.author.length, reviewers: rolesObj.reviewer.length, roleOverlap: rolesObj.author.some((a) => rolesObj.reviewer.includes(a)),
     toolsApplied, chipsOn, permissionReport, webhookConfigured: !!(cfg.webhook?.hookTokenRef && cfg.webhook?.basicAuthPasswordRef),
     git: (cfg.projects ?? []).length === 0 ? undefined : git ? { installed: git.installed, missingProjects: git.missingProjects ?? [], pathApplied: gitPath, lastIssuedAt: git.lastIssued?.at ?? null } : null,
@@ -90,7 +98,7 @@ export function Wizard({ companyId, cfg, setCfg, getCfg, save, secrets, reloadSe
     const r = (await detect({ input: orgInput || orgName })) as { org: string; hostForm: string; tenantId: string | null; note?: string };
     const manual = tenantInput.trim();
     const tenant = r.tenantId ?? (/^[0-9a-fA-F-]{36}$/.test(manual) ? manual : null);
-    if (!tenant && (credMode === 'pat' || ids.author?.kind === 'pat')) { const c0 = getCfg(); const n0 = { ...c0, organization: { name: r.org, hostForm: r.hostForm } }; setCfg(n0); await save(n0); return `Found ${r.org}. Personal access tokens do not need a tenant.`; }
+    if (!tenant && (credMode === 'pat' || ids.author?.kind === 'pat' || connectionsReady || connectionsChosen)) { const c0 = getCfg(); const n0 = { ...c0, organization: { name: r.org, hostForm: r.hostForm } }; setCfg(n0); await save(n0); return `Found ${r.org}. Personal access tokens do not need a tenant.`; }
     if (!tenant) throw new Error(`${r.note ?? 'Could not read the Entra tenant from Azure DevOps.'} Type the Directory (tenant) ID from the Entra portal in the box below and try again.`);
     const c = getCfg();
     const next = { ...c, organization: { name: r.org, hostForm: r.hostForm }, identities: { author: { kind: 'entra', ...(c.identities?.author ?? {}), tenantId: tenant }, reviewer: { kind: 'entra', ...(c.identities?.reviewer ?? {}), tenantId: tenant } } };
@@ -103,6 +111,19 @@ export function Wizard({ companyId, cfg, setCfg, getCfg, save, secrets, reloadSe
     const next = { ...c, identities: { author: { ...(c.identities?.author ?? {}), kind: 'entra', clientIdRef: ref(g.authorClientId), clientSecretRef: ref(g.authorClientSecret) }, reviewer: { ...(c.identities?.reviewer ?? {}), kind: 'entra', clientIdRef: ref(g.reviewerClientId), clientSecretRef: ref(g.reviewerClientSecret) } } };
     setCfg(next); await save(next);
     return 'Using the secrets you already created.';
+  };
+  /** Use the company-owned connection of each bot role for background work. Only when there is exactly one per role: more than one is a choice for the person. */
+  const adoptConnections = async (): Promise<string> => {
+    const c = getCfg(); const bg: Cfg = { ...(c.background ?? {}) }; const added: string[] = []; const ambiguous: string[] = [];
+    for (const r of ['author', 'reviewer'] as const) {
+      if (bg[r]?.connectionId) continue;
+      const list = connFor(r);
+      if (list.length === 1) { bg[r] = { connectionId: list[0]!.id }; added.push(r); } else if (list.length > 1) ambiguous.push(r);
+    }
+    if (ambiguous.length) throw new Error(`There is more than one ${ambiguous.join(' and ')} connection. Choose one under "Connection used for background work" on the Connection tab.`);
+    if (!added.length) throw new Error('No company-owned connection with a bot role was found. Connect Azure DevOps on the Connections page first.');
+    const next = { ...c, background: bg }; setCfg(next); await save(next);
+    return `Using the ${added.join(' and ')} connection for background work.`;
   };
   const createCreds = async (): Promise<string> => {
     const need = Object.values(creds).every((v) => v.trim());
@@ -173,10 +194,12 @@ export function Wizard({ companyId, cfg, setCfg, getCfg, save, secrets, reloadSe
     const done: string[] = [];
     const attempt = async (label: string, fn: () => Promise<string | void>) => { try { await fn(); done.push(`${label} ✓`); } catch (e) { done.push(`${label}: ${friendly(e)}`); } };
     if (orgInput.trim() || !ids.author?.tenantId) await attempt('Organization', doDetect);
-    if (!identitiesConfigured && guess.authorClientId && guess.authorClientSecret && guess.reviewerClientId && guess.reviewerClientSecret) await attempt('Credentials', useExisting);
+    if (!identitiesConfigured && connectionsReady) await attempt('Connections', adoptConnections);
+    // Plugin-settings identities are only a fallback: never create them when connections exist.
+    else if (!identitiesConfigured && !anyConnection && guess.authorClientId && guess.authorClientSecret && guess.reviewerClientId && guess.reviewerClientSecret) await attempt('Credentials', useExisting);
     if (!(cfg.webhook?.hookTokenRef)) await attempt('Webhook secrets', prepareWebhook);
     if (!rolesObj.author.length && !rolesObj.reviewer.length) await attempt('Roles', suggest);
-    if (identitiesConfigured || guess.authorClientId) await attempt('Projects', findProjects);
+    if (identitiesConfigured || (!anyConnection && guess.authorClientId)) await attempt('Projects', findProjects);
     await attempt('Tool access', applyTools);
     if (chipsOn === false) await attempt('Chips', turnOnChips);
     await attempt('Permissions', checkPerms);
@@ -200,7 +223,7 @@ export function Wizard({ companyId, cfg, setCfg, getCfg, save, secrets, reloadSe
       <legend>Setup {prog.done} of {prog.total} ready</legend>
       <div className="row">
         <Btn primary disabled={!!busy} onClick={() => run('all', everything)}>{busy === 'all' ? 'Setting up' : 'Set up everything I can'}</Btn>
-        <span className="hint">Detects your organization, uses secrets you already created, suggests roles, gives agents their tools, turns on chips and checks permissions. You only decide the projects and the credentials.</span>
+        <span className="hint">Detects your organization, uses your Azure DevOps connections (or secrets you already created), suggests roles, gives agents their tools, turns on chips and checks permissions. You only decide the projects and the credentials.</span>
       </div>
       {msg ? <Banner tone={msg.tone}>{msg.text}</Banner> : null}
 
@@ -211,17 +234,27 @@ export function Wizard({ companyId, cfg, setCfg, getCfg, save, secrets, reloadSe
           <div className="field"><label htmlFor="wiz-tenant">Directory (tenant) ID, only if it cannot be detected</label><input id="wiz-tenant" type="text" placeholder="00000000-0000-0000-0000-000000000000" value={tenantInput} onChange={(e) => setTenantInput(e.target.value)} /></div>) : null}
       </StepRow>
 
-      <StepRow k="identities" action={identitiesConfigured ? checkPerms : guess.authorClientId && guess.authorClientSecret && guess.reviewerClientId && guess.reviewerClientSecret ? useExisting : undefined} label={identitiesConfigured ? 'Test connection' : 'Use my azure-devops/* secrets'}>
-        {!identitiesConfigured ? (
+      <StepRow k="identities" action={identitiesConfigured ? checkPerms : connectionsReady ? adoptConnections : undefined} label={identitiesConfigured ? 'Test connection' : 'Use these connections'}>
+        {!settingsIdentities ? (
+          <div className="field">
+            <span className="hint">Credentials are entered once on the Connections page, one connection per role (author and reviewer), and shared from there as Paperclip secrets.</span>
+            <div className="row"><a className="btn" href={connectionsHref()}>Connect Azure DevOps on the Connections page</a></div>
+            <ul className="issues" aria-label="Detected connections">{(['author', 'reviewer'] as const).map((r) => { const list = connFor(r); return <li key={r}><strong>{r === 'author' ? 'Author' : 'Reviewer'}:</strong> {list.length ? list.map((c) => `${c.name} (${c.health})`).join(', ') : 'no connection yet'}{chosenFor(r) ? ' · used for background work' : ''}</li>; })}</ul>
+          </div>) : <span className="hint">The identities stored in plugin settings are in use. A connection chosen for background work replaces them.</span>}
+        <details>
+          <summary>Advanced: use identities stored in plugin settings instead</summary>
+          <p className="hint">Only needed when you cannot use the Connections page. Background work uses these when no connection is chosen.</p>
+          {!settingsIdentities && guess.authorClientId && guess.authorClientSecret && guess.reviewerClientId && guess.reviewerClientSecret ? <div className="row"><Btn disabled={!!busy} onClick={() => run('existing', useExisting)}>Use my azure-devops/* secrets</Btn></div> : null}
+        {!settingsIdentities ? (
           <div className="field"><label htmlFor="wiz-mode">Credential type</label><select id="wiz-mode" value={credMode} onChange={(e) => setCredMode(e.target.value as 'entra' | 'pat')}><option value="entra">Microsoft Entra service principals (recommended)</option><option value="pat">Personal access tokens (no Entra needed)</option></select></div>) : null}
-        {!identitiesConfigured && credMode === 'pat' ? (
+        {!settingsIdentities && credMode === 'pat' ? (
           <details open><summary>Paste the two personal access tokens</summary>
             <p className="hint">Create one PAT per bot account in Azure DevOps (User settings &gt; Personal access tokens), scoped to this organization, with Code (read, write and status), Pull Request Threads, Work Items (read and write), Build (read and execute) and Project and Team (read). The two must belong to two different accounts. A PAT belongs to a person and expires; plan to rotate it.</p>
             <div className="field"><label htmlFor="wiz-pa">Author PAT</label><input id="wiz-pa" type="password" autoComplete="off" value={pats.author} onChange={(e) => setPats({ ...pats, author: e.target.value })} /></div>
             <div className="field"><label htmlFor="wiz-pr">Reviewer PAT</label><input id="wiz-pr" type="password" autoComplete="off" value={pats.reviewer} onChange={(e) => setPats({ ...pats, reviewer: e.target.value })} /></div>
             <Btn primary disabled={!!busy} onClick={() => run('pats', createPats)}>Store and connect</Btn>
           </details>) : null}
-        {!identitiesConfigured && credMode === 'entra' ? (
+        {!settingsIdentities && credMode === 'entra' ? (
           <details open><summary>Paste the two service principals</summary>
             <p className="hint">Application (client) id and a client secret for each bot. They are stored as Paperclip secrets named azure-devops/…; the tenant comes from the organization. Both bots need Basic access in the organization.</p>
             <div className="field"><label htmlFor="wiz-a1">Author client id</label><input id="wiz-a1" type="text" value={creds.authorId} onChange={(e) => setCreds({ ...creds, authorId: e.target.value })} /></div>
@@ -230,6 +263,7 @@ export function Wizard({ companyId, cfg, setCfg, getCfg, save, secrets, reloadSe
             <div className="field"><label htmlFor="wiz-r2">Reviewer client secret</label><input id="wiz-r2" type="password" autoComplete="off" value={creds.reviewerSecret} onChange={(e) => setCreds({ ...creds, reviewerSecret: e.target.value })} /></div>
             <Btn primary disabled={!!busy} onClick={() => run('creds', createCreds)}>Store and connect</Btn>
           </details>) : null}
+        </details>
       </StepRow>
 
       <StepRow k="projects" action={findProjects} label="Find projects">

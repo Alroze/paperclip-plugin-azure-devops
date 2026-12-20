@@ -3,7 +3,7 @@ import { ErrorBoundary, usePluginAction, usePluginData } from '@paperclipai/plug
 import type { PluginCompanySettingsPageProps } from '@paperclipai/plugin-sdk/ui';
 import { Banner, Btn, Chip, CopyRow, Styles, ago } from './kit.tsx';
 import { GUID, issuesOf, webhookReach } from './check.ts';
-import { adoConnections, fromWorker, checklist, checklistProgress, type AdoConnection } from './connections.ts';
+import { adoConnections, connectionsHref, fromWorker, checklist, checklistProgress, type AdoConnection } from './connections.ts';
 import { Guide, PatScopes } from './Guide.tsx';
 import { planMigration, runMigration, type MigrationResult, type ProfileLike } from './migrate.ts';
 import { AUTOCOMPLETE_FIXED } from '../config.ts';
@@ -252,14 +252,20 @@ function SetupChecklist({ items, go }: { items: ReturnType<typeof checklist>; go
 function ConnectionsCard({ cfg, set, o, connections }: { cfg: Cfg; set: (patch: Cfg) => void; o: any; connections: AdoConnection[] | null }) {
   const bg: Cfg = cfg.background ?? {};
   const served = o?.connector?.served !== false;
-  const href = typeof window !== 'undefined' ? window.location.pathname.replace(/\/[^/]*\/?$/, '/connections') : '/company/settings/connections';
+  const href = connectionsHref();
   const usable = (role: 'author' | 'reviewer') => (connections ?? []).filter((c) => c.companyOwned && (c.botRole === role || c.botRole === null));
   const pick = (role: 'author' | 'reviewer', id: string) => { const next = { ...bg }; if (id) next[role] = { connectionId: id }; else delete next[role]; set({ background: next }); };
   const src = (role: string) => (o?.identities ?? []).find((i: any) => i.role === role)?.source;
   return (
     <Card title="Connections" help="Sign in once on the Connections page; the credential is stored there as a Paperclip secret and shared with the agents you choose. One connection per bot role (author, reviewer).">
       {!served ? <Banner tone="warn">This Paperclip host does not support plugin connectors, so the Connections page offers no Azure DevOps connection. Use the identities in plugin settings below.</Banner> : null}
-      <div className="row"><a className="btn" href={href}>Connect Azure DevOps on the Connections page</a><span className="hint">Choose Microsoft Entra service principal (recommended) or a personal access token, then set the bot role.</span></div>
+      <div className="row"><a className="btn" href={href}>Connect Azure DevOps on the Connections page</a></div>
+      <ul className="issues" aria-label="Connection methods">
+        <li><strong>Sign in with Microsoft</strong>: acts as a person. Use a dedicated bot account for a shared connection.</li>
+        <li><strong>Microsoft Entra service principal</strong>: recommended for bots and background work. No person, no PAT expiry.</li>
+        <li><strong>Personal access token</strong>: quickest to set up, but it belongs to a person and expires.</li>
+      </ul>
+      <p className="hint">Pick the method, set the bot role (author or reviewer), and repeat for the other role.</p>
       {connections === null ? <p className="muted">Loading connections</p> : connections.length === 0 ? <p className="hint">No Azure DevOps connection yet.</p> : (
         <table aria-label="Azure DevOps connections"><thead><tr><th scope="col">Connection</th><th scope="col">Bot role</th><th scope="col">Method</th><th scope="col">Health</th></tr></thead>
           <tbody>{connections.map((c) => <tr key={c.id}><th scope="row" style={{ fontWeight: 500 }}>{c.name}{c.companyOwned ? '' : ' (personal)'}</th><td>{c.botRole ?? 'not set'}</td><td>{c.methodKey === 'service-principal' ? 'Service principal' : c.methodKey === 'pat' ? 'PAT' : c.methodKey || 'unknown'}</td>
@@ -304,6 +310,7 @@ const MODES = [
 ] as const;
 
 function SettingsInner({ companyId }: { companyId: string }) {
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
   const overview = usePluginData<any>('overview', { companyId });
   const connData = usePluginData<unknown>('connections', { companyId });
   const test = usePluginAction('test-connection');
@@ -463,7 +470,7 @@ function SettingsInner({ companyId }: { companyId: string }) {
             <div className="tile"><span className="muted">Webhook inbox</span><span className="big">{Object.entries(o.inbox ?? {}).map(([k, n]) => `${n} ${k}`).join(', ') || 'empty'}</span>
               <span><Btn disabled={busy} onClick={() => run(async () => { const r = (await syncNow({})) as any; setMsg({ tone: 'ok', text: `Synced ${r.prs} pull request(s), ${r.discovered} new.${r.errors?.length ? ' Errors: ' + r.errors.join(', ') : ''}` }); overview.refresh?.(); })}>Sync now</Btn></span></div>
           </div>) : null}
-        <Wizard companyId={companyId} cfg={cfg} setCfg={(p) => setCfg((c) => ({ ...(c ?? {}), ...p }))} getCfg={() => cfgRef.current ?? cfg} save={async (c) => { await persist(c); }} secrets={secrets} reloadSecrets={async () => { const s = await listSecrets(companyId); setSecrets(s); return s; }} agents={agents} overview={o} refresh={() => overview.refresh?.()} />
+        <Wizard connections={connections ?? []} companyId={companyId} cfg={cfg} setCfg={(p) => setCfg((c) => ({ ...(c ?? {}), ...p }))} getCfg={() => cfgRef.current ?? cfg} save={async (c) => { await persist(c); }} secrets={secrets} reloadSecrets={async () => { const s = await listSecrets(companyId); setSecrets(s); return s; }} agents={agents} overview={o} refresh={() => overview.refresh?.()} />
       </>)}
 
       {panel('connection', <>
@@ -578,8 +585,9 @@ function SettingsInner({ companyId }: { companyId: string }) {
         <Card title="Webhook (instant updates)" help="Optional. Azure DevOps service hooks tell Paperclip about pull request and pipeline events as they happen. Without it the reconciler still keeps everything current, a few minutes behind.">
           {(() => { const r = webhookReach(wh.publicBaseUrl); const isBad = r.level === 'invalid'; return (<>
             <div className="field"><label htmlFor="pub">Public base URL of this Paperclip</label>
-              <input id="pub" type="text" inputMode="url" placeholder="https://paperclip.example.com" value={wh.publicBaseUrl ?? ''} aria-invalid={isBad} aria-describedby="pub-h" onChange={(e) => set({ webhook: { ...wh, publicBaseUrl: e.target.value.trim() } })} />
-              <span id="pub-h" className={isBad ? 'err' : 'hint'}>{r.text}</span></div>
+              <input id="pub" type="text" inputMode="url" placeholder={origin || 'https://paperclip.example.com'} value={wh.publicBaseUrl ?? ''} aria-invalid={isBad} aria-describedby="pub-h" onChange={(e) => set({ webhook: { ...wh, publicBaseUrl: e.target.value.trim() } })} />
+              <span id="pub-h" className={isBad ? 'err' : 'hint'}>{r.text}</span>
+              {!wh.publicBaseUrl && origin ? <div className="row"><Btn onClick={() => set({ webhook: { ...wh, publicBaseUrl: origin } })}>Use {origin}</Btn><span className="hint">The address you are using now. Change it if Azure DevOps reaches Paperclip at another one.</span></div> : null}</div>
             {r.level === 'warn' ? <Banner tone="warn">{r.text}</Banner> : null}
           </>); })()}
           <SecretSelect label="Hook token secret" value={wh.hookTokenRef} secrets={secrets} onChange={(id) => set({ webhook: { ...wh, hookTokenRef: ref(id) } })} hint="A dedicated random secret, sent by Azure DevOps in a header. Use it nowhere else." />
@@ -587,7 +595,8 @@ function SettingsInner({ companyId }: { companyId: string }) {
           {o?.webhook ? <>
             <h4 style={{ margin: '4px 0 0', fontSize: 13 }}>Add this in Azure DevOps</h4>
             <p className="hint">Project settings, Service hooks, Create subscription, Web Hooks. Create one subscription per event below, with the same URL and credentials.</p>
-            <CopyRow label="URL" value={o.webhook.url} />
+            <CopyRow label="URL" value={wh.publicBaseUrl || !origin ? o.webhook.url : String(o.webhook.url).replace('https://<your-paperclip-host>', origin)} />
+            {!wh.publicBaseUrl && origin ? <p className="hint">Built from {origin}, the address you are using now. Save it with the button above to keep it.</p> : null}
             <CopyRow label="HTTP header (value is the hook token secret)" value={`${o.webhook.header}: <hook token>`} />
             <CopyRow label="Basic authentication username (password is the Basic auth password secret)" value={o.webhook.basicAuthUser} />
             <CopyRow label="Events (one subscription each)" value={o.webhook.events.join('\n')} />

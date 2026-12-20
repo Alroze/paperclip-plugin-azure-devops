@@ -66,7 +66,7 @@ export interface StepInput {
 }
 export function computeSteps(i: StepInput): Step[] {
   const s: Step[] = [];
-  s.push(i.orgName && i.tenantId ? { key: 'org', title: 'Organization', status: 'done', detail: i.tenantId === 'pat' ? `${i.orgName}, personal access tokens` : `${i.orgName}, tenant detected` } : { key: 'org', title: 'Organization', status: 'todo', detail: 'Paste your Azure DevOps organization URL' });
+  s.push(i.orgName && i.tenantId ? { key: 'org', title: 'Organization', status: 'done', detail: i.tenantId === 'pat' ? `${i.orgName}, personal access tokens` : i.tenantId === 'connections' ? `${i.orgName}, credentials from the Connections page` : `${i.orgName}, tenant detected` } : { key: 'org', title: 'Organization', status: 'todo', detail: 'Paste your Azure DevOps organization URL' });
   s.push(!i.identitiesConfigured ? { key: 'identities', title: 'Bot identities', status: 'todo', detail: 'Connect the author and reviewer bots' }
     : i.identitiesOk ? { key: 'identities', title: 'Bot identities', status: 'done', detail: 'Both bots signed in' }
       : { key: 'identities', title: 'Bot identities', status: 'warn', detail: i.identityError ? `A bot was rejected (${i.identityError})` : 'Not tested yet' });
