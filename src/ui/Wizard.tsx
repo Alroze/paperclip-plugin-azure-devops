@@ -4,7 +4,7 @@ import { usePluginAction } from '@paperclipai/plugin-sdk/ui';
 import { Banner, Btn, Chip } from './kit.tsx';
 import { call, type AgentMeta, type SecretMeta } from './api.ts';
 import { computeSteps, matchSecrets, progress, randomSecret, suggestRoles, type Role, type StepStatus } from './setup.ts';
-import { connectionsHref, type AdoConnection } from './connections.ts';
+import { connectionsHref, servesRole, type AdoConnection } from './connections.ts';
 import { applyGitPath, applyToolProfiles, chipsEnabled, enableChips, ensureSecret, gitPathApplied, toolAccessApplied } from './setupApi.ts';
 
 type Cfg = Record<string, any>;
@@ -55,7 +55,7 @@ export function Wizard({ connections, companyId, cfg, setCfg, getCfg, save, secr
   const ids = cfg.identities ?? {};
   const settingsIdentities = ['author', 'reviewer'].every((r) => { const i = ids[r]; return i && (i.kind === 'pat' ? i.patRef : i.tenantId && i.clientSecretRef && (i.clientIdRef || i.clientId)); });
   // Connections page first: a company-owned connection per bot role, chosen for background work, replaces the identities stored in plugin settings.
-  const connFor = (role: 'author' | 'reviewer') => connections.filter((c) => c.companyOwned && c.botRole === role);
+  const connFor = (role: 'author' | 'reviewer') => connections.filter((c) => c.companyOwned && servesRole(c, role));
   const chosenFor = (role: 'author' | 'reviewer'): string | undefined => cfg.background?.[role]?.connectionId;
   const connectionsReady = (['author', 'reviewer'] as const).every((r) => connFor(r).length > 0);
   const connectionsChosen = (['author', 'reviewer'] as const).every((r) => !!chosenFor(r));
@@ -237,7 +237,7 @@ export function Wizard({ connections, companyId, cfg, setCfg, getCfg, save, secr
       <StepRow k="identities" action={identitiesConfigured ? checkPerms : connectionsReady ? adoptConnections : undefined} label={identitiesConfigured ? 'Test connection' : 'Use these connections'}>
         {!settingsIdentities ? (
           <div className="field">
-            <span className="hint">Credentials are entered once on the Connections page, one connection per role (author and reviewer), and shared from there as Paperclip secrets.</span>
+            <span className="hint">Credentials are entered once on the Connections page, one connection for both roles (a credential each) or one per role, and shared from there as Paperclip secrets.</span>
             <div className="row"><a className="btn" href={connectionsHref()}>Connect Azure DevOps on the Connections page</a></div>
             <ul className="issues" aria-label="Detected connections">{(['author', 'reviewer'] as const).map((r) => { const list = connFor(r); return <li key={r}><strong>{r === 'author' ? 'Author' : 'Reviewer'}:</strong> {list.length ? list.map((c) => `${c.name} (${c.health})`).join(', ') : 'no connection yet'}{chosenFor(r) ? ' · used for background work' : ''}</li>; })}</ul>
           </div>) : <span className="hint">The identities stored in plugin settings are in use. A connection chosen for background work replaces them.</span>}

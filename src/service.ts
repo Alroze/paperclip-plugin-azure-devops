@@ -142,7 +142,7 @@ export class Service {
         if (!info) throw new AdoError('ado_config', 0, 'The connection chosen for background work is not available. Pick another one in the Azure DevOps settings.');
         memo = { at: host.now(), info };
       }
-      return connectionAuthHeader(memo.info, { fetch: host.fetch, now: host.now, ...(host.clientDeps?.loginBase ? { loginBase: host.clientDeps.loginBase } : {}) });
+      return connectionAuthHeader(memo.info, { fetch: host.fetch, now: host.now, ...(host.clientDeps?.loginBase ? { loginBase: host.clientDeps.loginBase } : {}) }, role);
     };
     const made = this.connectionApi(companyId, cfg, role, connectionId, header);
     this.bg.set(key, { sig, ...made });

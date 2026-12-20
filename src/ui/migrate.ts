@@ -2,7 +2,7 @@
 // Once `apps` is declared the host no longer offers the legacy connector, so profile entries that name the legacy tools (`<plugin>:<tool>`)
 // stop matching anything. The plan below is computed from the live profiles every time, so running it again is safe and finishes what a failed run left.
 import { ALL_PROFILE_KEY, PROFILE_KEYS } from './setup.ts';
-import { PLUGIN_KEY, type AdoConnection } from './connections.ts';
+import { PLUGIN_KEY, servesRole, type AdoConnection } from './connections.ts';
 import type { Call } from './setupApi.ts';
 
 const enc = encodeURIComponent;
@@ -24,7 +24,7 @@ export type PlanState = 'ready' | 'blocked' | 'manual' | 'done';
 export interface PlanItem { profileId: string; profileKey: string; name: string; state: PlanState; add: string[]; legacyEntries: number; reason: string }
 
 export function planMigration(profiles: ProfileLike[], connections: AdoConnection[], legacyIds: ReadonlySet<string>): PlanItem[] {
-  const byRole = (role: 'author' | 'reviewer') => connections.filter((c) => c.companyOwned && c.botRole === role).map((c) => c.id);
+  const byRole = (role: 'author' | 'reviewer') => connections.filter((c) => c.companyOwned && servesRole(c, role)).map((c) => c.id);
   const out: PlanItem[] = [];
   for (const p of profiles) {
     const entries = p.entries ?? [];

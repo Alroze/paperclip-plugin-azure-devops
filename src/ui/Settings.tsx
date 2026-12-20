@@ -3,7 +3,7 @@ import { ErrorBoundary, usePluginAction, usePluginData } from '@paperclipai/plug
 import type { PluginCompanySettingsPageProps } from '@paperclipai/plugin-sdk/ui';
 import { Banner, Btn, Chip, CopyRow, Styles, ago } from './kit.tsx';
 import { GUID, issuesOf, webhookReach } from './check.ts';
-import { adoConnections, connectionsHref, fromWorker, checklist, checklistProgress, type AdoConnection } from './connections.ts';
+import { adoConnections, connectionsHref, servesRole, roleLabel, fromWorker, checklist, checklistProgress, type AdoConnection } from './connections.ts';
 import { Guide, PatScopes } from './Guide.tsx';
 import { planMigration, runMigration, type MigrationResult, type ProfileLike } from './migrate.ts';
 import { AUTOCOMPLETE_FIXED } from '../config.ts';
@@ -253,11 +253,11 @@ function ConnectionsCard({ cfg, set, o, connections }: { cfg: Cfg; set: (patch: 
   const bg: Cfg = cfg.background ?? {};
   const served = o?.connector?.served !== false;
   const href = connectionsHref();
-  const usable = (role: 'author' | 'reviewer') => (connections ?? []).filter((c) => c.companyOwned && (c.botRole === role || c.botRole === null));
+  const usable = (role: 'author' | 'reviewer') => (connections ?? []).filter((c) => c.companyOwned && (servesRole(c, role) || c.botRole === null));
   const pick = (role: 'author' | 'reviewer', id: string) => { const next = { ...bg }; if (id) next[role] = { connectionId: id }; else delete next[role]; set({ background: next }); };
   const src = (role: string) => (o?.identities ?? []).find((i: any) => i.role === role)?.source;
   return (
-    <Card title="Connections" help="Sign in once on the Connections page; the credential is stored there as a Paperclip secret and shared with the agents you choose. One connection per bot role (author, reviewer).">
+    <Card title="Connections" help="Sign in once on the Connections page; the credential is stored there as a Paperclip secret and shared with the agents you choose. One connection can hold both bot roles, each with its own credential, or you can make one connection per role.">
       {!served ? <Banner tone="warn">This Paperclip host does not support plugin connectors, so the Connections page offers no Azure DevOps connection. Use the identities in plugin settings below.</Banner> : null}
       <div className="row"><a className="btn" href={href}>Connect Azure DevOps on the Connections page</a></div>
       <ul className="issues" aria-label="Connection methods">
@@ -265,10 +265,10 @@ function ConnectionsCard({ cfg, set, o, connections }: { cfg: Cfg; set: (patch: 
         <li><strong>Microsoft Entra service principal</strong>: recommended for bots and background work. No person, no PAT expiry.</li>
         <li><strong>Personal access token</strong>: quickest to set up, but it belongs to a person and expires.</li>
       </ul>
-      <p className="hint">Pick the method, set the bot role (author or reviewer), and repeat for the other role.</p>
+      <p className="hint">Pick the method, choose the roles (both, author or reviewer) and enter a credential for each role in one go. Sign in with Microsoft is per account, so connect it once per role.</p>
       {connections === null ? <p className="muted">Loading connections</p> : connections.length === 0 ? <p className="hint">No Azure DevOps connection yet.</p> : (
         <table aria-label="Azure DevOps connections"><thead><tr><th scope="col">Connection</th><th scope="col">Bot role</th><th scope="col">Method</th><th scope="col">Health</th></tr></thead>
-          <tbody>{connections.map((c) => <tr key={c.id}><th scope="row" style={{ fontWeight: 500 }}>{c.name}{c.companyOwned ? '' : ' (personal)'}</th><td>{c.botRole ?? 'not set'}</td><td>{c.methodKey === 'service-principal' ? 'Service principal' : c.methodKey === 'pat' ? 'PAT' : c.methodKey || 'unknown'}</td>
+          <tbody>{connections.map((c) => <tr key={c.id}><th scope="row" style={{ fontWeight: 500 }}>{c.name}{c.companyOwned ? '' : ' (personal)'}</th><td>{roleLabel(c.botRole)}</td><td>{c.methodKey === 'service-principal' ? 'Service principal' : c.methodKey === 'pat' ? 'PAT' : c.methodKey || 'unknown'}</td>
             <td><Chip label={c.health} t={c.health === 'healthy' || c.health === 'ok' ? 'success' : c.health === 'unknown' ? '' : 'danger'} />{c.message ? <span className="muted"> {c.message}</span> : null}</td></tr>)}</tbody></table>)}
       <h4 style={{ margin: '4px 0 0', fontSize: 13 }}>Connection used for background work</h4>
       <p className="hint">Webhooks, reconciling and git access run without an agent. Choose the company connection they use per role. Only company-owned connections can be used.</p>
@@ -277,7 +277,7 @@ function ConnectionsCard({ cfg, set, o, connections }: { cfg: Cfg; set: (patch: 
           <div className="field" key={role}><label htmlFor={`bg-${role}`}>{role === 'author' ? 'Author' : 'Reviewer'} connection</label>
             <select id={`bg-${role}`} value={bg[role]?.connectionId ?? ''} onChange={(e) => pick(role, e.target.value)}>
               <option value="">Use the identity in plugin settings</option>
-              {usable(role).map((c) => <option key={c.id} value={c.id}>{c.name} ({c.botRole ?? 'no role'})</option>)}
+              {usable(role).map((c) => <option key={c.id} value={c.id}>{c.name} ({c.botRole ? roleLabel(c.botRole) : 'no role'})</option>)}
               {bg[role]?.connectionId && !usable(role).some((c) => c.id === bg[role].connectionId) ? <option value={bg[role].connectionId}>Saved connection (not found)</option> : null}
             </select>
             <span className="hint">{src(role) === 'connection' ? 'In use: the connection.' : src(role) === 'connection_unavailable' ? 'Chosen, but this host cannot hand a connection credential to background work yet, so the settings identity is used.' : 'In use: the identity in plugin settings.'}</span></div>))}

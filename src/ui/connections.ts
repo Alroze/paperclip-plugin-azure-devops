@@ -5,7 +5,10 @@ export const PLUGIN_KEY = 'mzaferyahsi.azure-devops';
 /** The catalog slug the host gives this plugin's connector: plugin-<hex of the plugin key>-<app>. */
 export const connectorSlug = (): string => `plugin-${Array.from(PLUGIN_KEY, (c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('')}-${APP_SLUG}`;
 
-export interface AdoConnection { id: string; name: string; methodKey: string; botRole: 'author' | 'reviewer' | null; ownership: string; companyOwned: boolean; health: string; message: string | null }
+export interface AdoConnection { id: string; name: string; methodKey: string; botRole: 'author' | 'reviewer' | 'both' | null; ownership: string; companyOwned: boolean; health: string; message: string | null }
+export const servesRole = (c: Pick<AdoConnection, 'botRole'>, role: 'author' | 'reviewer'): boolean => c.botRole === role || c.botRole === 'both';
+export const roleLabel = (r: AdoConnection['botRole']): string => (r === 'both' ? 'author and reviewer' : r ?? 'not set');
+const asRole = (v: unknown): AdoConnection['botRole'] => (v === 'author' || v === 'reviewer' || v === 'both' ? v : null);
 const rec = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
 
 /** The connections of this plugin's connector in a Connections-page listing. Tolerates the fields the listing leaves out. */
@@ -17,7 +20,7 @@ export function adoConnections(raw: unknown): AdoConnection[] {
     if (cfg.sourceTemplateKey !== slug || cfg.legacyPluginTools === true) return [];
     const role = rec(cfg.settings).botRole;
     const ownership = String(c.ownership ?? '');
-    return [{ id: String(c.id), name: String(c.name ?? 'Azure DevOps'), methodKey: String(cfg.connectionMethodKey ?? ''), botRole: role === 'author' || role === 'reviewer' ? role : null, ownership, companyOwned: c.credentialPolicy !== 'per_user' && c.credentialPolicy !== 'per_user_with_fallback' && c.status !== 'archived', health: String(c.healthStatus ?? 'unknown'), message: typeof c.healthMessage === 'string' ? c.healthMessage : null }];
+    return [{ id: String(c.id), name: String(c.name ?? 'Azure DevOps'), methodKey: String(cfg.connectionMethodKey ?? ''), botRole: asRole(role), ownership, companyOwned: c.credentialPolicy !== 'per_user' && c.credentialPolicy !== 'per_user_with_fallback' && c.status !== 'archived', health: String(c.healthStatus ?? 'unknown'), message: typeof c.healthMessage === 'string' ? c.healthMessage : null }];
   });
 }
 
@@ -37,7 +40,7 @@ export function checklist({ cfg, overview, connections }: ChecklistInput): Item[
   for (const role of ['author', 'reviewer'] as const) {
     const label = role === 'author' ? 'Author bot' : 'Reviewer bot';
     const id = ids.find((i) => i.role === role);
-    const conn = connections.find((c) => c.botRole === role && c.companyOwned);
+    const conn = connections.find((c) => servesRole(c, role) && c.companyOwned);
     const via = id?.source === 'connection' ? 'via the connection chosen for background work' : id?.source === 'connection_unavailable' ? 'a connection is chosen but this host cannot deliver it yet, using the settings identity' : 'via plugin settings';
     if (id?.lastErrorCode) items.push({ key: role, label, state: 'warn', detail: `Azure DevOps rejected it (${id.lastErrorCode}). Test it again after fixing the credentials`, tab: 'connection' });
     else if (id?.lastOkAt) items.push({ key: role, label, state: 'done', detail: `Signed in${id.displayName ? ` as ${id.displayName}` : ''}, ${via}`, tab: 'connection' });
@@ -71,7 +74,7 @@ export function legacyConnectionIds(raw: unknown): string[] {
 /** The worker's `connections` data (host metadata, no credentials) as page rows. Null when the host has no such API. */
 export function fromWorker(raw: unknown): AdoConnection[] | null {
   if (!Array.isArray(raw)) return null;
-  return raw.map((x) => { const c = rec(x); const role = c.botRole; return { id: String(c.id), name: String(c.name ?? 'Azure DevOps'), methodKey: String(c.methodKey ?? ''), botRole: role === 'author' || role === 'reviewer' ? role : null, ownership: String(c.ownership ?? ''), companyOwned: c.ownership === 'company' && c.enabled !== false, health: String(c.health ?? 'unknown'), message: null }; });
+  return raw.map((x) => { const c = rec(x); const role = c.botRole; return { id: String(c.id), name: String(c.name ?? 'Azure DevOps'), methodKey: String(c.methodKey ?? ''), botRole: asRole(role), ownership: String(c.ownership ?? ''), companyOwned: c.ownership === 'company' && c.enabled !== false, health: String(c.health ?? 'unknown'), message: null }; });
 }
 
 /** The Connections page next to this settings page (…/company/settings/azure-devops becomes …/company/settings/connections). */

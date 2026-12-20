@@ -8,7 +8,10 @@ const rec = (v: unknown): Record<string, unknown> => (v && typeof v === 'object'
 function credentialFrom(raw: unknown): ConnectorCredential | undefined {
   const c = rec(raw);
   if (c.kind === 'oauth' && typeof c.accessToken === 'string' && c.accessToken) return { kind: 'oauth', accessToken: c.accessToken, ...(typeof c.expiresAt === 'string' ? { expiresAt: c.expiresAt } : {}) };
-  if (c.kind === 'api_key' && typeof c.value === 'string' && c.value) return { kind: 'api_key', value: c.value };
+  if (c.kind === 'api_key' && typeof c.value === 'string' && c.value) {
+    const values = Object.fromEntries(Object.entries(rec(c.values)).filter((e): e is [string, string] => typeof e[1] === 'string'));
+    return { kind: 'api_key', value: c.value, ...(Object.keys(values).length ? { values } : {}) };
+  }
   return undefined;
 }
 

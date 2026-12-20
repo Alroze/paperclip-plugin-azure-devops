@@ -29,7 +29,7 @@ export const GUIDE: Record<string, GuideBlock> = {
       'Microsoft Entra admin center, Entra ID, App registrations, New registration. Choose the supported account types (single tenant is the safest), set the redirect URI type to Web and paste the value from step 1.',
       'API permissions, Add a permission, Azure DevOps, Delegated permissions, tick user_impersonation, Add permissions. If the button "Grant admin consent" is shown and your organization requires it, use it.',
       'Certificates & secrets, New client secret: copy the VALUE straight away and note its expiry.',
-      'Overview page: copy the Directory (tenant) ID and the Application (client) ID. Back on the Connections page enter the tenant id in the connection settings (or "organizations" to allow any work account), the bot role, and the client id and secret when asked, then sign in.',
+      'Overview page: copy the Directory (tenant) ID and the Application (client) ID. Back on the Connections page enter the tenant id in the connection settings (or "organizations" to allow any work account), the bot role (sign-in is per account, so connect once per role), and the client id and secret when asked, then sign in.',
       'The sign-in acts as that account. For a shared connection sign in with a dedicated bot account that is a member of the Azure DevOps organization (access level Basic) and has the project permissions the role needs.',
     ],
     links: [{ label: 'Entra app registrations', href: 'https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade' }, { label: 'Microsoft Learn: Entra OAuth for Azure DevOps', href: `${LEARN}/azure/devops/integrate/get-started/authentication/entra-oauth` }],

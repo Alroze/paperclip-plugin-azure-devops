@@ -6,15 +6,15 @@ The plugin declares a real connector (`connectors.provide`, `manifest.apps`, app
 
 | Method | Credential (vaulted) | Settings on the connection | Status |
 | --- | --- | --- | --- |
-| Microsoft Entra service principal | client secret value | bot role, tenant id, client id | Shipped. The plugin mints an Entra token per call and caches it in memory only. |
-| Personal access token | the PAT | bot role | Shipped. Sent as Basic ":"+PAT. |
-| Sign in with Microsoft (OAuth, delegated) | OAuth tokens held and refreshed by the host; the plugin gets only a current access token per call | bot role, tenant id | Shipped. Scope `499b84ac-1321-427f-aa17-267ca6975798/user_impersonation offline_access` (explicit delegated permission; `.default` is meant for client credentials). Endpoints use `login.microsoftonline.com/{tenantId}`; the redirect URI comes from the host's Connections page. |
+| Microsoft Entra service principal | author client secret value, reviewer client secret value (each optional) | roles (both, author, reviewer), tenant id, author client id, reviewer client id | Shipped. The plugin mints an Entra token per call and caches it in memory only. |
+| Personal access token | author PAT, reviewer PAT (each optional) | roles (both, author, reviewer) | Shipped. Sent as Basic ":"+PAT. |
+| Sign in with Microsoft (OAuth, delegated) | OAuth tokens held and refreshed by the host; the plugin gets only a current access token per call | bot role (author or reviewer), tenant id | Shipped. Scope `499b84ac-1321-427f-aa17-267ca6975798/user_impersonation offline_access` (explicit delegated permission; `.default` is meant for client credentials). Endpoints use `login.microsoftonline.com/{tenantId}`; the redirect URI comes from the host's Connections page. |
 
-Each connection has one **bot role** (author or reviewer). Create two connections: the two roles must be two different accounts.
+A PAT or service principal connection has **roles**: `both` (the default), `author` or `reviewer`. With `both`, one Connect form holds a separate credential per role (two secret fields, and for a service principal a client id per role, sharing one tenant). Each credential is stored as its own Paperclip secret and used only for its role; a role left empty does not work, and a tool that needs it returns a clear error. The host delivers all secret fields to the worker by key (`credential.values`), and the plugin picks the one of the role a tool runs as. The two roles must be two different accounts. Connections made before this change (one `pat` or `client_secret`, a single `botRole`) keep working unchanged. Sign in with Microsoft is one account per sign-in, so it stays one role per connection: connect it once per role.
 
 ## Tools per role
 
-The connector lists its tools dynamically. A connection lists only the tools its bot role may use (`src/connector/roles.ts`: author-role tools on author connections, reviewer-role tools on reviewer connections, the rest on both), and the same rule is applied again on every call, so a stale list cannot widen what a connection does. Agent permissions (which agent may use which tool) are still checked by the plugin from the roles in its settings. Tool names are unchanged, so tool-access risk and policy carry over.
+The connector lists its tools dynamically. A connection lists the tools of the roles it serves (`both` lists all of them) (`src/connector/roles.ts`: author-role tools on author connections, reviewer-role tools on reviewer connections, the rest on both), and the same rule is applied again on every call, so a stale list cannot widen what a connection does. Agent permissions (which agent may use which tool) are still checked by the plugin from the roles in its settings. Tool names are unchanged, so tool-access risk and policy carry over.
 
 A tool that internally acts as the other bot (for example posting the review status as the reviewer) keeps using that role's identity: the connection of that role if background work uses one, otherwise the identity in plugin settings.
 
@@ -31,7 +31,7 @@ The manifest declares `gitProviders` (`azure-devops`, hosts `dev.azure.com` and 
 Declaring `apps` makes the host stop offering the old implicit "Use Azure DevOps" connector (plugin-app-catalog.ts returns it only when the manifest has `tools` and no `apps`). Its connection row stays but is hidden and unavailable, and tool profile entries that name the legacy tools (`mzaferyahsi.azure-devops:<tool>`) stop matching. Agents lose their Azure DevOps tools until the profiles point at the new connections. Order of operations:
 
 1. Deploy this version (merge, `npm run build`, the local install reloads). From this moment legacy access no longer works, so do the next steps straight away. The settings page shows a warning banner on every tab while any profile still names the legacy tools.
-2. Connections page: create the author and the reviewer connection (service principal or PAT), set each bot role, install them for the company or the agents.
+2. Connections page: create one connection with roles `both` and a credential for each role (service principal or PAT), or one per role; install it for the company or the agents.
 3. Settings, Overview: **Move agent tool access to the new connections**. For each plugin-managed profile it adds the new connection(s) (All tools: both; author and operator profiles: author; reviewer profile: reviewer), reads the profile back, and only then removes the legacy entries. It shows a result per profile, can be run again safely, and keeps the legacy access of any profile where a step fails. Profiles you made yourself are listed as "manual" and left alone.
 4. Optionally choose the connections for background work and clear the identities in plugin settings.
 

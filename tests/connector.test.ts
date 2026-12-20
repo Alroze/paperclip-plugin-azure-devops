@@ -161,3 +161,91 @@ test('manifest connector surface: all three methods are published, tool names un
   assert.equal(manifest.apps.length, 1);
   assert.deepEqual(manifest.tools.map((t) => t.name), TOOLS.map((t) => t.name));
 });
+
+const AUTHOR_TOOL = () => TOOLS.find((t) => botRolesFor(t).join() === 'author')!;
+const REVIEWER_TOOL = () => TOOLS.find((t) => botRolesFor(t).join() === 'reviewer')!;
+const SHARED_TOOL = () => TOOLS.find((t) => botRolesFor(t).length === 2)!;
+const bothPat = (values: Record<string, string>) => ({ id: 'cb', methodKey: 'pat', settings: { botRole: 'both' }, credential: { kind: 'api_key' as const, value: Object.values(values)[0]!, values } });
+const basic = (v: string) => 'Basic ' + Buffer.from(`:${v}`).toString('base64');
+
+test('both-roles PAT connection: each role signs in with its own token', async () => {
+  const conn = bothPat({ author_pat: 'author-token', reviewer_pat: 'reviewer-token' });
+  assert.equal(await connectionAuthHeader(conn, { fetch: fakeFetch([]) as never }, 'author'), basic('author-token'));
+  assert.equal(await connectionAuthHeader(conn, { fetch: fakeFetch([]) as never }, 'reviewer'), basic('reviewer-token'));
+});
+
+test('both-roles connection lists the tools of both roles, a single role lists only its own', async () => {
+  assert.equal(toolsForBot(['author', 'reviewer']).length, TOOLS.length);
+  assert.ok(toolsForBot(['author']).length < TOOLS.length);
+  const { svc } = service([]);
+  let lister: ((c: { settings: Record<string, unknown> }) => Promise<unknown[]>) | undefined;
+  registerConnector({ connectors: { register: () => undefined, listTools: (_s, fn) => { lister = fn as never; } } }, svc, async () => ({}));
+  assert.equal((await lister!({ settings: { botRole: 'both' } })).length, TOOLS.length);
+});
+
+test('both-roles connection runs each tool as the role that may run it, with that role credential', async () => {
+  const calls: Array<{ url: string; auth?: string }> = [];
+  const { svc } = service(calls);
+  const conn = { id: 'cb', appSlug: 'azure-devops', methodKey: 'pat', settings: { botRole: 'both' }, credential: { kind: 'api_key' as const, value: 'author-token', values: { author_pat: 'author-token', reviewer_pat: 'reviewer-token' } } };
+  for (const [spec, role, token] of [[AUTHOR_TOOL(), 'author', 'author-token'], [REVIEWER_TOOL(), 'reviewer', 'reviewer-token']] as const) {
+    calls.length = 0;
+    const out = await handleConnectorCall(svc, async (_n, _p, ctx) => ({ content: JSON.stringify(await svc.api(ctx.companyId, parseConfig(cfgRaw), role).connectionData()) }), spec, {}, { agentId: 'a', runId: 'r', companyId: COMPANY, connection: conn });
+    assert.equal(out.error, undefined, spec.name);
+    assert.equal(calls.find((c) => c.url.includes('dev.azure.com'))!.auth, basic(token), spec.name);
+  }
+});
+
+test('a role without its own credential is refused with a clear error and never borrows the other role credential', async () => {
+  const { svc } = service([]);
+  const conn = { id: 'cb', appSlug: 'azure-devops', methodKey: 'pat', settings: { botRole: 'both' }, credential: { kind: 'api_key' as const, value: 'author-token', values: { author_pat: 'author-token' } } };
+  const out = await handleConnectorCall(svc, async () => ({ content: 'ran' }), REVIEWER_TOOL(), {}, { agentId: 'a', runId: 'r', companyId: COMPANY, connection: conn });
+  assert.equal(out.error, 'connection_not_configured');
+  assert.ok(!JSON.stringify(out).includes('author-token'));
+  assert.equal((await handleConnectorCall(svc, async () => ({ content: 'ran' }), AUTHOR_TOOL(), {}, { agentId: 'a', runId: 'r', companyId: COMPANY, connection: conn })).content, 'ran');
+  await assert.rejects(connectionAuthHeader(bothPat({ author_pat: 'a' }), { fetch: fakeFetch([]) as never }, 'reviewer'), /no reviewer credential/);
+});
+
+test('a tool both roles may run prefers the author credential, and falls back to the reviewer when only that exists', async () => {
+  const calls: Array<{ url: string; auth?: string }> = [];
+  const { svc } = service(calls);
+  const run = async (values: Record<string, string>, as: 'author' | 'reviewer') => {
+    calls.length = 0;
+    await handleConnectorCall(svc, async (_n, _p, ctx) => ({ content: JSON.stringify(await svc.api(ctx.companyId, parseConfig(cfgRaw), as).connectionData()) }), SHARED_TOOL(), {}, { agentId: 'a', runId: 'r', companyId: COMPANY, connection: { id: 'cb', appSlug: 'azure-devops', methodKey: 'pat', settings: { botRole: 'both' }, credential: { kind: 'api_key', value: Object.values(values)[0]!, values } } });
+    return calls.find((c) => c.url.includes('dev.azure.com'))?.auth;
+  };
+  assert.equal(await run({ author_pat: 'A', reviewer_pat: 'R' }, 'author'), basic('A'));
+  assert.equal(await run({ reviewer_pat: 'R' }, 'reviewer'), basic('R'));
+});
+
+test('both-roles service principal: per-role client id and secret, cached per role', async () => {
+  clearMintedTokens();
+  const calls: Array<{ url: string; auth?: string; body?: string }> = [];
+  const deps = { fetch: fakeFetch(calls) as never, now: () => 1000 };
+  const conn = { id: 'cs', methodKey: 'service-principal', settings: { botRole: 'both', tenantId: G1, authorClientId: G2, reviewerClientId: G1 }, credential: { kind: 'api_key' as const, value: 'a-sec', values: { author_client_secret: 'a-sec', reviewer_client_secret: 'r-sec' } } };
+  await connectionAuthHeader(conn, deps, 'author');
+  await connectionAuthHeader(conn, deps, 'reviewer');
+  await connectionAuthHeader(conn, deps, 'author');
+  const bodies = calls.filter((c) => c.url.includes('login.microsoftonline.com')).map((c) => new URLSearchParams(c.body));
+  assert.equal(bodies.length, 2);
+  assert.deepEqual(bodies.map((b) => [b.get('client_id'), b.get('client_secret')]), [[G2, 'a-sec'], [G1, 'r-sec']]);
+  await assert.rejects(connectionAuthHeader({ ...conn, settings: { ...conn.settings, reviewerClientId: '' } }, deps, 'reviewer'), /reviewer .*id/);
+});
+
+test('connections made before roles had their own fields keep working', async () => {
+  const legacy = { id: 'c', methodKey: 'pat', settings: { botRole: 'reviewer' }, credential: { kind: 'api_key' as const, value: 'old-pat' } };
+  assert.equal(await connectionAuthHeader(legacy, { fetch: fakeFetch([]) as never }, 'reviewer'), basic('old-pat'));
+  await assert.rejects(connectionAuthHeader(legacy, { fetch: fakeFetch([]) as never }, 'author'), /does not serve/);
+  clearMintedTokens();
+  const calls: Array<{ url: string; auth?: string; body?: string }> = [];
+  await connectionAuthHeader({ id: 'c2', methodKey: 'service-principal', settings: { botRole: 'author', tenantId: G1, clientId: G2 }, credential: { kind: 'api_key', value: 'old-secret' } }, { fetch: fakeFetch(calls) as never, now: () => 1 }, 'author');
+  assert.equal(new URLSearchParams(calls[0]!.body).get('client_id'), G2);
+});
+
+test('the manifest declares per-role optional credential fields and a roles choice for PAT and service principal', () => {
+  const methods = appDefinition().methods as unknown as Array<{ key: string; credentialFields?: Array<{ key: string; required: boolean }>; settingsSchema: { properties: Record<string, { enum?: string[] }> } }>;
+  const pat = methods.find((m) => m.key === 'pat')!, sp = methods.find((m) => m.key === 'service-principal')!, oauth = methods.find((m) => m.key === 'microsoft')!;
+  assert.deepEqual(pat.credentialFields!.map((f) => [f.key, f.required]), [['author_pat', false], ['reviewer_pat', false]]);
+  assert.deepEqual(sp.credentialFields!.map((f) => f.key), ['author_client_secret', 'reviewer_client_secret']);
+  assert.deepEqual(pat.settingsSchema.properties.botRole!.enum, ['both', 'author', 'reviewer']);
+  assert.deepEqual(oauth.settingsSchema.properties.botRole!.enum, ['author', 'reviewer']);
+});
