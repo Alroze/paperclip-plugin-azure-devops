@@ -24,13 +24,15 @@ Webhooks, reconciling, gated actions and git access run without an agent. Under 
 
 ## Migration for an existing install
 
-1. Build and deploy this version. The legacy tools stay declared, so the host keeps working with existing profiles while you switch.
-2. On the Connections page create the connections (author, reviewer) and install them for the agents or the company.
-3. Tool profiles and agent bindings that referenced the old implicit "Use Azure DevOps" connection must be re-bound to the new connection(s): the connector's tools live under a new namespace. Add the new connection to the profiles, then remove the old one.
-4. Optionally choose the connections for background work and clear the identities in plugin settings.
+Declaring `apps` makes the host stop offering the old implicit "Use Azure DevOps" connector (plugin-app-catalog.ts returns it only when the manifest has `tools` and no `apps`). Its connection row stays but is hidden and unavailable, and tool profile entries that name the legacy tools (`mzaferyahsi.azure-devops:<tool>`) stop matching. Agents lose their Azure DevOps tools until the profiles point at the new connections. Order of operations:
+
+1. Deploy this version (merge, `npm run build`, the local install reloads). From this moment legacy access no longer works, so do the next steps straight away. The settings page shows a warning banner on every tab while any profile still names the legacy tools.
+2. Connections page: create the author and the reviewer connection (service principal or PAT), set each bot role, install them for the company or the agents.
+3. Settings, Overview: **Move agent tool access to the new connections**. For each plugin-managed profile it adds the new connection(s) (All tools: both; author and operator profiles: author; reviewer profile: reviewer), reads the profile back, and only then removes the legacy entries. It shows a result per profile, can be run again safely, and keeps the legacy access of any profile where a step fails. Profiles you made yourself are listed as "manual" and left alone.
+4. Optionally choose the connections for background work and clear the identities in plugin settings (needs the pending core API).
 
 Nothing in the settings schema changed incompatibly: `background` is a new optional block.
 
 ## Building
 
-`npm run build` bundles the worker against the host's plugin SDK (default: the installed host; override with `PLUGIN_SDK_DIR`), because the connector RPC is newer than the published `@paperclipai/plugin-sdk` 2026.1012.0. The manifest is validated with the host's own validator when it is found.
+`npm run build` bundles the worker against the host's plugin SDK (default: the fork source, /home/paperclip/projects/paperclip/packages/plugins/sdk; override with `PLUGIN_SDK_DIR`), because the connector RPC is newer than the published `@paperclipai/plugin-sdk` 2026.1012.0. The manifest is validated with the host's own validator when it is found.

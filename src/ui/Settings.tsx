@@ -5,6 +5,7 @@ import { Banner, Btn, Chip, CopyRow, Styles, ago } from './kit.tsx';
 import { GUID, issuesOf, webhookReach } from './check.ts';
 import { adoConnections, checklist, checklistProgress, type AdoConnection } from './connections.ts';
 import { Guide, PatScopes } from './Guide.tsx';
+import { planMigration, runMigration, type MigrationResult, type ProfileLike } from './migrate.ts';
 import { AUTOCOMPLETE_FIXED } from '../config.ts';
 import { Wizard, friendly } from './Wizard.tsx';
 import { call, getConfig, listAgents, listSecrets, saveConfig, errText, type AgentMeta, type SecretMeta } from './api.ts';
@@ -221,6 +222,18 @@ function StagingLightGateCard({ cfg, set, agents, setCfg }: { cfg: Cfg; set: (pa
   </Card>;
 }
 
+function MigrationCard({ plan, results, busy, onRun }: { plan: ReturnType<typeof planMigration>; results: MigrationResult[] | null; busy: boolean; onRun: () => void }) {
+  const ready = plan.filter((p) => p.state === 'ready').length;
+  return (
+    <Card title="Move agent tool access to the new connections" help="Tool profiles still name the old tools of this plugin. This adds the new author and reviewer connections to those profiles first, checks they are there, and only then removes the old entries. Run it again at any time: it only changes what is left.">
+      {plan.length ? <table aria-label="Profiles to move"><thead><tr><th scope="col">Profile</th><th scope="col">Status</th><th scope="col">What happens</th></tr></thead>
+        <tbody>{plan.map((p) => <tr key={p.profileId}><th scope="row" style={{ fontWeight: 500 }}>{p.name}</th><td><Chip label={p.state === 'ready' ? 'ready' : p.state === 'blocked' ? 'blocked' : 'manual'} t={p.state === 'ready' ? 'success' : 'warning'} /></td><td>{p.reason}</td></tr>)}</tbody></table> : <p className="hint">Nothing left to move.</p>}
+      <div className="row"><Btn primary disabled={busy || ready === 0} onClick={onRun}>Move agent tool access</Btn><span className="hint">Install the new connections for your agents first (Connections page).</span></div>
+      {results ? <ul className="issues" aria-label="Result">{results.map((r) => <li key={r.profileKey}><Chip label={r.outcome} t={r.outcome === 'moved' ? 'success' : r.outcome === 'failed' ? 'danger' : 'warning'} /> <strong>{r.name}</strong> {r.detail}</li>)}</ul> : null}
+    </Card>
+  );
+}
+
 function SetupChecklist({ items, go }: { items: ReturnType<typeof checklist>; go: (tab: string) => void }) {
   const { done, total } = checklistProgress(items);
   const mark = { done: '\u2713', warn: '!', todo: '\u25CB', optional: '\u2022' } as const;
@@ -307,6 +320,10 @@ function SettingsInner({ companyId }: { companyId: string }) {
   const [report, setReport] = useState<any>(null);
   const [botTest, setBotTest] = useState<Record<string, any>>({});
   const [connections, setConnections] = useState<AdoConnection[] | null>(null);
+  const [profiles, setProfiles] = useState<ProfileLike[] | null>(null);
+  const [moved, setMoved] = useState<MigrationResult[] | null>(null);
+  const loadProfiles = useCallback(() => call('GET', `/companies/${encodeURIComponent(companyId)}/tools/profiles`).then((r) => setProfiles(((r as { profiles?: ProfileLike[] })?.profiles) ?? [])).catch(() => setProfiles([])), [companyId]);
+  useEffect(() => { void loadProfiles(); }, [loadProfiles]);
   const [found, setFound] = useState<Array<{ projectId: string; name: string }>>([]);
   const [busy, setBusy] = useState(false);
   const [tab, setTabState] = useState<TabKey>(readTab);
@@ -373,6 +390,7 @@ function SettingsInner({ companyId }: { companyId: string }) {
   const idStatus = (role: string) => (o?.identities ?? []).find((i: any) => i.role === role);
   const errs: string[] = o?.validation?.errors ?? [];
   const warns: string[] = o?.validation?.warnings ?? [];
+  const legacyPlan = planMigration(profiles ?? [], connections ?? [], new Set());
   const issues = issuesOf(cfg);
   const blocking = issues.filter((i) => i.blocking);
   const dots: Partial<Record<TabKey, 'bad' | 'warn'>> = {
@@ -410,6 +428,7 @@ function SettingsInner({ companyId }: { companyId: string }) {
       <Styles />
       <h2>Azure DevOps</h2>
       {msg ? <Banner tone={msg.tone}>{msg.text}</Banner> : null}
+      {legacyPlan.length ? <Banner tone="warn"><strong>Agent tool access still points at the old Azure DevOps connection.</strong> Once the Azure DevOps connector is active, agents on those profiles lose their tools. Go to the Overview tab and run "Move agent tool access to the new connections".{' '}<button type="button" className="linkbtn" onClick={() => setTab('overview')}>Open Overview</button></Banner> : null}
       <SetupChecklist items={checklist({ cfg, overview: o, connections: connections ?? [] })} go={(t) => setTab(t as TabKey)} />
       {blocking.length ? (
         <Banner tone="error"><strong>{blocking.length === 1 ? '1 thing to fix before you can save' : `${blocking.length} things to fix before you can save`}</strong>
@@ -423,6 +442,7 @@ function SettingsInner({ companyId }: { companyId: string }) {
       </div>
 
       {panel('overview', <>
+        {legacyPlan.length || moved ? <MigrationCard plan={legacyPlan} results={moved} busy={busy} onRun={() => run(async () => { const r = await runMigration(call, companyId, connections ?? [], new Set()); setMoved(r); await loadProfiles(); })} /> : null}
         {o?.configured === false ? <Banner tone="info">Not set up yet. Use "Set up everything I can" below, or work through the checklist from the top.</Banner> : null}
         {errs.length ? <Banner tone="error"><ul>{errs.map((e) => <li key={e}>{e}</li>)}</ul></Banner> : null}
         {warns.length ? <Banner tone="warn"><ul>{warns.map((e) => <li key={e}>{e}</li>)}</ul></Banner> : null}

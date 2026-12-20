@@ -60,3 +60,10 @@ export function checklist({ cfg, overview, connections }: ChecklistInput): Item[
   return items;
 }
 export const checklistProgress = (items: Item[]): { done: number; total: number } => { const req = items.filter((i) => i.state !== 'optional'); return { done: req.filter((i) => i.state === 'done').length, total: req.length }; };
+
+/** Ids of the legacy implicit connections of this plugin ("Use Azure DevOps"), which stop working once the connector is declared. */
+export function legacyConnectionIds(raw: unknown): string[] {
+  const list = Array.isArray(rec(raw).connections) ? (rec(raw).connections as unknown[]) : Array.isArray(raw) ? raw : [];
+  const prefix = `plugin-${Array.from(PLUGIN_KEY, (c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('')}-`;
+  return list.flatMap((item) => { const c = rec(item), cfg = { ...rec(c.transportConfig), ...rec(c.config) }; return cfg.legacyPluginTools === true && String(cfg.sourceTemplateKey ?? '').startsWith(prefix) ? [String(c.id)] : []; });
+}
