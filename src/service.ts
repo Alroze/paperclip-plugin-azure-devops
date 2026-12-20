@@ -32,6 +32,8 @@ export type ReviewerRefresh = { result: 'refreshed' } | { result: 'skipped'; rea
 /** How long a policy must stay stuck, measured from the first look that saw it, before the automatic heal may act. */
 const STUCK_MS = 8 * 60_000;
 
+/** One burst of requests (a job) shares one credential read; nothing longer. */
+export const BACKGROUND_CREDENTIAL_MEMO_MS = 10_000;
 export class ConfigError extends Error { code = 'not_configured'; }
 /** The object exists but lies outside the repositories or projects selected in the settings. Never persisted, never acted on. */
 export class ScopeError extends Error { code = 'repo_not_in_scope'; }
@@ -134,7 +136,8 @@ export class Service {
     const host = this.host;
     let memo: { at: number; info: ConnectionInfo } | null = null;
     const header = async (): Promise<string> => {
-      if (!memo || host.now() - memo.at > 60_000) {
+      // Fetched again for every use after a few seconds: a token is never held across jobs (the host refreshes and audits each read).
+      if (!memo || host.now() - memo.at > BACKGROUND_CREDENTIAL_MEMO_MS) {
         const info = await host.connectionCredential!(companyId, connectionId);
         if (!info) throw new AdoError('ado_config', 0, 'The connection chosen for background work is not available. Pick another one in the Azure DevOps settings.');
         memo = { at: host.now(), info };

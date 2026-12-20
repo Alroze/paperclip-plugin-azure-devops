@@ -19,7 +19,8 @@ import { ConfiguredCompanies } from './configured.ts';
 import { TOOLS } from './tools/catalog.ts';
 import { makeToolRunner, settleApprovedActions } from './tools/index.ts';
 import { registerConnector } from './connector/register.ts';
-import { connectionInfoFrom } from './connector/background.ts';
+import { findPullRequests, resolveGitCredential, resolvePullRequest } from './connector/git.ts';
+import { loadConnectionInfo, type ConnectionsApi } from './connector/background.ts';
 import { reconcileStanding } from './standing/engine.ts';
 import { settleAutoComplete } from './autocomplete/engine.ts';
 import { wireOpencodeAgents } from './opencode.ts';
@@ -44,6 +45,7 @@ const requireCompany = (v: unknown): string => { if (typeof v !== 'string' || !U
 function createHost(ctx: PluginContext, db: Db): Host {
   const toRef = (i: { id: string; identifier?: string | null; status: string; assigneeAgentId?: string | null; title?: string; description?: string | null; parentId?: string | null }) =>
     ({ id: i.id, identifier: i.identifier ?? '', status: i.status, assigneeAgentId: i.assigneeAgentId ?? null, title: i.title, description: i.description ?? undefined, parentId: i.parentId });
+  const connections = (ctx as never as { connections?: ConnectionsApi }).connections;
   return {
     db, now: () => Date.now(), uuid: () => randomUUID(),
     log: { info: (m, x) => ctx.logger.info(m, x), warn: (m, x) => ctx.logger.warn(m, x), error: (m, x) => ctx.logger.error(m, x) },
@@ -58,9 +60,7 @@ function createHost(ctx: PluginContext, db: Db): Host {
     // Only companies delivered through onConfigChanged are read: the host refuses config.get for any other company, and each refusal was logged as an error.
     configuredCompanies: () => configured.list((companyId) => ctx.config.get(companyId)),
     // Core's connection API for background work (list / getCredential). Present only on hosts that have it.
-    ...(typeof (ctx as never as { connections?: { getCredential?: unknown } }).connections?.getCredential === 'function' ? {
-      connectionCredential: async (companyId: string, connectionId: string) => connectionInfoFrom(await (ctx as never as { connections: { getCredential(i: { companyId: string; connectionId: string }): Promise<unknown> } }).connections.getCredential({ companyId, connectionId }), connectionId),
-    } : {}),
+    ...(connections ? { connectionCredential: (companyId: string, connectionId: string) => loadConnectionInfo(connections, companyId, connectionId) } : {}),
     resolveSecret: (companyId, ref, configPath) => ctx.secrets.resolve({ type: 'secret_ref', secretId: ref.secretId, ...(ref.version !== undefined ? { version: ref.version as string | number } : {}) } as never, { companyId, configPath }),
     issues: {
       async findByIdentifier(companyId, key) {
@@ -125,6 +125,12 @@ let rt: Runtime | null = null;
 const configured = new ConfiguredCompanies();
 const need = (): Runtime => { if (!rt) throw new Error('plugin not ready'); return rt; };
 
+const gitHooks = {
+  async onResolveGitCredential(request: Parameters<typeof resolveGitCredential>[1]) { return resolveGitCredential(need().svc, request); },
+  async onResolvePullRequest(params: { companyId: string; url: string }) { return resolvePullRequest(need().svc, params); },
+  async onFindPullRequests(params: Parameters<typeof findPullRequests>[1]) { return findPullRequests(need().svc, params); },
+};
+
 const plugin = definePlugin({
   multiCompanyConfig: true,
 
@@ -177,6 +183,15 @@ const plugin = definePlugin({
       const base = (cfg?.webhook.publicBaseUrl ?? 'https://<your-paperclip-host>').replace(/\/+$/, '');
       return { url: `${base}/api/plugins/${manifest.id}/webhooks/ado`, header: 'X-Paperclip-Hook-Token', basicAuthUser: cfg?.webhook.basicAuthUser ?? 'paperclip', events: ['git.pullrequest.created', 'git.pullrequest.updated', 'git.pullrequest.merged', 'build.complete', 'ms.vss-pipelines.run-state-changed-event'], resourceDetailsToSend: 'Minimal' };
     };
+
+    // This plugin's connections (non-secret metadata) from the host; null on a host without the connections API, and the page then reads the Connections-page API.
+    ctx.data.register('connections', async (p) => {
+      const companyId = requireCompany(p.companyId);
+      const api = (ctx as never as { connections?: ConnectionsApi }).connections;
+      if (!api) return null;
+      try { return (await api.list({ companyId })).filter((c) => c.appSlug === 'azure-devops').map((c) => ({ id: c.id, name: c.name, methodKey: c.methodKey, ownership: c.ownership, health: c.health, enabled: c.enabled, botRole: c.settings?.botRole ?? null })); }
+      catch (e) { ctx.logger.warn('listing connections failed', { error: String((e as Error)?.message ?? e).slice(0, 160) }); return null; }
+    });
 
     ctx.data.register('overview', async (p) => {
       const companyId = requireCompany(p.companyId);
@@ -520,6 +535,10 @@ const plugin = definePlugin({
       if (outcome.result === 'rejected') r.log.warn('webhook rejected', { reason: outcome.reason });
     } catch (e) { r.log.error('webhook handling failed', { error: String(e).slice(0, 200) }); }
   },
+
+  // Git hosting provider for Azure DevOps remotes (host-side git: managed checkouts, workspace preparation; PR lookup).
+  // Spread from a variable: these hooks are newer than the published SDK types this file is checked against; the host SDK it is bundled with has them.
+  ...gitHooks,
 
   async onValidateConfig(config) {
     const cfg = parseConfig(config);

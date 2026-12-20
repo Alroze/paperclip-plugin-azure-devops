@@ -3,7 +3,7 @@ import { ErrorBoundary, usePluginAction, usePluginData } from '@paperclipai/plug
 import type { PluginCompanySettingsPageProps } from '@paperclipai/plugin-sdk/ui';
 import { Banner, Btn, Chip, CopyRow, Styles, ago } from './kit.tsx';
 import { GUID, issuesOf, webhookReach } from './check.ts';
-import { adoConnections, checklist, checklistProgress, type AdoConnection } from './connections.ts';
+import { adoConnections, fromWorker, checklist, checklistProgress, type AdoConnection } from './connections.ts';
 import { Guide, PatScopes } from './Guide.tsx';
 import { planMigration, runMigration, type MigrationResult, type ProfileLike } from './migrate.ts';
 import { AUTOCOMPLETE_FIXED } from '../config.ts';
@@ -305,6 +305,7 @@ const MODES = [
 
 function SettingsInner({ companyId }: { companyId: string }) {
   const overview = usePluginData<any>('overview', { companyId });
+  const connData = usePluginData<unknown>('connections', { companyId });
   const test = usePluginAction('test-connection');
   const discover = usePluginAction('discover');
   const discoverRepos = usePluginAction('discover-repos');
@@ -338,10 +339,15 @@ function SettingsInner({ companyId }: { companyId: string }) {
   }, [companyId]);
 
   useEffect(() => {
+    if (connData.loading) return;
     let live = true;
-    call('GET', `/companies/${encodeURIComponent(companyId)}/tools/connections`).then((r) => live && setConnections(adoConnections(r))).catch(() => live && setConnections([]));
+    // The host's own connection list through the worker; the Connections-page API is the fallback on a host without it.
+    Promise.resolve(fromWorker(connData.data))
+      .then(async (viaWorker) => viaWorker ?? adoConnections(await call('GET', `/companies/${encodeURIComponent(companyId)}/tools/connections`)))
+      .then((list) => { if (live) setConnections(list); })
+      .catch(() => live && setConnections([]));
     return () => { live = false; };
-  }, [companyId]);
+  }, [companyId, connData.data, connData.loading]);
 
   const dirty = cfg !== null && JSON.stringify(cfg) !== saved;
   useEffect(() => {
@@ -594,7 +600,7 @@ function SettingsInner({ companyId }: { companyId: string }) {
           <Check id="ps" checked={rv.publishStatus !== false} onChange={(v) => set({ review: { ...rv, publishStatus: v } })}>Publish the {rv.statusGenre ?? 'paperclip'}/{rv.statusName ?? 'review'} status on pull requests</Check>
           <Guide block="statusPolicy"><p className="hint">The status to select is named <span className="mono">{rv.statusGenre ?? 'paperclip'}/{rv.statusName ?? 'review'}</span>.</p></Guide>
         </Card>
-        <Card title="Limits">
+        <Card title="Limits" help="How often the background jobs (reconciling, webhook inbox) run is set by an instance admin in the plugin's job schedules, not here.">
           <div className="field"><label htmlFor="mtc">Tool calls per run</label><input id="mtc" type="number" min={5} max={1000} value={cfg.limits?.maxToolCallsPerRun ?? 60} onChange={(e) => set({ limits: { ...(cfg.limits ?? {}), maxToolCallsPerRun: Math.min(1000, Math.max(5, Number(e.target.value) || 60)) } })} style={{ maxWidth: 120 }} /><span className="hint">How many Azure DevOps tool calls one agent run may make. Default 60.</span></div>
         </Card>
       </>)}
@@ -607,7 +613,7 @@ function SettingsInner({ companyId }: { companyId: string }) {
           <p>{cfg.identities?.admin ? <Chip label="configured" t="success" /> : <Chip label="not set" />}</p>
         </Card>
         <Guide block="admin" />
-        <Card title="Git access for agents" help="Plain git over HTTPS with no SSH key on disk. Set up from the Overview tab."><Guide block="git" /></Card>
+        <Card title="Git access" help="Paperclip's own git work uses the author bot automatically. Agent shells use the helper set up from the Overview tab."><Guide block="git" /></Card>
         <StagingLightGateCard cfg={cfg} set={set} agents={agents} setCfg={setCfg} />
         <VariableGroupsCard cfg={cfg} secrets={secrets} set={set} />
         <ReleaseBundleCard cfg={cfg} set={set} agents={agents} />

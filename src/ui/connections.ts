@@ -67,3 +67,9 @@ export function legacyConnectionIds(raw: unknown): string[] {
   const prefix = `plugin-${Array.from(PLUGIN_KEY, (c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('')}-`;
   return list.flatMap((item) => { const c = rec(item), cfg = { ...rec(c.transportConfig), ...rec(c.config) }; return cfg.legacyPluginTools === true && String(cfg.sourceTemplateKey ?? '').startsWith(prefix) ? [String(c.id)] : []; });
 }
+
+/** The worker's `connections` data (host metadata, no credentials) as page rows. Null when the host has no such API. */
+export function fromWorker(raw: unknown): AdoConnection[] | null {
+  if (!Array.isArray(raw)) return null;
+  return raw.map((x) => { const c = rec(x); const role = c.botRole; return { id: String(c.id), name: String(c.name ?? 'Azure DevOps'), methodKey: String(c.methodKey ?? ''), botRole: role === 'author' || role === 'reviewer' ? role : null, ownership: String(c.ownership ?? ''), companyOwned: c.ownership === 'company' && c.enabled !== false, health: String(c.health ?? 'unknown'), message: null }; });
+}

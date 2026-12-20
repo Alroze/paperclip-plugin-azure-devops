@@ -71,7 +71,7 @@ The decision PATCH is exactly `[{approvalId,status,comment}]` at `pipelines/appr
 1. After board approval `ad16c9d9-168d-49e5-b090-611ce20dc422`, an Azure DevOps administrator creates the least-privilege credential (short-lived PAT or Entra app) with the Administrator security role on the environment `kippiowl-staging` and the four named Secure Files, plus project read. Nothing wider. The plugin never grants or edits Azure DevOps permissions itself.
 2. Bind the credential's secret ids as Paperclip secrets and set them in `identities.admin` (secret refs only; they must differ from every other bound secret).
 3. Set the `platformAdmin` config: `enabled: true`, and the allowlists (`environments`, `secureFiles`, `pipelineIds`). Empty lists allow nothing.
-4. Upgrade the installed plugin with `scripts/upgrade-live.sh` (it re-applies the host envelope patch; it does not touch settings or secrets).
+4. Upgrade the installed plugin with `scripts/upgrade-live.sh` (it does not touch settings or secrets).
 5. PlatformEng (operator role) can then use the seven tools. The two write tools put a confirmation card on the issue that a person approves; approver agents cannot decide them. The `/api/plugins/tools` listing only shows the tools after this install step.
 
 Pipeline 141 stays disabled; these tools never run pipelines. Every write is audited with resolved target ids and outcome, never secrets.

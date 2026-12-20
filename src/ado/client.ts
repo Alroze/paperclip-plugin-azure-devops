@@ -112,6 +112,9 @@ export class AdoClient {
     return `Bearer ${this.token.value}`;
   }
 
+  /** The Authorization header value (`Bearer ...` or `Basic ...`) for git over HTTPS. A credential: never log it or return it as tool output. */
+  authorizationHeader(): Promise<string> { return this.authHeader(); }
+
   /** A fresh-enough access token for git over HTTPS (Entra) or the PAT. Callers must treat it as a credential: never log or return it to an agent as tool output. */
   async accessToken(): Promise<{ token: string; expiresAt: number | null }> {
     const header = await this.authHeader();

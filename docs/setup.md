@@ -81,6 +81,7 @@ The webhook password and header value are shown once when the panel creates them
 
 Uninstall: `paperclipai plugin uninstall mzaferyahsi.azure-devops`, and `sudo host/install-git-access.sh --uninstall`.
 
+
 ## Azure-side setup reference
 
 The settings page shows these same steps next to the fields they relate to (collapsible "How to set this up in Azure" panels). Menu names follow the current Microsoft Entra admin center and Azure DevOps; if a label has moved, follow the Microsoft Learn link.
@@ -101,13 +102,14 @@ The settings page shows these same steps next to the fields they relate to (coll
 
 ### Set up "Sign in with Microsoft" in Azure
 
-1. Microsoft Entra admin center, Entra ID, App registrations, New registration. Choose the supported account types (single tenant is the safest).
-2. Under Redirect URI choose Web and paste the exact redirect URI Paperclip shows when you start the connection on the Connections page (use its copy button). Browser redirects work even when Paperclip is on a private network, because only your browser has to reach it.
-3. API permissions, Add a permission, Azure DevOps, Delegated permissions, tick user_impersonation, Add permissions. An admin may need to grant consent.
-4. Certificates & secrets, New client secret: copy the VALUE and note its expiry. Paste the application (client) id and the secret on the Connections page.
-5. Directory (tenant) ID and Application (client) ID are on the app Overview page.
+1. On the Connections page choose Azure DevOps, then "Sign in with Microsoft". Paperclip shows the redirect URI for your instance: copy it with its copy button (you need it in step 2). Browser redirects work even when Paperclip is on a private network, because only your browser has to reach it.
+2. Microsoft Entra admin center, Entra ID, App registrations, New registration. Choose the supported account types (single tenant is the safest), set the redirect URI type to Web and paste the value from step 1.
+3. API permissions, Add a permission, Azure DevOps, Delegated permissions, tick user_impersonation, Add permissions. If the button "Grant admin consent" is shown and your organization requires it, use it.
+4. Certificates & secrets, New client secret: copy the VALUE straight away and note its expiry.
+5. Overview page: copy the Directory (tenant) ID and the Application (client) ID. Back on the Connections page enter the tenant id in the connection settings (or "organizations" to allow any work account), the bot role, and the client id and secret when asked, then sign in.
+6. The sign-in acts as that account. For a shared connection sign in with a dedicated bot account that is a member of the Azure DevOps organization (access level Basic) and has the project permissions the role needs.
 
-> This method needs a Paperclip host that supports OAuth for plugin connectors. If you do not see it on the Connections page, use a service principal or a PAT.
+> Paperclip refreshes the sign-in for you. If the account loses access or its password policy forces a new sign-in, the connection turns unhealthy: sign in again on the Connections page.
 
 - [Entra app registrations](https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade)
 - [Microsoft Learn: Entra OAuth for Azure DevOps](https://learn.microsoft.com/azure/devops/integrate/get-started/authentication/entra-oauth)
@@ -154,13 +156,16 @@ Scopes per bot role:
 
 - [Microsoft Learn: library security](https://learn.microsoft.com/azure/devops/pipelines/library/)
 
-### Set up git access for agents
+### Set up git access
 
-1. Make sure the author bot can Contribute and Create branch in each project (see the service principal or PAT steps).
-2. On the Paperclip host run the one command the setup panel prints (sudo host/install-git-access.sh ...), then press "Apply to all runs". Re-run it when you add projects.
+1. Make sure the author bot can Contribute and Create branch in each project (see the service principal, sign-in or PAT steps).
+2. Paperclip itself (managed checkouts, workspace preparation, pull request lookup) gets git credentials from this plugin automatically for repositories in the projects you selected; nothing to install for that.
+3. Agents running git in their own shell are not covered by that yet. For them, run the one command the setup panel prints on the Paperclip host (sudo host/install-git-access.sh ...), then press "Apply to all runs". Re-run it when you add projects.
 
 ## Connections page and the setup checklist
 
 The settings page starts with a **Setup checklist** ticked from real state: organization, author and reviewer bot health, projects, agent roles and whether webhooks are delivering (webhooks are optional; without them the reconciler covers it).
 
 Credentials can be entered once on the Paperclip **Connections** page (Connect Azure DevOps) instead of in plugin settings. See `docs/connector.md`.
+
+How often the background jobs run is set by an instance admin in the plugin's job schedules.

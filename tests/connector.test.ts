@@ -4,7 +4,7 @@ import { TOOLS } from '../src/tools/catalog.ts';
 import { botRolesFor, toolAllowedForBot, toolsForBot } from '../src/connector/roles.ts';
 import { clearMintedTokens, connectionAuthHeader } from '../src/connector/auth.ts';
 import { handleConnectorCall, registerConnector } from '../src/connector/register.ts';
-import { connectionInfoFrom } from '../src/connector/background.ts';
+import { connectionInfoFrom, loadConnectionInfo } from '../src/connector/background.ts';
 import { appDefinition } from '../src/connector/app-def.ts';
 import { parseConfig, validateConfig } from '../src/config.ts';
 import { Service } from '../src/service.ts';
@@ -140,20 +140,24 @@ test('a role with a background connection needs no identity in the settings; oth
   assert.ok(!ok.some((e) => /^(author|reviewer):/.test(e)), ok.join('; '));
 });
 
-test('connectionInfoFrom accepts api_key and oauth credentials and nothing else', () => {
-  assert.equal(connectionInfoFrom({ methodKey: 'pat', credential: { kind: 'api_key', value: 'v' } }, 'c')?.credential?.kind, 'api_key');
-  assert.equal(connectionInfoFrom({ methodKey: 'microsoft', credential: { kind: 'oauth', accessToken: 'a', expiresAt: 5 } }, 'c')?.credential?.kind, 'oauth');
-  assert.equal(connectionInfoFrom({ credential: { kind: 'x' } }, 'c'), null);
-  assert.equal(connectionInfoFrom(null, 'c'), null);
+test('connectionInfoFrom joins metadata and credential, and only for company-owned enabled connections of this connector', () => {
+  const sum = (over: object = {}) => ({ id: 'c', name: 'n', appSlug: 'azure-devops', methodKey: 'pat', ownership: 'company' as const, health: 'healthy', enabled: true, settings: { botRole: 'author' }, ...over });
+  assert.equal(connectionInfoFrom(sum(), { kind: 'api_key', value: 'v' })?.credential?.kind, 'api_key');
+  assert.equal(connectionInfoFrom(sum({ methodKey: 'microsoft' }), { kind: 'oauth', accessToken: 'a', expiresAt: '2030-01-01T00:00:00Z' })?.credential?.kind, 'oauth');
+  assert.equal(connectionInfoFrom(sum({ ownership: 'personal' }), { kind: 'api_key', value: 'v' }), null);
+  assert.equal(connectionInfoFrom(sum({ enabled: false }), { kind: 'api_key', value: 'v' }), null);
+  assert.equal(connectionInfoFrom(sum({ appSlug: 'default' }), { kind: 'api_key', value: 'v' }), null);
+  assert.equal(connectionInfoFrom(sum(), { kind: 'x' }), null);
+  assert.equal(connectionInfoFrom(undefined, null), null);
 });
 
-test('manifest connector surface: PAT and service principal are published, OAuth only on request, tool names untouched', async () => {
+test('manifest connector surface: all three methods are published, tool names untouched', async () => {
   const def = appDefinition();
-  assert.deepEqual(def.methods.map((m) => m.key), ['service-principal', 'pat']);
-  assert.deepEqual(appDefinition(true).methods.map((m) => m.key), ['microsoft', 'service-principal', 'pat']);
+  assert.deepEqual(def.methods.map((m) => m.key), ['microsoft', 'service-principal', 'pat']);
+  assert.deepEqual(appDefinition(false).methods.map((m) => m.key), ['service-principal', 'pat']);
   for (const m of def.methods) { assert.equal(m.transport, 'plugin'); assert.deepEqual(m.tools, { kind: 'dynamic' }); assert.ok(((m as { credentialFields?: Array<{ secret: boolean; type: string }> }).credentialFields ?? []).every((f) => f.secret === true && f.type === 'password')); }
   const manifest = (await import('../manifest.json', { with: { type: 'json' } })).default as { tools: Array<{ name: string }>; capabilities: string[]; apps: unknown[] };
-  assert.ok(manifest.capabilities.includes('connectors.provide') && manifest.capabilities.includes('agent.tools.register'));
+  for (const c of ['connectors.provide', 'agent.tools.register', 'connections.credentials.read', 'git.credentials.provide', 'git.pull-requests.resolve']) assert.ok(manifest.capabilities.includes(c), c);
   assert.equal(manifest.apps.length, 1);
   assert.deepEqual(manifest.tools.map((t) => t.name), TOOLS.map((t) => t.name));
 });

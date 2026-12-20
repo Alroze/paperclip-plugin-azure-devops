@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 // Prefer the host's own validator (it knows connectors); fall back to the published package.
-const hostShared = (process.env.PLUGIN_SDK_DIR ?? "/home/paperclip/projects/paperclip/packages/plugins/sdk").replace(/plugins\/sdk$|plugin-sdk$/, () => "shared");
+const hostShared = (process.env.PLUGIN_SDK_DIR ?? "/home/paperclip/projects/paperclip-worktrees/plugin-host-extensions/packages/plugins/sdk").replace(/plugins\/sdk$|plugin-sdk$/, () => "shared");
 const sharedDir = fs.existsSync(`${hostShared}/dist/validators/plugin.js`) ? hostShared : "../node_modules/@paperclipai/shared";
 console.log(`validating with ${sharedDir}`);
 const { pluginManifestV1Schema } = require(`${sharedDir}/dist/validators/plugin.js`);

@@ -27,19 +27,22 @@ export const SP_METHOD = {
 } as const;
 
 /**
- * Sign in with Microsoft (delegated OAuth). NOT in manifest.apps yet: the installed host rejects `auth: "oauth"` on plugin-served methods.
- * It is added by scripts/sync-manifest.mjs when PUBLISH_OAUTH_METHOD=1 is set, once the host accepts it (see docs/connector.md).
- * The call path already handles `{ kind: 'oauth', accessToken }` credentials (src/connector/auth.ts).
+ * Sign in with Microsoft (delegated OAuth, customer-supplied app registration). The host fills {tenantId} in the endpoints from the connection's settings
+ * (values must match [A-Za-z0-9._-]{1,128}: a tenant GUID, or "organizations" for any work account) and refreshes the token for every call.
+ * Scope: `user_impersonation` is the explicit delegated permission of the Azure DevOps resource; `.default` would mean "whatever is consented" and is meant
+ * for client-credentials, so the explicit scope is used, with offline_access so the host can refresh the sign-in.
  */
+export const AZDO_RESOURCE = '499b84ac-1321-427f-aa17-267ca6975798';
 export const OAUTH_METHOD = {
   ...base, key: METHOD_OAUTH, label: 'Sign in with Microsoft', auth: 'oauth', oauthClientSecretRequired: true,
-  whenToUse: 'Each person signs in with their own Microsoft account. Actions are taken as that person.',
-  settingsSchema: { type: 'object', properties: { botRole, tenantId: { type: 'string', title: 'Tenant id', description: 'Directory (tenant) ID, or "organizations" to allow any work account.' } }, required: ['botRole', 'tenantId'], additionalProperties: false },
-  defaults: { authorizationEndpoint: 'https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize', tokenEndpoint: 'https://login.microsoftonline.com/organizations/oauth2/v2.0/token', scopesHint: ['499b84ac-1321-427f-aa17-267ca6975798/user_impersonation', 'offline_access'] },
-  guidanceMd: 'Register an application in Microsoft Entra ID with the redirect URI shown by Paperclip, grant it the Azure DevOps user_impersonation delegated permission, create a client secret, and enter its client id and secret here.',
+  whenToUse: 'Sign in with a Microsoft work account. Actions are taken as that account, so use a dedicated bot account for a shared connection.',
+  settingsSchema: { type: 'object', properties: { botRole, tenantId: { type: 'string', title: 'Tenant id', description: 'Directory (tenant) ID of the Microsoft Entra tenant, or "organizations" to allow any work account.', pattern: '^[A-Za-z0-9._-]{1,128}$' } }, required: ['botRole', 'tenantId'], additionalProperties: false },
+  defaults: { authorizationEndpoint: 'https://login.microsoftonline.com/{tenantId}/oauth2/v2.0/authorize', tokenEndpoint: 'https://login.microsoftonline.com/{tenantId}/oauth2/v2.0/token', scopesHint: [`${AZDO_RESOURCE}/user_impersonation`, 'offline_access'] },
+  guidanceMd: 'Register an application in Microsoft Entra ID with the redirect URI shown on this page, grant it the Azure DevOps user_impersonation delegated permission, create a client secret, then enter the tenant id here and the application (client) id and secret when asked. [Microsoft Learn: Entra OAuth for Azure DevOps](https://learn.microsoft.com/azure/devops/integrate/get-started/authentication/entra-oauth).',
+  consoleLinks: { register: 'https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade', docs: 'https://learn.microsoft.com/azure/devops/integrate/get-started/authentication/entra-oauth' },
 } as const;
 
-export function appDefinition(includeOauth = false) {
+export function appDefinition(includeOauth = true) {
   return {
     schemaVersion: 1, slug: APP_SLUG, name: 'Azure DevOps',
     description: 'Give agents pull requests, reviews, pipelines and work items in Azure DevOps, with separate author and reviewer identities.',

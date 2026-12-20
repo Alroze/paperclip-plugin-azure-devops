@@ -30,6 +30,7 @@ export async function connectionAuthHeader(conn: ConnectionInfo, deps: AuthDeps)
   const cred = conn.credential;
   if (!cred) throw new AdoError('ado_config', 0, 'This connection has no credential. Reconnect it on the Connections page.');
   if (cred.kind === 'oauth') {
+    if (cred.expiresAt !== undefined) { const at = typeof cred.expiresAt === 'number' ? cred.expiresAt : Date.parse(cred.expiresAt); if (Number.isFinite(at) && at <= (deps.now ?? Date.now)()) throw new AdoError('ado_auth', 401, 'The Microsoft sign-in has expired. Sign in again on the Connections page.'); }
     if (!cred.accessToken) throw new AdoError('ado_config', 0, 'The sign-in has no access token. Reconnect it on the Connections page.');
     return `Bearer ${cred.accessToken}`;
   }

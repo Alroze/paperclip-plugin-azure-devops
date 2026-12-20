@@ -25,14 +25,15 @@ export const GUIDE: Record<string, GuideBlock> = {
   oauth: {
     id: 'oauth', title: 'How to set up "Sign in with Microsoft" in Azure',
     steps: [
-      'Microsoft Entra admin center, Entra ID, App registrations, New registration. Choose the supported account types (single tenant is the safest).',
-      'Under Redirect URI choose Web and paste the exact redirect URI Paperclip shows when you start the connection on the Connections page (use its copy button). Browser redirects work even when Paperclip is on a private network, because only your browser has to reach it.',
-      'API permissions, Add a permission, Azure DevOps, Delegated permissions, tick user_impersonation, Add permissions. An admin may need to grant consent.',
-      'Certificates & secrets, New client secret: copy the VALUE and note its expiry. Paste the application (client) id and the secret on the Connections page.',
-      'Directory (tenant) ID and Application (client) ID are on the app Overview page.',
+      'On the Connections page choose Azure DevOps, then "Sign in with Microsoft". Paperclip shows the redirect URI for your instance: copy it with its copy button (you need it in step 2). Browser redirects work even when Paperclip is on a private network, because only your browser has to reach it.',
+      'Microsoft Entra admin center, Entra ID, App registrations, New registration. Choose the supported account types (single tenant is the safest), set the redirect URI type to Web and paste the value from step 1.',
+      'API permissions, Add a permission, Azure DevOps, Delegated permissions, tick user_impersonation, Add permissions. If the button "Grant admin consent" is shown and your organization requires it, use it.',
+      'Certificates & secrets, New client secret: copy the VALUE straight away and note its expiry.',
+      'Overview page: copy the Directory (tenant) ID and the Application (client) ID. Back on the Connections page enter the tenant id in the connection settings (or "organizations" to allow any work account), the bot role, and the client id and secret when asked, then sign in.',
+      'The sign-in acts as that account. For a shared connection sign in with a dedicated bot account that is a member of the Azure DevOps organization (access level Basic) and has the project permissions the role needs.',
     ],
     links: [{ label: 'Entra app registrations', href: 'https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade' }, { label: 'Microsoft Learn: Entra OAuth for Azure DevOps', href: `${LEARN}/azure/devops/integrate/get-started/authentication/entra-oauth` }],
-    note: 'This method needs a Paperclip host that supports OAuth for plugin connectors. If you do not see it on the Connections page, use a service principal or a PAT.',
+    note: 'Paperclip refreshes the sign-in for you. If the account loses access or its password policy forces a new sign-in, the connection turns unhealthy: sign in again on the Connections page.',
   },
   pat: {
     id: 'pat', title: 'How to create a personal access token in Azure DevOps',
@@ -75,10 +76,11 @@ export const GUIDE: Record<string, GuideBlock> = {
     links: [{ label: 'Microsoft Learn: library security', href: `${LEARN}/azure/devops/pipelines/library/` }],
   },
   git: {
-    id: 'git', title: 'How to set up git access for agents',
+    id: 'git', title: 'How to set up git access',
     steps: [
-      'Make sure the author bot can Contribute and Create branch in each project (see the service principal or PAT steps).',
-      'On the Paperclip host run the one command the setup panel prints (sudo host/install-git-access.sh ...), then press "Apply to all runs". Re-run it when you add projects.',
+      'Make sure the author bot can Contribute and Create branch in each project (see the service principal, sign-in or PAT steps).',
+      'Paperclip itself (managed checkouts, workspace preparation, pull request lookup) gets git credentials from this plugin automatically for repositories in the projects you selected; nothing to install for that.',
+      'Agents running git in their own shell are not covered by that yet. For them, run the one command the setup panel prints on the Paperclip host (sudo host/install-git-access.sh ...), then press "Apply to all runs". Re-run it when you add projects.',
     ],
     links: [],
   },

@@ -66,3 +66,24 @@ export function isAllowedAdoHost(host: string, org: string): boolean {
   return h === 'dev.azure.com' || h === `${org.toLowerCase()}.visualstudio.com` || h === 'vssps.dev.azure.com' ||
     h === 'app.vssps.visualstudio.com' || h === 'login.microsoftonline.com';
 }
+
+export interface AdoRepoRef { org: string; project: string; repo: string; hostForm: 'dev.azure.com' | 'visualstudio.com' }
+/** An https git remote of an Azure DevOps repository: https://dev.azure.com/org/project/_git/repo, https://org.visualstudio.com/[DefaultCollection/]project/_git/repo, with or without user info. */
+export function parseGitRemote(raw: string): AdoRepoRef | null {
+  let u: URL;
+  try { u = new URL(raw); } catch { return null; }
+  if (u.protocol !== 'https:') return null;
+  const host = u.hostname.toLowerCase();
+  const segs = u.pathname.split('/').filter(Boolean).map(dec);
+  if (segs.some((x) => x === null)) return null;
+  let parts = segs as string[];
+  let org: string, hostForm: AdoRepoRef['hostForm'];
+  if (host === 'dev.azure.com') { if (!parts.length) return null; org = parts[0]!; parts = parts.slice(1); hostForm = 'dev.azure.com'; }
+  else if (host.endsWith('.visualstudio.com') && host.split('.').length === 3) { org = host.split('.')[0]!; hostForm = 'visualstudio.com'; if (parts[0]?.toLowerCase() === 'defaultcollection') parts = parts.slice(1); }
+  else return null;
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,49}$/.test(org)) return null;
+  // <project>/_git/<repo> (the repo may be followed by nothing else); the project is omitted when it has the repository's name: <org>/_git/<repo>
+  if (parts.length === 3 && parts[1]!.toLowerCase() === '_git') { const [project, , repo] = parts as [string, string, string]; return NAME.test(project) && NAME.test(repo) ? { org, project, repo: repo.replace(/\.git$/, ''), hostForm } : null; }
+  if (parts.length === 2 && parts[0]!.toLowerCase() === '_git') { const repo = parts[1]!.replace(/\.git$/, ''); return NAME.test(repo) ? { org, project: repo, repo, hostForm } : null; }
+  return null;
+}
