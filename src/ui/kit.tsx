@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 export const css = `
 .ado{display:grid;gap:16px;font-size:13px;min-width:0;max-width:1000px}.ado *{box-sizing:border-box}
 .ado h2{font-size:16px;margin:0}.ado h3{font-size:14px;margin:0}.ado p{margin:0}.ado .muted{color:var(--muted-foreground)}
@@ -36,6 +36,11 @@ export const css = `
 .ado .two{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:640px){.ado .two{grid-template-columns:1fr}}
 .ado input[type=number],.ado input[type=password],.ado input[type=search]{padding:6px 8px;min-height:28px;border:1px solid var(--border);border-radius:6px;background:transparent;color:var(--foreground);max-width:100%}
 .ado details.sub>summary{cursor:pointer;font-weight:600}
+.ado .err{color:var(--destructive);font-size:12px}.ado input[aria-invalid=true]{border-color:var(--destructive)}
+.ado .copy{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.ado .copy .mono{flex:1;min-width:200px;padding:4px 8px;border:1px solid var(--border);border-radius:6px}
+.ado .issues{margin:0;padding-left:18px;display:grid;gap:2px}.ado .linkbtn{appearance:none;border:0;background:none;padding:0;color:inherit;text-decoration:underline;cursor:pointer;font:inherit}
+.ado ol.steps{margin:0;padding-left:20px;display:grid;gap:4px}
+.ado details.adv>summary{cursor:pointer;font-weight:600;padding:2px 0}
 .ado .opt label{font-weight:400}.ado .opt label>.hint{display:block}
 `;
 export const Styles = () => <style>{css}</style>;
@@ -48,3 +53,18 @@ export const ago = (iso?: string | null): string => {
 };
 export const tone = (t?: string): string => (t === 'success' ? 'success' : t === 'danger' ? 'danger' : t === 'warning' ? 'warning' : t === 'info' ? 'info' : '');
 export const Chip = ({ label, t }: { label: string; t?: string }) => <span className={`chip ${tone(t)}`}>{label}</span>;
+
+/** Copy a value to the clipboard and say so. Works without the async clipboard API (plain http, older embeds). */
+export function CopyBtn({ value, label }: { value: string; label: string }) {
+  const [done, setDone] = useState(false);
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(value); } catch {
+      const t = document.createElement('textarea'); t.value = value; t.setAttribute('readonly', ''); t.style.position = 'fixed'; t.style.opacity = '0'; document.body.appendChild(t); t.select();
+      try { document.execCommand('copy'); } catch { /* nothing more to try */ } t.remove();
+    }
+    setDone(true); setTimeout(() => setDone(false), 1800);
+  };
+  return <button type="button" className="btn" onClick={copy} aria-label={`Copy ${label}`}>{done ? 'Copied' : 'Copy'}<span role="status" className="sr-only" style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}>{done ? `${label} copied` : ''}</span></button>;
+}
+/** A labelled, copyable value (a URL, a header name). */
+export const CopyRow = ({ label, value }: { label: string; value: string }) => <div className="field"><span className="field-label" style={{ fontWeight: 600 }}>{label}</span><div className="copy"><span className="mono">{value}</span><CopyBtn value={value} label={label} /></div></div>;

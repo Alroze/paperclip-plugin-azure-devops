@@ -225,7 +225,9 @@ const plugin = definePlugin({
       const cfg = await host.config(companyId);
       if (!cfg) throw new ConfigError('Save the organization and identities first');
       const results: unknown[] = [];
-      for (const role of ['author', 'reviewer'] as const) {
+      // `role` is optional: the settings page tests a single bot from its own card. Anything else tests both.
+      const only = (p as { role?: unknown }).role;
+      for (const role of (only === 'author' || only === 'reviewer' ? [only] : ['author', 'reviewer']) as Array<'author' | 'reviewer'>) {
         const api = svc.api(companyId, cfg, role);
         try {
           const me = await api.connectionData();

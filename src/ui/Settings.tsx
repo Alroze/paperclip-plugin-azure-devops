@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ErrorBoundary, usePluginAction, usePluginData } from '@paperclipai/plugin-sdk/ui';
 import type { PluginCompanySettingsPageProps } from '@paperclipai/plugin-sdk/ui';
-import { Banner, Btn, Chip, Styles, ago } from './kit.tsx';
+import { Banner, Btn, Chip, CopyRow, Styles, ago } from './kit.tsx';
+import { GUID, issuesOf, webhookReach, type TabId } from './check.ts';
+import { AUTOCOMPLETE_FIXED } from '../config.ts';
 import { Wizard, friendly } from './Wizard.tsx';
 import { getConfig, listAgents, listSecrets, saveConfig, errText, type AgentMeta, type SecretMeta } from './api.ts';
 import { dutyOn, dutyWarnings, setDuty, type Duty } from './matrix.ts';
@@ -35,8 +37,8 @@ function SecretSelect({ label, value, secrets, onChange, hint }: { label: string
 }
 
 
-/** Staging release bundle (0.17.0): one human approval for the build (140) and deploy (138) pair. Off by default; every value is validated by the plugin when saved. */
-function ReleaseBundleCard({ cfg, set }: { cfg: Cfg; set: (patch: Cfg) => void }) {
+/** Staging release bundle (0.17.0): one human approval for a build pipeline and a deploy pipeline pair. Off by default; every value is validated by the plugin when saved. */
+function ReleaseBundleCard({ cfg, set, agents }: { cfg: Cfg; set: (patch: Cfg) => void; agents: AgentMeta[] }) {
   const pa: Cfg = cfg.platformAdmin ?? {};
   const da: Cfg = pa.deployApproval ?? {};
   const rb: Cfg = da.releaseBundle ?? {};
@@ -44,23 +46,28 @@ function ReleaseBundleCard({ cfg, set }: { cfg: Cfg; set: (patch: Cfg) => void }
   const list = (v: unknown): string => (Array.isArray(v) ? v.join(', ') : '');
   const split = (t: string): string[] => t.split(',').map((x) => x.trim()).filter(Boolean);
   const int = (t: string): number | undefined => (/^[0-9]{1,6}$/.test(t.trim()) ? Number(t) : undefined);
-  const NUM: Array<[string, string, string]> = [['buildPipelineId', 'Build pipeline id (140)', 'Must be in the deploy approval build pipeline ids.'], ['deployPipelineId', 'Deploy pipeline id (138)', 'Must be in the deploy approval deploy pipeline ids.'], ['ttlMinutes', 'Window after approval, minutes (1 to 120)', 'Above 120 is refused.'], ['proposalTtlMinutes', 'Time to decide the card, minutes (1 to 60)', ''], ['maxBuildAttempts', 'Builds per approval (1 to 2)', ''], ['maxCommitsBehind', 'Commits behind main allowed (0 to 20)', ''], ['maxProposalsPerAgentPerDay', 'Proposals per agent per day (1 to 20)', '']];
+  const NUM: Array<[string, string, string]> = [['buildPipelineId', 'Build pipeline id', 'The number in the pipeline URL (definitionId=...). Must also be in the deploy approval build pipeline ids.'], ['deployPipelineId', 'Deploy pipeline id', 'Must also be in the deploy approval deploy pipeline ids.'], ['ttlMinutes', 'Window after approval, minutes (1 to 120)', 'Above 120 is refused.'], ['proposalTtlMinutes', 'Time to decide the card, minutes (1 to 60)', ''], ['maxBuildAttempts', 'Builds per approval (1 to 2)', ''], ['maxCommitsBehind', 'Commits behind main allowed (0 to 20)', ''], ['maxProposalsPerAgentPerDay', 'Proposals per agent per day (1 to 20)', '']];
   return (
-    <Card title="Staging release bundle" help="One person approves a card; the plugin then builds pipeline 140 on main at the pinned commit and deploys pipeline 138 with the digest it published. Staging only, never production. The environment approval and the three attestations still apply. Off by default.">
+    <Card title="Staging release bundle" help="One person approves a card; the plugin then runs the build pipeline on main at the pinned commit and the deploy pipeline with the digest it published. Staging only, never production. The environment approval and the three attestations still apply. Off by default.">
       <Check id="rbon" checked={rb.enabled === true} onChange={(v) => save({ enabled: v })} hint="Turning this off stops open bundles at their next step; a deploy run still waiting at the environment approval is cancelled.">Allow staging release bundles</Check>
       {rb.enabled === true && (!pa.enabled || !da.enabled || !cfg.identities?.admin) ? <Banner tone="warn">Needs platform administration, deploy approval and the admin identity (identities.admin) to be on.</Banner> : null}
-      <div className="field"><label htmlFor="rbproj">Project id (one of the selected projects)</label>
-        <input id="rbproj" type="text" value={rb.projectId ?? ''} onChange={(e) => save({ projectId: e.target.value.trim() })} /></div>
+      <div className="field"><label htmlFor="rbproj">Project</label>
+        <select id="rbproj" value={rb.projectId ?? ''} onChange={(e) => save({ projectId: e.target.value })}>
+          <option value="">Choose a project</option>
+          {(cfg.projects ?? []).map((p: Cfg) => <option key={p.projectId} value={p.projectId}>{p.name}</option>)}
+          {rb.projectId && !(cfg.projects ?? []).some((p: Cfg) => String(p.projectId).toLowerCase() === String(rb.projectId).toLowerCase()) ? <option value={rb.projectId}>{rb.projectId} (not in the selected projects)</option> : null}
+        </select><span className="hint">Only projects ticked on the Connection tab are offered.</span></div>
       {NUM.map(([k, label, hint]) => (
         <div className="field" key={k}><label htmlFor={`rb${k}`}>{label}</label>
           <input id={`rb${k}`} type="text" inputMode="numeric" value={rb[k] ?? ''} onChange={(e) => { const n = int(e.target.value); const next = { ...rb }; if (n === undefined) delete next[k]; else next[k] = n; save(next); }} />
           {hint ? <span className="hint">{hint}</span> : null}</div>))}
-      <div className="field"><label htmlFor="rbprop">Proposer agent ids (1 to 5, comma separated)</label>
-        <input id="rbprop" type="text" value={list(rb.proposerAgentIds)} onChange={(e) => save({ proposerAgentIds: split(e.target.value) })} />
-        <span className="hint">Author-role agents only. A reviewer, an attestation agent or the deploy approver cannot propose.</span></div>
-      <div className="field"><label htmlFor="rbappr">Approver user ids (required, comma separated)</label>
+      <PickList label="Agents that may propose a bundle (1 to 5)" hint="Author-role agents only. A reviewer, an attestation agent or the deploy approver cannot propose."
+        empty="No author agents yet. Choose them on the Agents and access tab."
+        options={agents.filter((a) => (cfg.roles?.authorAgentIds ?? []).some((x: string) => x.toLowerCase() === a.id.toLowerCase())).map((a) => ({ value: a.id, label: a.name || a.id }))}
+        selected={Array.isArray(rb.proposerAgentIds) ? rb.proposerAgentIds : []} onChange={(vals) => save({ proposerAgentIds: vals })} />
+      <div className="field"><label htmlFor="rbappr">Approver user ids (required, comma separated, up to 10)</label>
         <input id="rbappr" type="text" value={list(rb.approverUserIds)} onChange={(e) => save({ approverUserIds: split(e.target.value) })} />
-        <span className="hint">Only these people can accept the card. The host does not tell the plugin who has the board role.</span></div>
+        <span className="hint">Only these people can accept the card. Paste Paperclip user ids (Settings, Members). The host does not tell the plugin who has the board role, so this cannot be a picker.</span></div>
     </Card>
   );
 }
@@ -107,23 +114,32 @@ function VariableGroupsCard({ cfg, secrets, set }: { cfg: Cfg; secrets: SecretMe
   );
 }
 
-function IdentityCard({ role, value, secrets, onChange, status }: { role: 'author' | 'reviewer'; value: Cfg; secrets: SecretMeta[]; onChange: (v: Cfg) => void; status?: any }) {
+function IdentityCard({ role, value, secrets, onChange, status, result, onTest, busy, dirty }: { role: 'author' | 'reviewer'; value: Cfg; secrets: SecretMeta[]; onChange: (v: Cfg) => void; status?: any; result?: any; onTest: () => void; busy: boolean; dirty: boolean }) {
   const v = value ?? { kind: 'entra' };
   const set = (patch: Cfg) => onChange({ ...v, ...patch });
   const chip = status ? <Chip label={status.lastErrorCode ? status.lastErrorCode : status.lastOkAt ? `connected ${ago(status.lastOkAt)}` : 'not tested'} t={status.lastErrorCode ? 'danger' : status.lastOkAt ? 'success' : ''} /> : null;
+  const tenantBad = !!v.tenantId && !GUID.test(v.tenantId);
+  const clientBad = !!v.clientId && !GUID.test(v.clientId);
+  const hasClientId = !!(v.clientId || v.clientIdRef?.secretId);
   return (
-    <Card title={`${role === 'author' ? 'Author' : 'Reviewer'} bot`} help={role === 'author' ? 'Opens pull requests, comments and pushes code.' : 'Votes on pull requests and posts the review status. It must be a different account from the author.'}>
+    <Card title={`${role === 'author' ? 'Author' : 'Reviewer'} bot`} help={role === 'author' ? 'The account that opens pull requests, comments and pushes code.' : 'The account that votes on pull requests and posts the review status. It must be a different account from the author.'}>
       <div className="stat">{chip}{status?.displayName ? <span className="muted">{status.displayName}</span> : null}</div>
-      <div className="field"><label htmlFor={`k-${role}`}>Credential type</label>
-        <select id={`k-${role}`} value={v.kind ?? 'entra'} onChange={(e) => set({ kind: e.target.value })}><option value="entra">Microsoft Entra service principal</option><option value="pat">Personal access token</option></select></div>
+      <div className="field"><label htmlFor={`k-${role}`}>Sign in with</label>
+        <select id={`k-${role}`} value={v.kind ?? 'entra'} onChange={(e) => set({ kind: e.target.value })}><option value="entra">Microsoft Entra service principal (recommended)</option><option value="pat">Personal access token (PAT)</option></select></div>
       {v.kind === 'pat'
-        ? <SecretSelect label="PAT secret" value={v.patRef} secrets={secrets} onChange={(id) => set({ patRef: ref(id) })} hint="Scope it to this organization only. A PAT belongs to a person and expires, so prefer a service principal." />
+        ? <SecretSelect label="Secret holding the PAT" value={v.patRef} secrets={secrets} onChange={(id) => set({ patRef: ref(id) })} hint="Create the secret under Secrets first. Scope the PAT to this organization only. A PAT belongs to a person and expires, so prefer a service principal." />
         : <>
-          <div className="field"><label htmlFor={`t-${role}`}>Tenant id</label><input id={`t-${role}`} type="text" value={v.tenantId ?? ''} onChange={(e) => set({ tenantId: e.target.value.trim() })} /></div>
-          <SecretSelect label="Client id secret" value={v.clientIdRef} secrets={secrets} onChange={(id) => set({ clientIdRef: ref(id) })} hint="The secret that holds the application (client) id." />
-          <div className="field"><label htmlFor={`c-${role}`}>Or type the client id</label><input id={`c-${role}`} type="text" value={v.clientId ?? ''} onChange={(e) => set({ clientId: e.target.value.trim() })} /></div>
-          <SecretSelect label="Client secret" value={v.clientSecretRef} secrets={secrets} onChange={(id) => set({ clientSecretRef: ref(id) })} hint="The bot needs an organization seat with Basic access." />
+          <div className="field"><label htmlFor={`t-${role}`}>Tenant id <span className="muted">(required)</span></label><input id={`t-${role}`} type="text" value={v.tenantId ?? ''} aria-invalid={tenantBad} aria-describedby={`t-${role}-h`} placeholder="00000000-0000-0000-0000-000000000000" onChange={(e) => set({ tenantId: e.target.value.trim() })} />
+            <span className={tenantBad ? 'err' : 'hint'} id={`t-${role}-h`}>{tenantBad ? 'A tenant id is a GUID: 8-4-4-4-12 hexadecimal characters.' : 'Found in Microsoft Entra under Overview. Setup finds it for you from the organization URL.'}</span></div>
+          <div className="field"><label htmlFor={`c-${role}`}>Application (client) id <span className="muted">(required)</span></label><input id={`c-${role}`} type="text" value={v.clientId ?? ''} aria-invalid={clientBad} aria-describedby={`c-${role}-h`} placeholder="00000000-0000-0000-0000-000000000000" onChange={(e) => set({ clientId: e.target.value.trim() })} />
+            <span className={clientBad ? 'err' : 'hint'} id={`c-${role}-h`}>{clientBad ? 'A client id is a GUID: 8-4-4-4-12 hexadecimal characters.' : 'An id, not a password, so it can be typed here. Or keep it in a secret with the list below.'}</span></div>
+          <SecretSelect label="Or: secret holding the client id" value={v.clientIdRef} secrets={secrets} onChange={(id) => set({ clientIdRef: ref(id) })} hint={v.clientId && v.clientIdRef?.secretId ? 'The typed client id above is used; this secret is ignored.' : 'Only needed when you do not type the id above.'} />
+          <SecretSelect label="Secret holding the client secret (required)" value={v.clientSecretRef} secrets={secrets} onChange={(id) => set({ clientSecretRef: ref(id) })} hint="The bot also needs an organization seat with Basic access in Azure DevOps." />
+          {!hasClientId ? <span className="err">Enter the client id or choose a secret that holds it.</span> : null}
         </>}
+      <div className="row"><Btn disabled={busy} onClick={onTest}>{dirty ? 'Save and test this bot' : 'Test this bot'}</Btn>
+        {result ? (result.ok ? <Chip label={`signed in${result.identity ? ` as ${result.identity}` : ''}`} t="success" /> : <Chip label={result.code ?? 'failed'} t="danger" />) : <span className="hint">Signs in and lists what this bot can reach.</span>}</div>
+      {result && !result.ok ? <span className="err" role="alert">{friendly({ message: result.message ?? result.code })}</span> : null}
     </Card>
   );
 }
@@ -181,7 +197,7 @@ function StagingLightGateCard({ cfg, set, agents, setCfg }: { cfg: Cfg; set: (pa
   const light = approval.stagingLightGate ?? {};
   const [draft, setDraft] = useState<{ input: string; globs: string[] } | null>(null);
   const patch = (value: Cfg) => set({ approval: { ...approval, stagingLightGate: { ...light, ...value } } });
-  return <Card title="Staging light gate" help="Applies to KippiOwl pull requests into main. TechLead reviews the current head. Sensitive changes or an incomplete file list also need Security.">
+  return <Card title="Staging light gate" help={`Applies only to pull requests into main of the ${AUTOCOMPLETE_FIXED.repository} repository (${AUTOCOMPLETE_FIXED.org} organization): this scope is fixed in the plugin. TechLead reviews the current head. Sensitive changes or an incomplete file list also need Security.`}>
     <Check id="staging-light-enabled" checked={light.enabled === true} onChange={(enabled) => patch({ enabled })}>Enable the staging light gate</Check>
     {light.enabled === true ? <Check id="staging-light-auto-request" checked={light.autoRequestReviews === true}
       onChange={(autoRequestReviews) => patch({ autoRequestReviews })}>Automatically request light reviews</Check> : null}
@@ -210,6 +226,7 @@ const TABS = [
   { key: 'merge', label: 'Merge approval' },
   { key: 'pipelines', label: 'Pipelines' },
   { key: 'integrations', label: 'Webhooks and limits' },
+  { key: 'advanced', label: 'Advanced' },
   { key: 'tools', label: 'Tools' },
 ] as const;
 type TabKey = typeof TABS[number]['key'];
@@ -237,6 +254,7 @@ function SettingsInner({ companyId }: { companyId: string }) {
   const [agents, setAgents] = useState<AgentMeta[]>([]);
   const [msg, setMsg] = useState<{ tone: 'ok' | 'error' | 'info'; text: string } | null>(null);
   const [report, setReport] = useState<any>(null);
+  const [botTest, setBotTest] = useState<Record<string, any>>({});
   const [found, setFound] = useState<Array<{ projectId: string; name: string }>>([]);
   const [busy, setBusy] = useState(false);
   const [tab, setTabState] = useState<TabKey>(readTab);
@@ -297,11 +315,21 @@ function SettingsInner({ companyId }: { companyId: string }) {
   const idStatus = (role: string) => (o?.identities ?? []).find((i: any) => i.role === role);
   const errs: string[] = o?.validation?.errors ?? [];
   const warns: string[] = o?.validation?.warnings ?? [];
+  const issues = issuesOf(cfg);
+  const blocking = issues.filter((i) => i.blocking);
   const dots: Partial<Record<TabKey, 'bad' | 'warn'>> = {
     overview: errs.length ? 'bad' : warns.length ? 'warn' : undefined,
     access: warnings.some((w) => /both author and reviewer/.test(w)) ? 'warn' : undefined,
     merge: mode !== 'board' && warnings.some((w) => !/both author and reviewer/.test(w)) ? 'warn' : undefined,
   };
+  for (const i of blocking) dots[i.tab as TabKey] = 'bad';
+  const testBot = (role: 'author' | 'reviewer') => run(async () => {
+    if (dirty) await persist(cfg);
+    const r = (await test({ role })) as any;
+    const mine = (r.results ?? []).find((x: any) => x.role === role);
+    setBotTest((t) => ({ ...t, [role]: mine ?? { ok: false, code: 'no_result' } }));
+    overview.refresh?.();
+  });
 
   const onTabKey = (e: React.KeyboardEvent) => {
     const i = TABS.findIndex((t) => t.key === tab);
@@ -324,6 +352,9 @@ function SettingsInner({ companyId }: { companyId: string }) {
       <Styles />
       <h2>Azure DevOps</h2>
       {msg ? <Banner tone={msg.tone}>{msg.text}</Banner> : null}
+      {blocking.length ? (
+        <Banner tone="error"><strong>{blocking.length === 1 ? '1 thing to fix before you can save' : `${blocking.length} things to fix before you can save`}</strong>
+          <ul className="issues">{blocking.map((i) => <li key={i.message}>{i.message} <button type="button" className="linkbtn" onClick={() => setTab(i.tab as TabKey)}>Go to {TABS.find((t) => t.key === i.tab)?.label}</button></li>)}</ul></Banner>) : null}
 
       <div className="tabs" role="tablist" aria-label="Azure DevOps settings" onKeyDown={onTabKey}>
         {TABS.map((t) => (
@@ -353,17 +384,17 @@ function SettingsInner({ companyId }: { companyId: string }) {
       {panel('connection', <>
         <Card title="Organization">
           <div className="two">
-            <div className="field"><label htmlFor="org">Organization name</label><input id="org" type="text" value={cfg.organization?.name ?? ''} onChange={(e) => set({ organization: { ...(cfg.organization ?? {}), name: e.target.value.trim() } })} /><span className="hint">The part after dev.azure.com/</span></div>
+            <div className="field"><label htmlFor="org">Organization name</label><input id="org" type="text" value={cfg.organization?.name ?? ''} aria-invalid={!!cfg.organization?.name && !/^[A-Za-z0-9][A-Za-z0-9-]{0,49}$/.test(cfg.organization.name)} onChange={(e) => set({ organization: { ...(cfg.organization ?? {}), name: e.target.value.trim() } })} /><span className="hint">The part after dev.azure.com/. Required. Letters, digits and hyphens.</span></div>
             <div className="field"><label htmlFor="hf">URL form</label><select id="hf" value={cfg.organization?.hostForm ?? 'dev.azure.com'} onChange={(e) => set({ organization: { ...(cfg.organization ?? {}), hostForm: e.target.value } })}><option value="dev.azure.com">dev.azure.com</option><option value="visualstudio.com">name.visualstudio.com</option></select></div>
           </div>
         </Card>
         <div className="cols">
-          <IdentityCard role="author" value={cfg.identities?.author} secrets={secrets} status={idStatus('author')} onChange={(v) => set({ identities: { ...(cfg.identities ?? {}), author: v } })} />
-          <IdentityCard role="reviewer" value={cfg.identities?.reviewer} secrets={secrets} status={idStatus('reviewer')} onChange={(v) => set({ identities: { ...(cfg.identities ?? {}), reviewer: v } })} />
+          <IdentityCard role="author" value={cfg.identities?.author} secrets={secrets} status={idStatus('author')} result={botTest.author} onTest={() => testBot('author')} busy={busy} dirty={dirty} onChange={(v) => set({ identities: { ...(cfg.identities ?? {}), author: v } })} />
+          <IdentityCard role="reviewer" value={cfg.identities?.reviewer} secrets={secrets} status={idStatus('reviewer')} result={botTest.reviewer} onTest={() => testBot('reviewer')} busy={busy} dirty={dirty} onChange={(v) => set({ identities: { ...(cfg.identities ?? {}), reviewer: v } })} />
         </div>
         <div className="row">
           <Btn disabled={busy} onClick={() => run(async () => { await persist(cfg); setReport(await test({})); overview.refresh?.(); })}>Save and test connection</Btn>
-          <span className="hint">Checks both bots and what each may do in every chosen project.</span>
+          <span className="hint">Checks both bots at once and what each may do in every chosen project.</span>
         </div>
         {report ? (
           <table aria-label="Connection test"><thead><tr><th>Bot</th><th>Result</th><th>Projects</th></tr></thead><tbody>
@@ -409,7 +440,6 @@ function SettingsInner({ companyId }: { companyId: string }) {
           <Segmented label="Approval mode" value={mode} onChange={(v) => set({ approval: { ...ap, mode: v } })} options={MODES.map((m) => ({ value: m.value, label: m.label }))} />
           <p className="hint">{MODES.find((m) => m.value === mode)?.text}</p>
         </Card>
-        <StagingLightGateCard cfg={cfg} set={set} agents={agents} setCfg={setCfg} />
         {mode !== 'board' ? <>
           <Card title="Approvers and verdicts" help="Approvers approve the facts the plugin verified; they do not re-review code. An approver may also be an author, but never approves a pull request they opened or proposed, and cannot give a verdict or post the staging gate result of the same commit. Verdict agents must be reviewers.">
             <AgentTable agents={agents} cfg={cfg} onChange={setCfg}
@@ -448,19 +478,31 @@ function SettingsInner({ companyId }: { companyId: string }) {
         <Card title="Agent tools" help="Paperclip gives plugin tools only to some adapters. Agents on the opencode adapter get none, so they cannot open pull requests or post reviews. When this is on, the plugin installs a small tool server (MCP server azdo) into the opencode configuration of every agent that holds a role here, and removes it again when you turn this off. The tools appear as azdo_ado_pr_get and so on, with the same roles and approvals.">
           <Check id="agtoc" checked={(cfg.agentTools ?? {}).opencodeNative === true} onChange={(v) => set({ agentTools: { ...(cfg.agentTools ?? {}), opencodeNative: v } })} hint="Applies within a minute and takes effect on the agent's next run. Only agents with an explicit OPENCODE_CONFIG path are changed; a backup opencode.json.bak-azdo is kept.">Install the Azure DevOps tools for opencode agents</Check>
         </Card>
-        <VariableGroupsCard cfg={cfg} secrets={secrets} set={set} />
-        <ReleaseBundleCard cfg={cfg} set={set} />
         <Card title="Repositories" help="The author bot also needs the Create repository right.">
           <Check id="repc" checked={(cfg.repos ?? {}).allowCreate === true} onChange={(v) => set({ repos: { ...(cfg.repos ?? {}), allowCreate: v } })}>Agents may ask to create repositories</Check>
         </Card>
       </>)}
 
       {panel('integrations', <>
-        <Card title="Webhook" help="Optional. Without it the reconciler still keeps everything current, with a delay.">
-          <SecretSelect label="Hook token secret" value={wh.hookTokenRef} secrets={secrets} onChange={(id) => set({ webhook: { ...wh, hookTokenRef: ref(id) } })} hint="Use a dedicated secret. It is shown in Azure DevOps, so do not reuse it anywhere." />
-          <SecretSelect label="Basic auth password secret" value={wh.basicAuthPasswordRef} secrets={secrets} onChange={(id) => set({ webhook: { ...wh, basicAuthPasswordRef: ref(id) } })} />
-          <div className="field"><label htmlFor="pub">Public base URL</label><input id="pub" type="text" value={wh.publicBaseUrl ?? ''} onChange={(e) => set({ webhook: { ...wh, publicBaseUrl: e.target.value.trim() } })} /></div>
-          {o?.webhook ? <div className="mono">POST {o.webhook.url}<br />Header {o.webhook.header}: (the hook token)<br />Basic auth user {o.webhook.basicAuthUser}<br />Events: {o.webhook.events.join(', ')}<br />Resource details: {o.webhook.resourceDetailsToSend}</div> : null}
+        <Card title="Webhook (instant updates)" help="Optional. Azure DevOps service hooks tell Paperclip about pull request and pipeline events as they happen. Without it the reconciler still keeps everything current, a few minutes behind.">
+          {(() => { const r = webhookReach(wh.publicBaseUrl); const isBad = r.level === 'invalid'; return (<>
+            <div className="field"><label htmlFor="pub">Public base URL of this Paperclip</label>
+              <input id="pub" type="text" inputMode="url" placeholder="https://paperclip.example.com" value={wh.publicBaseUrl ?? ''} aria-invalid={isBad} aria-describedby="pub-h" onChange={(e) => set({ webhook: { ...wh, publicBaseUrl: e.target.value.trim() } })} />
+              <span id="pub-h" className={isBad ? 'err' : 'hint'}>{r.text}</span></div>
+            {r.level === 'warn' ? <Banner tone="warn">{r.text}</Banner> : null}
+          </>); })()}
+          <SecretSelect label="Hook token secret" value={wh.hookTokenRef} secrets={secrets} onChange={(id) => set({ webhook: { ...wh, hookTokenRef: ref(id) } })} hint="A dedicated random secret, sent by Azure DevOps in a header. Use it nowhere else." />
+          <SecretSelect label="Basic auth password secret" value={wh.basicAuthPasswordRef} secrets={secrets} onChange={(id) => set({ webhook: { ...wh, basicAuthPasswordRef: ref(id) } })} hint="A second dedicated secret. The setup on the Overview tab creates both for you." />
+          {o?.webhook ? <>
+            <h4 style={{ margin: '4px 0 0', fontSize: 13 }}>Add this in Azure DevOps</h4>
+            <p className="hint">Project settings, Service hooks, Create subscription, Web Hooks. Create one subscription per event below, with the same URL and credentials.</p>
+            <CopyRow label="URL" value={o.webhook.url} />
+            <CopyRow label="HTTP header (value is the hook token secret)" value={`${o.webhook.header}: <hook token>`} />
+            <CopyRow label="Basic authentication username (password is the Basic auth password secret)" value={o.webhook.basicAuthUser} />
+            <CopyRow label="Events (one subscription each)" value={o.webhook.events.join('\n')} />
+            <CopyRow label="Resource details to send" value={o.webhook.resourceDetailsToSend} />
+            <p className="hint">The two secret values are shown only once, when setup creates them. They cannot be read back here; to see them again, replace the secret under Secrets.</p>
+          </> : <p className="hint">Save the organization first to see the values to paste into Azure DevOps.</p>}
         </Card>
         <Card title="Review status" help="Make it a required Status policy on protected branches. The plugin never bypasses branch policy. A required status also blocks pull requests nobody linked to a Paperclip issue, so scope the policy to the branches agents use.">
           <Check id="ps" checked={rv.publishStatus !== false} onChange={(v) => set({ review: { ...rv, publishStatus: v } })}>Publish the {rv.statusGenre ?? 'paperclip'}/{rv.statusName ?? 'review'} status on pull requests</Check>
@@ -470,14 +512,26 @@ function SettingsInner({ companyId }: { companyId: string }) {
         </Card>
       </>)}
 
+      {panel('advanced', <>
+        <Banner tone="info">Optional features for governed release flows. Everything here is off by default and you can ignore this tab. {String(cfg.organization?.name ?? '').toLowerCase() === AUTOCOMPLETE_FIXED.org
+          ? 'Some features are scoped in the plugin to one repository and pipeline pair and need the admin identity below.'
+          : `Some of these features are scoped in the plugin to the "${AUTOCOMPLETE_FIXED.org}" organization and do nothing for "${cfg.organization?.name || 'this organization'}".`}</Banner>
+        <Card title="Admin identity" help="A third, least-privilege account used only by platform administration (variable groups, environments, secure files, release bundles). Leave it empty unless you use those features. It is configured in the plugin configuration (identities.admin).">
+          <p>{cfg.identities?.admin ? <Chip label="configured" t="success" /> : <Chip label="not set" />}</p>
+        </Card>
+        <StagingLightGateCard cfg={cfg} set={set} agents={agents} setCfg={setCfg} />
+        <VariableGroupsCard cfg={cfg} secrets={secrets} set={set} />
+        <ReleaseBundleCard cfg={cfg} set={set} agents={agents} />
+      </>)}
+
       {panel('tools', <Card title={`Agent tools (${o?.tools?.length ?? 0})`} help="Paperclip denies tools by default. The Overview checklist gives agents these tools through a tool profile.">
         <table><thead><tr><th>Tool</th><th>Class</th><th>Role</th></tr></thead><tbody>{(o?.tools ?? []).map((t: any) => <tr key={t.name}><td className="mono">{t.name}</td><td>{t.cls === 'R' ? 'read' : t.cls === 'W' ? 'write' : 'gated'}</td><td>{String(t.role).replace(/_/g, ' ')}</td></tr>)}</tbody></table>
       </Card>)}
 
       <div className={`savebar${dirty ? ' dirty' : ''}`} role="region" aria-label="Save settings">
-        <span className="grow" role="status">{dirty ? 'You have unsaved changes.' : 'All changes saved.'}</span>
+        <span className="grow" role="status">{dirty ? (blocking.length ? 'Unsaved changes, but something needs fixing first (see the top of the page).' : 'You have unsaved changes.') : 'All changes saved.'}</span>
         <Btn disabled={busy || !dirty} onClick={() => setCfg(JSON.parse(saved))}>Discard changes</Btn>
-        <Btn primary disabled={busy || !dirty} onClick={() => run(async () => { await persist(cfg); setMsg({ tone: 'ok', text: 'Saved.' }); overview.refresh?.(); })}>Save</Btn>
+        <Btn primary disabled={busy || !dirty || blocking.length > 0} onClick={() => run(async () => { await persist(cfg); setMsg({ tone: 'ok', text: 'Saved.' }); overview.refresh?.(); })}>Save</Btn>
       </div>
     </div>
   );
