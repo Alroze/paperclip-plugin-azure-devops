@@ -4,7 +4,7 @@ Plan for about 30 minutes if you already have admin rights in Azure DevOps and M
 
 ## 0. Requirements
 
-- Paperclip 2026.1012.0 or newer, with permission to install plugins and to change **Instance settings > Experimental**.
+- Paperclip 2026.1012.0 or newer (CalVer), or a source/git install of an equivalent or newer build that reports its package version (for example 0.3.1), with permission to install plugins and to change **Instance settings > Experimental**.
 - An Azure DevOps organization, and rights to add users and change project permissions.
 - For agent git access: a Linux host with `git` and `node` (18 or newer), and one `sudo` run. The installer pins the git and node it finds on root's PATH; if node comes from nvm, Volta or similar, run `sudo env "PATH=$PATH" host/install-git-access.sh ...`. macOS is untested. Not available inside containers where you cannot run a one-time root install.
 
