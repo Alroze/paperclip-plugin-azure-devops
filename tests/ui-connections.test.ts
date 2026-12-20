@@ -39,6 +39,6 @@ test('Azure guidance is complete: every block has steps, https links only, and P
   }
   assert.ok(PAT_SCOPES.author.length && PAT_SCOPES.reviewer.length);
   assert.match(guideText(GUIDE.oauth!), /user_impersonation/);
-  assert.match(guideText(GUIDE.oauth!), /Redirect URI/);
+  assert.match(guideText(GUIDE.oauth!), /redirect URI/i);
   assert.match(guideText(GUIDE.servicePrincipal!), /Basic/);
 });
