@@ -80,3 +80,87 @@ The webhook password and header value are shown once when the panel creates them
 | New agent cannot push | It is not an author; tick it, or use "Every agent is an author". |
 
 Uninstall: `paperclipai plugin uninstall mzaferyahsi.azure-devops`, and `sudo host/install-git-access.sh --uninstall`.
+
+## Azure-side setup reference
+
+The settings page shows these same steps next to the fields they relate to (collapsible "How to set this up in Azure" panels). Menu names follow the current Microsoft Entra admin center and Azure DevOps; if a label has moved, follow the Microsoft Learn link.
+
+### Set up a service principal in Azure
+
+1. Open the Microsoft Entra admin center, Entra ID, App registrations, New registration. Name it for its role (for example paperclip-author and paperclip-reviewer), choose "Accounts in this organizational directory only", and register. Make two apps: the author and the reviewer must be different accounts.
+2. On the app Overview page copy the Directory (tenant) ID and the Application (client) ID. Those two go into the connection settings; they are ids, not secrets.
+3. Open Certificates & secrets, New client secret. Choose an expiry (6 to 12 months is typical) and copy the secret VALUE straight away: it is shown once. Put it in the connection's secret field. Note the expiry date and rotate before it.
+4. No API permission is needed: Azure DevOps authorizes the service principal inside the organization.
+5. In Azure DevOps open Organization settings, Users, Add users. Enter the app name, set access level Basic, and add it to the projects the agents use.
+6. Project settings, Permissions: add the author to a group that can Contribute, Create branch and Contribute to pull requests. The reviewer needs Read and Contribute to pull requests only. Never grant bypass or policy-edit rights; the plugin never uses them.
+
+> If the organization is not connected to Microsoft Entra ID, service principals are not available: use a personal access token.
+
+- [Entra app registrations](https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade)
+- [Microsoft Learn: service principals in Azure DevOps](https://learn.microsoft.com/azure/devops/integrate/get-started/authentication/service-principal-managed-identity)
+
+### Set up "Sign in with Microsoft" in Azure
+
+1. Microsoft Entra admin center, Entra ID, App registrations, New registration. Choose the supported account types (single tenant is the safest).
+2. Under Redirect URI choose Web and paste the exact redirect URI Paperclip shows when you start the connection on the Connections page (use its copy button). Browser redirects work even when Paperclip is on a private network, because only your browser has to reach it.
+3. API permissions, Add a permission, Azure DevOps, Delegated permissions, tick user_impersonation, Add permissions. An admin may need to grant consent.
+4. Certificates & secrets, New client secret: copy the VALUE and note its expiry. Paste the application (client) id and the secret on the Connections page.
+5. Directory (tenant) ID and Application (client) ID are on the app Overview page.
+
+> This method needs a Paperclip host that supports OAuth for plugin connectors. If you do not see it on the Connections page, use a service principal or a PAT.
+
+- [Entra app registrations](https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade)
+- [Microsoft Learn: Entra OAuth for Azure DevOps](https://learn.microsoft.com/azure/devops/integrate/get-started/authentication/entra-oauth)
+
+### Create a personal access token in Azure DevOps
+
+1. Sign in to Azure DevOps as the bot account (a separate account for the author and for the reviewer).
+2. Open User settings (top right), Personal access tokens, New token.
+3. Organization: choose this organization only, not "All accessible organizations".
+4. Expiration: choose a short custom expiry and set a reminder to rotate it.
+5. Scopes: choose "Custom defined" and tick only the scopes below for the bot's role, then Create and copy the token once.
+
+Scopes per bot role:
+
+- author: Code: Read & write; Pull Request Threads: Read & write; Work Items: Read & write; Build: Read & execute; Project and Team: Read
+- reviewer: Code: Read & write (needed to vote and post the review status; do not give it push rights through a group); Pull Request Threads: Read & write; Work Items: Read; Build: Read; Project and Team: Read
+
+- [Microsoft Learn: personal access tokens](https://learn.microsoft.com/azure/devops/organizations/accounts/use-personal-access-tokens-to-authenticate)
+
+### Add the service hooks in Azure DevOps
+
+1. Project settings, Service hooks, Create subscription, choose "Web Hooks", Next.
+2. Trigger on the event named in the list (one subscription per event). Leave the filters on "any" or restrict to the repository you use.
+3. Action: paste the URL, set Basic authentication username and password to the values below, and add the HTTP header with the hook token. Resource details to send: Minimal. Test, then Finish.
+4. Repeat for each event. The two secret values are only shown once, when setup creates them.
+
+> If this Paperclip is not reachable from the internet, Azure DevOps Services cannot deliver events. Skip this: the reconciler keeps everything current, a few minutes behind.
+
+- [Microsoft Learn: web hooks](https://learn.microsoft.com/azure/devops/service-hooks/services/webhooks)
+
+### Require the review status in Azure DevOps
+
+1. Project settings, Repos, Repositories, choose the repository, Policies, Branch Policies, choose the branch (for example main).
+2. Under Status checks, Add status policy, choose the status named below (it appears after the plugin has posted it once), set it to Required.
+3. Scope the policy to the branches agents use: a required status also blocks pull requests nobody linked to a Paperclip issue.
+
+- [Microsoft Learn: branch policies and status checks](https://learn.microsoft.com/azure/devops/repos/git/pr-status-policy)
+
+### Set up the optional platform-admin identity
+
+1. Only needed for variable groups, environment checks, secure files and release bundles. Create a third app registration or account the same way as the bots.
+2. Give it the least rights that work: for variable groups, the Administrator role on the listed Library groups (Pipelines, Library, Security); for environments, the matching environment role.
+3. The admin identity is saved in the plugin configuration (identities.admin). It must use secrets different from the author and reviewer.
+
+- [Microsoft Learn: library security](https://learn.microsoft.com/azure/devops/pipelines/library/)
+
+### Set up git access for agents
+
+1. Make sure the author bot can Contribute and Create branch in each project (see the service principal or PAT steps).
+2. On the Paperclip host run the one command the setup panel prints (sudo host/install-git-access.sh ...), then press "Apply to all runs". Re-run it when you add projects.
+
+## Connections page and the setup checklist
+
+The settings page starts with a **Setup checklist** ticked from real state: organization, author and reviewer bot health, projects, agent roles and whether webhooks are delivering (webhooks are optional; without them the reconciler covers it).
+
+Credentials can be entered once on the Paperclip **Connections** page (Connect Azure DevOps) instead of in plugin settings. See `docs/connector.md`.

@@ -143,7 +143,8 @@ const plugin = definePlugin({
     }
 
     // The Connections-page connector. Hosts without connector support skip it and keep serving the legacy tools above.
-    if (!registerConnector(ctx as never, svc, runTool)) ctx.logger.info('this host has no plugin connector support; only the legacy tools are served');
+    const connectorServed = registerConnector(ctx as never, svc, runTool);
+    if (!connectorServed) ctx.logger.info('this host has no plugin connector support; only the legacy tools are served');
 
     ctx.jobs.register('inbox-drain', async () => {
       await drainInbox(svc, host, 25);
@@ -190,9 +191,10 @@ const plugin = definePlugin({
         configured: true, organization: cfg.organization.name, projects: cfg.projects.map((x) => ({ projectId: x.projectId, name: x.name, repositories: x.repositories, protectedBranches: x.protectedBranches })),
         identities: (['author', 'reviewer'] as const).map((role) => {
           const c = conns.find((x) => x.role === role); const g = svc.gate(companyId, role);
-          return { role, kind: cfg.identities[role].kind, displayName: c?.display_name ?? null, lastOkAt: c?.last_ok_at ?? null, lastErrorCode: c?.last_error_code ?? null, parkedSeconds: g?.parkedSeconds() ?? 0 };
+          return { role, kind: cfg.identities[role].kind, source: svc.identitySource(cfg, role), displayName: c?.display_name ?? null, lastOkAt: c?.last_ok_at ?? null, lastErrorCode: c?.last_error_code ?? null, parkedSeconds: g?.parkedSeconds() ?? 0 };
         }),
         reconcile: cursors, inbox: Object.fromEntries(inbox.map((r) => [r.status, Number(r.n)])), rejected10m: ingress.rejected10m.length,
+        connector: { served: connectorServed, background: cfg.background },
         validation: v, webhook: webhookRecipe(cfg), roles: cfg.roles, pausedReconcile: cfg.reconcile.paused,
         tools: TOOLS.map((t) => ({ name: t.name, cls: t.cls, role: t.role })),
       };

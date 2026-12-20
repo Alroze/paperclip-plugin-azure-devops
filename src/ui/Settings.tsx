@@ -2,10 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { ErrorBoundary, usePluginAction, usePluginData } from '@paperclipai/plugin-sdk/ui';
 import type { PluginCompanySettingsPageProps } from '@paperclipai/plugin-sdk/ui';
 import { Banner, Btn, Chip, CopyRow, Styles, ago } from './kit.tsx';
-import { GUID, issuesOf, webhookReach, type TabId } from './check.ts';
+import { GUID, issuesOf, webhookReach } from './check.ts';
+import { adoConnections, checklist, checklistProgress, type AdoConnection } from './connections.ts';
+import { Guide, PatScopes } from './Guide.tsx';
 import { AUTOCOMPLETE_FIXED } from '../config.ts';
 import { Wizard, friendly } from './Wizard.tsx';
-import { getConfig, listAgents, listSecrets, saveConfig, errText, type AgentMeta, type SecretMeta } from './api.ts';
+import { call, getConfig, listAgents, listSecrets, saveConfig, errText, type AgentMeta, type SecretMeta } from './api.ts';
 import { dutyOn, dutyWarnings, setDuty, type Duty } from './matrix.ts';
 
 type Cfg = Record<string, any>;
@@ -219,6 +221,55 @@ function StagingLightGateCard({ cfg, set, agents, setCfg }: { cfg: Cfg; set: (pa
   </Card>;
 }
 
+function SetupChecklist({ items, go }: { items: ReturnType<typeof checklist>; go: (tab: string) => void }) {
+  const { done, total } = checklistProgress(items);
+  const mark = { done: '\u2713', warn: '!', todo: '\u25CB', optional: '\u2022' } as const;
+  return (
+    <section className="card" aria-label="Setup checklist">
+      <header><h3>Setup checklist <span className="muted">{done} of {total} done</span></h3></header>
+      <ul className="issues" style={{ listStyle: 'none', paddingLeft: 0 }}>
+        {items.map((i) => <li key={i.key}><span aria-hidden="true" style={{ display: 'inline-block', width: 18 }}>{mark[i.state]}</span><strong>{i.label}</strong> <span className="sr-only" style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}>{i.state === 'done' ? 'done' : i.state === 'warn' ? 'needs attention' : i.state === 'optional' ? 'optional' : 'to do'}</span>
+          <span className="muted">{i.detail}</span>{i.state === 'done' ? null : <> <button type="button" className="linkbtn" onClick={() => go(i.tab)}>Open</button></>}</li>)}
+      </ul>
+    </section>
+  );
+}
+
+/** Connections page connections of this plugin, and the choice of which one background work uses. */
+function ConnectionsCard({ cfg, set, o, connections }: { cfg: Cfg; set: (patch: Cfg) => void; o: any; connections: AdoConnection[] | null }) {
+  const bg: Cfg = cfg.background ?? {};
+  const served = o?.connector?.served !== false;
+  const href = typeof window !== 'undefined' ? window.location.pathname.replace(/\/[^/]*\/?$/, '/connections') : '/company/settings/connections';
+  const usable = (role: 'author' | 'reviewer') => (connections ?? []).filter((c) => c.companyOwned && (c.botRole === role || c.botRole === null));
+  const pick = (role: 'author' | 'reviewer', id: string) => { const next = { ...bg }; if (id) next[role] = { connectionId: id }; else delete next[role]; set({ background: next }); };
+  const src = (role: string) => (o?.identities ?? []).find((i: any) => i.role === role)?.source;
+  return (
+    <Card title="Connections" help="Sign in once on the Connections page; the credential is stored there as a Paperclip secret and shared with the agents you choose. One connection per bot role (author, reviewer).">
+      {!served ? <Banner tone="warn">This Paperclip host does not support plugin connectors, so the Connections page offers no Azure DevOps connection. Use the identities in plugin settings below.</Banner> : null}
+      <div className="row"><a className="btn" href={href}>Connect Azure DevOps on the Connections page</a><span className="hint">Choose Microsoft Entra service principal (recommended) or a personal access token, then set the bot role.</span></div>
+      {connections === null ? <p className="muted">Loading connections</p> : connections.length === 0 ? <p className="hint">No Azure DevOps connection yet.</p> : (
+        <table aria-label="Azure DevOps connections"><thead><tr><th scope="col">Connection</th><th scope="col">Bot role</th><th scope="col">Method</th><th scope="col">Health</th></tr></thead>
+          <tbody>{connections.map((c) => <tr key={c.id}><th scope="row" style={{ fontWeight: 500 }}>{c.name}{c.companyOwned ? '' : ' (personal)'}</th><td>{c.botRole ?? 'not set'}</td><td>{c.methodKey === 'service-principal' ? 'Service principal' : c.methodKey === 'pat' ? 'PAT' : c.methodKey || 'unknown'}</td>
+            <td><Chip label={c.health} t={c.health === 'healthy' || c.health === 'ok' ? 'success' : c.health === 'unknown' ? '' : 'danger'} />{c.message ? <span className="muted"> {c.message}</span> : null}</td></tr>)}</tbody></table>)}
+      <h4 style={{ margin: '4px 0 0', fontSize: 13 }}>Connection used for background work</h4>
+      <p className="hint">Webhooks, reconciling and git access run without an agent. Choose the company connection they use per role. Only company-owned connections can be used.</p>
+      <div className="two">
+        {(['author', 'reviewer'] as const).map((role) => (
+          <div className="field" key={role}><label htmlFor={`bg-${role}`}>{role === 'author' ? 'Author' : 'Reviewer'} connection</label>
+            <select id={`bg-${role}`} value={bg[role]?.connectionId ?? ''} onChange={(e) => pick(role, e.target.value)}>
+              <option value="">Use the identity in plugin settings</option>
+              {usable(role).map((c) => <option key={c.id} value={c.id}>{c.name} ({c.botRole ?? 'no role'})</option>)}
+              {bg[role]?.connectionId && !usable(role).some((c) => c.id === bg[role].connectionId) ? <option value={bg[role].connectionId}>Saved connection (not found)</option> : null}
+            </select>
+            <span className="hint">{src(role) === 'connection' ? 'In use: the connection.' : src(role) === 'connection_unavailable' ? 'Chosen, but this host cannot hand a connection credential to background work yet, so the settings identity is used.' : 'In use: the identity in plugin settings.'}</span></div>))}
+      </div>
+      <Guide block="servicePrincipal" />
+      <Guide block="pat"><PatScopes /></Guide>
+      <Guide block="oauth" />
+    </Card>
+  );
+}
+
 const TABS = [
   { key: 'overview', label: 'Overview' },
   { key: 'connection', label: 'Connection' },
@@ -255,6 +306,7 @@ function SettingsInner({ companyId }: { companyId: string }) {
   const [msg, setMsg] = useState<{ tone: 'ok' | 'error' | 'info'; text: string } | null>(null);
   const [report, setReport] = useState<any>(null);
   const [botTest, setBotTest] = useState<Record<string, any>>({});
+  const [connections, setConnections] = useState<AdoConnection[] | null>(null);
   const [found, setFound] = useState<Array<{ projectId: string; name: string }>>([]);
   const [busy, setBusy] = useState(false);
   const [tab, setTabState] = useState<TabKey>(readTab);
@@ -265,6 +317,12 @@ function SettingsInner({ companyId }: { companyId: string }) {
     Promise.all([getConfig(companyId), listSecrets(companyId).catch(() => []), listAgents(companyId).catch(() => [])])
       .then(([c, s, a]) => { if (live) { setCfg(c); setSaved(JSON.stringify(c)); setSecrets(s); setAgents(a); } })
       .catch((e) => live && setMsg({ tone: 'error', text: errText(e) }));
+    return () => { live = false; };
+  }, [companyId]);
+
+  useEffect(() => {
+    let live = true;
+    call('GET', `/companies/${encodeURIComponent(companyId)}/tools/connections`).then((r) => live && setConnections(adoConnections(r))).catch(() => live && setConnections([]));
     return () => { live = false; };
   }, [companyId]);
 
@@ -352,6 +410,7 @@ function SettingsInner({ companyId }: { companyId: string }) {
       <Styles />
       <h2>Azure DevOps</h2>
       {msg ? <Banner tone={msg.tone}>{msg.text}</Banner> : null}
+      <SetupChecklist items={checklist({ cfg, overview: o, connections: connections ?? [] })} go={(t) => setTab(t as TabKey)} />
       {blocking.length ? (
         <Banner tone="error"><strong>{blocking.length === 1 ? '1 thing to fix before you can save' : `${blocking.length} things to fix before you can save`}</strong>
           <ul className="issues">{blocking.map((i) => <li key={i.message}>{i.message} <button type="button" className="linkbtn" onClick={() => setTab(i.tab as TabKey)}>Go to {TABS.find((t) => t.key === i.tab)?.label}</button></li>)}</ul></Banner>) : null}
@@ -388,10 +447,16 @@ function SettingsInner({ companyId }: { companyId: string }) {
             <div className="field"><label htmlFor="hf">URL form</label><select id="hf" value={cfg.organization?.hostForm ?? 'dev.azure.com'} onChange={(e) => set({ organization: { ...(cfg.organization ?? {}), hostForm: e.target.value } })}><option value="dev.azure.com">dev.azure.com</option><option value="visualstudio.com">name.visualstudio.com</option></select></div>
           </div>
         </Card>
+        <ConnectionsCard cfg={cfg} set={set} o={o} connections={connections} />
+        <details className="adv" open={!connections?.length || !!cfg.identities?.author?.tenantId || !!cfg.identities?.author?.patRef}>
+          <summary>Identities in plugin settings{cfg.background?.author || cfg.background?.reviewer ? ' (fallback)' : ''}</summary>
+          <p className="hint" style={{ margin: '6px 0' }}>Used for background work (webhooks, reconciling, git access) when no connection is chosen above. Agent tool calls use the connection they run on.</p>
+          <p className="hint" style={{ margin: '0 0 6px' }}>The Azure-side steps for a service principal or a PAT are in the Connections card above.</p>
         <div className="cols">
           <IdentityCard role="author" value={cfg.identities?.author} secrets={secrets} status={idStatus('author')} result={botTest.author} onTest={() => testBot('author')} busy={busy} dirty={dirty} onChange={(v) => set({ identities: { ...(cfg.identities ?? {}), author: v } })} />
           <IdentityCard role="reviewer" value={cfg.identities?.reviewer} secrets={secrets} status={idStatus('reviewer')} result={botTest.reviewer} onTest={() => testBot('reviewer')} busy={busy} dirty={dirty} onChange={(v) => set({ identities: { ...(cfg.identities ?? {}), reviewer: v } })} />
         </div>
+        </details>
         <div className="row">
           <Btn disabled={busy} onClick={() => run(async () => { await persist(cfg); setReport(await test({})); overview.refresh?.(); })}>Save and test connection</Btn>
           <span className="hint">Checks both bots at once and what each may do in every chosen project.</span>
@@ -502,10 +567,12 @@ function SettingsInner({ companyId }: { companyId: string }) {
             <CopyRow label="Events (one subscription each)" value={o.webhook.events.join('\n')} />
             <CopyRow label="Resource details to send" value={o.webhook.resourceDetailsToSend} />
             <p className="hint">The two secret values are shown only once, when setup creates them. They cannot be read back here; to see them again, replace the secret under Secrets.</p>
+            <Guide block="webhook" />
           </> : <p className="hint">Save the organization first to see the values to paste into Azure DevOps.</p>}
         </Card>
         <Card title="Review status" help="Make it a required Status policy on protected branches. The plugin never bypasses branch policy. A required status also blocks pull requests nobody linked to a Paperclip issue, so scope the policy to the branches agents use.">
           <Check id="ps" checked={rv.publishStatus !== false} onChange={(v) => set({ review: { ...rv, publishStatus: v } })}>Publish the {rv.statusGenre ?? 'paperclip'}/{rv.statusName ?? 'review'} status on pull requests</Check>
+          <Guide block="statusPolicy"><p className="hint">The status to select is named <span className="mono">{rv.statusGenre ?? 'paperclip'}/{rv.statusName ?? 'review'}</span>.</p></Guide>
         </Card>
         <Card title="Limits">
           <div className="field"><label htmlFor="mtc">Tool calls per run</label><input id="mtc" type="number" min={5} max={1000} value={cfg.limits?.maxToolCallsPerRun ?? 60} onChange={(e) => set({ limits: { ...(cfg.limits ?? {}), maxToolCallsPerRun: Math.min(1000, Math.max(5, Number(e.target.value) || 60)) } })} style={{ maxWidth: 120 }} /><span className="hint">How many Azure DevOps tool calls one agent run may make. Default 60.</span></div>
@@ -519,6 +586,8 @@ function SettingsInner({ companyId }: { companyId: string }) {
         <Card title="Admin identity" help="A third, least-privilege account used only by platform administration (variable groups, environments, secure files, release bundles). Leave it empty unless you use those features. It is configured in the plugin configuration (identities.admin).">
           <p>{cfg.identities?.admin ? <Chip label="configured" t="success" /> : <Chip label="not set" />}</p>
         </Card>
+        <Guide block="admin" />
+        <Card title="Git access for agents" help="Plain git over HTTPS with no SSH key on disk. Set up from the Overview tab."><Guide block="git" /></Card>
         <StagingLightGateCard cfg={cfg} set={set} agents={agents} setCfg={setCfg} />
         <VariableGroupsCard cfg={cfg} secrets={secrets} set={set} />
         <ReleaseBundleCard cfg={cfg} set={set} agents={agents} />

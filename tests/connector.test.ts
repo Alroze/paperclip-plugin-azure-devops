@@ -151,7 +151,7 @@ test('manifest connector surface: PAT and service principal are published, OAuth
   const def = appDefinition();
   assert.deepEqual(def.methods.map((m) => m.key), ['service-principal', 'pat']);
   assert.deepEqual(appDefinition(true).methods.map((m) => m.key), ['microsoft', 'service-principal', 'pat']);
-  for (const m of def.methods) { assert.equal(m.transport, 'plugin'); assert.deepEqual(m.tools, { kind: 'dynamic' }); assert.ok(m.credentialFields.every((f) => f.secret === true && f.type === 'password')); }
+  for (const m of def.methods) { assert.equal(m.transport, 'plugin'); assert.deepEqual(m.tools, { kind: 'dynamic' }); assert.ok(((m as { credentialFields?: Array<{ secret: boolean; type: string }> }).credentialFields ?? []).every((f) => f.secret === true && f.type === 'password')); }
   const manifest = (await import('../manifest.json', { with: { type: 'json' } })).default as { tools: Array<{ name: string }>; capabilities: string[]; apps: unknown[] };
   assert.ok(manifest.capabilities.includes('connectors.provide') && manifest.capabilities.includes('agent.tools.register'));
   assert.equal(manifest.apps.length, 1);
