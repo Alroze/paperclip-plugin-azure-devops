@@ -48,7 +48,7 @@ export function appDefinition(includeOauth = true) {
     description: 'Give agents pull requests, reviews, pipelines and work items in Azure DevOps, with separate author and reviewer identities.',
     categories: ['developer'], featured: false,
     // The host accepts https URLs or its own /brands/apps/*.svg files; it has no Azure DevOps file, so this points at the Simple Icons CDN (CC0 icon artwork). Switch to '/brands/apps/azure-devops.svg' once the host ships one.
-    branding: { logoUrl: 'https://cdn.simpleicons.org/azuredevops/0078D7', darkLogoUrl: 'https://cdn.simpleicons.org/azuredevops/4DA3FF' },
+    branding: { logoUrl: '/brands/apps/azure-devops.svg' },
     urlPatterns: ['https://dev.azure.com/*', 'https://*.visualstudio.com/*'],
     docsUrl: 'https://learn.microsoft.com/azure/devops/',
     methods: includeOauth ? [OAUTH_METHOD, SP_METHOD, PAT_METHOD] : [SP_METHOD, PAT_METHOD],

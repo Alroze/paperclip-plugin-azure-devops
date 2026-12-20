@@ -2830,8 +2830,7 @@
       ],
       "featured": false,
       "branding": {
-        "logoUrl": "https://cdn.simpleicons.org/azuredevops/0078D7",
-        "darkLogoUrl": "https://cdn.simpleicons.org/azuredevops/4DA3FF"
+        "logoUrl": "/brands/apps/azure-devops.svg"
       },
       "urlPatterns": [
         "https://dev.azure.com/*",
