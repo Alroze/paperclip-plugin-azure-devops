@@ -59,6 +59,6 @@ export function appDefinition(includeOauth = true) {
     branding: { logoUrl: '/brands/apps/azure-devops.svg' },
     urlPatterns: ['https://dev.azure.com/*', 'https://*.visualstudio.com/*'],
     docsUrl: 'https://learn.microsoft.com/azure/devops/',
-    methods: includeOauth ? [OAUTH_METHOD, SP_METHOD, PAT_METHOD] : [SP_METHOD, PAT_METHOD],
+    methods: includeOauth ? [SP_METHOD, OAUTH_METHOD, PAT_METHOD] : [SP_METHOD, PAT_METHOD],
   };
 }

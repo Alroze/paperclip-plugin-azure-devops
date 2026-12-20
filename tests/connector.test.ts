@@ -153,7 +153,7 @@ test('connectionInfoFrom joins metadata and credential, and only for company-own
 
 test('manifest connector surface: all three methods are published, tool names untouched', async () => {
   const def = appDefinition();
-  assert.deepEqual(def.methods.map((m) => m.key), ['microsoft', 'service-principal', 'pat']);
+  assert.deepEqual(def.methods.map((m) => m.key), ['service-principal', 'microsoft', 'pat']);
   assert.deepEqual(appDefinition(false).methods.map((m) => m.key), ['service-principal', 'pat']);
   for (const m of def.methods) { assert.equal(m.transport, 'plugin'); assert.deepEqual(m.tools, { kind: 'dynamic' }); assert.ok(((m as { credentialFields?: Array<{ secret: boolean; type: string }> }).credentialFields ?? []).every((f) => f.secret === true && f.type === 'password')); }
   const manifest = (await import('../manifest.json', { with: { type: 'json' } })).default as { tools: Array<{ name: string }>; capabilities: string[]; apps: unknown[] };

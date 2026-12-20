@@ -2852,64 +2852,6 @@
           "tools": {
             "kind": "dynamic"
           },
-          "key": "microsoft",
-          "label": "Sign in with Microsoft",
-          "auth": "oauth",
-          "oauthClientSecretRequired": true,
-          "whenToUse": "Sign in with a Microsoft work account. Actions are taken as that account, so use a dedicated bot account for a shared connection.",
-          "settingsSchema": {
-            "type": "object",
-            "properties": {
-              "botRole": {
-                "type": "string",
-                "title": "Bot role",
-                "description": "author: opens pull requests, comments and pushes code. reviewer: votes on pull requests and posts the review status. The two roles must be two different accounts, so sign in once per role.",
-                "enum": [
-                  "author",
-                  "reviewer"
-                ]
-              },
-              "tenantId": {
-                "type": "string",
-                "title": "Tenant id",
-                "description": "Directory (tenant) ID of the Microsoft Entra tenant, or \"organizations\" to allow any work account.",
-                "pattern": "^[A-Za-z0-9._-]{1,128}$"
-              }
-            },
-            "required": [
-              "botRole",
-              "tenantId"
-            ],
-            "additionalProperties": false
-          },
-          "defaults": {
-            "authorizationEndpoint": "https://login.microsoftonline.com/{tenantId}/oauth2/v2.0/authorize",
-            "tokenEndpoint": "https://login.microsoftonline.com/{tenantId}/oauth2/v2.0/token",
-            "scopesHint": [
-              "499b84ac-1321-427f-aa17-267ca6975798/user_impersonation",
-              "offline_access"
-            ]
-          },
-          "guidanceMd": "Register an application in Microsoft Entra ID with the redirect URI shown on this page, grant it the Azure DevOps user_impersonation delegated permission, create a client secret, then enter the tenant id here and the application (client) id and secret when asked. Sign-in is per account, so connect once for the author and once for the reviewer. [Microsoft Learn: Entra OAuth for Azure DevOps](https://learn.microsoft.com/azure/devops/integrate/get-started/authentication/entra-oauth).",
-          "consoleLinks": {
-            "register": "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
-            "docs": "https://learn.microsoft.com/azure/devops/integrate/get-started/authentication/entra-oauth"
-          }
-        },
-        {
-          "transport": "plugin",
-          "purpose": "tool",
-          "ownershipModes": [
-            "customer"
-          ],
-          "grantKinds": [
-            "organization",
-            "user"
-          ],
-          "riskTier": "S3",
-          "tools": {
-            "kind": "dynamic"
-          },
           "key": "service-principal",
           "label": "Microsoft Entra service principal",
           "auth": "api_key",
@@ -2977,6 +2919,64 @@
           "consoleLinks": {
             "register": "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
             "docs": "https://learn.microsoft.com/azure/devops/integrate/get-started/authentication/service-principal-managed-identity"
+          }
+        },
+        {
+          "transport": "plugin",
+          "purpose": "tool",
+          "ownershipModes": [
+            "customer"
+          ],
+          "grantKinds": [
+            "organization",
+            "user"
+          ],
+          "riskTier": "S3",
+          "tools": {
+            "kind": "dynamic"
+          },
+          "key": "microsoft",
+          "label": "Sign in with Microsoft",
+          "auth": "oauth",
+          "oauthClientSecretRequired": true,
+          "whenToUse": "Sign in with a Microsoft work account. Actions are taken as that account, so use a dedicated bot account for a shared connection.",
+          "settingsSchema": {
+            "type": "object",
+            "properties": {
+              "botRole": {
+                "type": "string",
+                "title": "Bot role",
+                "description": "author: opens pull requests, comments and pushes code. reviewer: votes on pull requests and posts the review status. The two roles must be two different accounts, so sign in once per role.",
+                "enum": [
+                  "author",
+                  "reviewer"
+                ]
+              },
+              "tenantId": {
+                "type": "string",
+                "title": "Tenant id",
+                "description": "Directory (tenant) ID of the Microsoft Entra tenant, or \"organizations\" to allow any work account.",
+                "pattern": "^[A-Za-z0-9._-]{1,128}$"
+              }
+            },
+            "required": [
+              "botRole",
+              "tenantId"
+            ],
+            "additionalProperties": false
+          },
+          "defaults": {
+            "authorizationEndpoint": "https://login.microsoftonline.com/{tenantId}/oauth2/v2.0/authorize",
+            "tokenEndpoint": "https://login.microsoftonline.com/{tenantId}/oauth2/v2.0/token",
+            "scopesHint": [
+              "499b84ac-1321-427f-aa17-267ca6975798/user_impersonation",
+              "offline_access"
+            ]
+          },
+          "guidanceMd": "Register an application in Microsoft Entra ID with the redirect URI shown on this page, grant it the Azure DevOps user_impersonation delegated permission, create a client secret, then enter the tenant id here and the application (client) id and secret when asked. Sign-in is per account, so connect once for the author and once for the reviewer. [Microsoft Learn: Entra OAuth for Azure DevOps](https://learn.microsoft.com/azure/devops/integrate/get-started/authentication/entra-oauth).",
+          "consoleLinks": {
+            "register": "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
+            "docs": "https://learn.microsoft.com/azure/devops/integrate/get-started/authentication/entra-oauth"
           }
         },
         {
