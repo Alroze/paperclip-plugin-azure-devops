@@ -30,6 +30,8 @@ const ENTRA_SCOPE = '499b84ac-1321-427f-aa17-267ca6975798/.default';
 interface CachedToken { value: string; expiresAt: number }
 
 export interface ClientDeps {
+  /** A connector call or a connection chosen for background work supplies the Authorization header itself; the identity in the settings is then not read. */
+  authHeader?: () => Promise<string>;
   fetch: FetchPort; resolveSecret: SecretResolver; now?: () => number; sleep?: (ms: number) => Promise<void>;
   /** Override only in tests; production always talks to Microsoft hosts. */
   loginBase?: string; apiBase?: (cfg: Config) => string;
@@ -84,6 +86,7 @@ export class AdoClient {
   }
 
   private async authHeader(): Promise<string> {
+    if (this.deps.authHeader) return this.deps.authHeader();
     const id = this.identity;
     if (id.kind === 'pat') {
       if (!id.patRef) throw new AdoError('ado_config', 0, `${this.role}: no PAT configured`);
@@ -163,7 +166,7 @@ export class AdoClient {
       if (res.status === 304 && opts.allowNotModified) return { status: 304, data: undefined as T, etag: opts.etag ?? null, headers: res.headers };
       // ADO answers a bad credential with 401, or with a 203/302 sign-in page. Never follow it.
       if (res.status === 401 || res.status === 203 || res.status === 302 || (!opts.raw && (res.headers.get('content-type') ?? '').includes('text/html'))) {
-        if (this.identity.kind === 'entra') this.invalidateToken();
+        if (this.deps.authHeader || this.identity.kind === 'entra') this.invalidateToken();
         throw new AdoError('ado_auth', 401, `${this.role}: Azure DevOps rejected the credential`);
       }
       if (res.status === 429) {

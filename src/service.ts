@@ -1,6 +1,8 @@
 // Core behaviour: fetch and persist ADO objects, discover links, turn changes into issue effects. No SDK imports: everything host
 // related goes through the Host port so the same code runs in the worker and in tests.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { AdoApi } from './ado/api.ts';
+import { connectionAuthHeader, type ConnectionInfo } from './connector/auth.ts';
 import { AdoClient, AdoError, type ClientRole } from './ado/client.ts';
 import { RateGate } from './ado/rate.ts';
 import { currentStatusState, toPrSnapshot, toWiSnapshot, type PrSnapshot, type WiSnapshot } from './ado/model.ts';
@@ -35,6 +37,9 @@ export class ConfigError extends Error { code = 'not_configured'; }
 export class ScopeError extends Error { code = 'repo_not_in_scope'; }
 interface ClientSet { sig: string; gates: Record<Role, RateGate>; clients: Record<Role, AdoClient>; apis: Record<Role, AdoApi> }
 
+/** One connector call: while it runs, this connection's identity stands in for the settings identity of `role`. */
+export interface ConnectionScope { companyId: string; role: Role; connectionId: string; header: () => Promise<string>; apis: Partial<Record<Role, AdoApi>> }
+
 export class Service {
   readonly host: Host;
   readonly store: Store;
@@ -44,6 +49,10 @@ export class Service {
    */
   targetControl: TargetControl = BOARD_ACCEPTED_INTERVAL;
   private sets = new Map<string, ClientSet>();
+  private scope = new AsyncLocalStorage<ConnectionScope>();
+  /** Rate gates of connection-backed identities, so a rebuilt client keeps its budget. */
+  private connGates = new Map<string, RateGate>();
+  private bg = new Map<string, { sig: string; api: AdoApi; client: AdoClient }>();
   private adminSets = new Map<string, { sig: string; gate: RateGate; api: AdoApi; identities: AdoApi }>();
   private stagingReviews = new StagingReviewRequests();
 
@@ -57,6 +66,10 @@ export class Service {
 
   /** One client set per company; rebuilt when the identity configuration changes. Rate gates survive a rebuild. */
   api(companyId: string, cfg: Config, role: Role): AdoApi {
+    const scoped = this.scope.getStore();
+    if (scoped && scoped.companyId === companyId && scoped.role === role) return (scoped.apis[role] ??= this.connectionApi(companyId, cfg, role, scoped.connectionId, scoped.header).api);
+    const chosen = this.backgroundConnectionId(cfg, role);
+    if (chosen) return this.backgroundApi(companyId, cfg, role, chosen).api;
     const sig = JSON.stringify([cfg.organization, cfg.identities]);
     let set = this.sets.get(companyId);
     if (!set || set.sig !== sig) {
@@ -84,7 +97,54 @@ export class Service {
     }
     return { api: set.api, identities: set.identities };
   }
-  clientFor(companyId: string, cfg: Config, role: Role): AdoClient { this.api(companyId, cfg, role); return this.sets.get(companyId)!.clients[role]; }
+  clientFor(companyId: string, cfg: Config, role: Role): AdoClient {
+    const scoped = this.scope.getStore();
+    if (scoped && scoped.companyId === companyId && scoped.role === role) return this.connectionApi(companyId, cfg, role, scoped.connectionId, scoped.header).client;
+    const chosen = this.backgroundConnectionId(cfg, role);
+    if (chosen) return this.backgroundApi(companyId, cfg, role, chosen).client;
+    this.api(companyId, cfg, role); return this.sets.get(companyId)!.clients[role];
+  }
+
+  private connectionApi(companyId: string, cfg: Config, role: Role, connectionId: string, header: () => Promise<string>): { api: AdoApi; client: AdoClient } {
+    const key = `${companyId}:${connectionId}:${role}`;
+    let gate = this.connGates.get(key);
+    if (!gate) { gate = new RateGate(this.host.now); this.connGates.set(key, gate); }
+    const client = new AdoClient(role, cfg, { fetch: this.host.fetch, resolveSecret: () => Promise.reject(new Error('connection identities hold no settings secrets')), now: this.host.now, ...this.host.clientDeps, authHeader: header }, gate);
+    return { api: new AdoApi(client), client };
+  }
+
+  /** Run `fn` with a connection's identity standing in for the settings identity of `role`. The credential lives only in `header`'s closure for the duration of the call. */
+  runWithConnection<T>(scope: Omit<ConnectionScope, 'apis'>, fn: () => Promise<T>): Promise<T> { return this.scope.run({ ...scope, apis: {} }, fn); }
+
+  /** The connection chosen for background work for this role, when the host can deliver its credential. Otherwise the settings identity is used. */
+  backgroundConnectionId(cfg: Config, role: Role): string | null {
+    const id = cfg.background[role]?.connectionId;
+    return id && this.host.connectionCredential ? id : null;
+  }
+  /** Where the credential of this role comes from, for the settings page. */
+  identitySource(cfg: Config, role: Role): 'connection' | 'connection_unavailable' | 'settings' {
+    if (!cfg.background[role]?.connectionId) return 'settings';
+    return this.host.connectionCredential ? 'connection' : 'connection_unavailable';
+  }
+  private backgroundApi(companyId: string, cfg: Config, role: Role, connectionId: string): { api: AdoApi; client: AdoClient } {
+    const sig = JSON.stringify([cfg.organization, connectionId]);
+    const key = `${companyId}:${role}`;
+    const hit = this.bg.get(key);
+    if (hit && hit.sig === sig) return hit;
+    const host = this.host;
+    let memo: { at: number; info: ConnectionInfo } | null = null;
+    const header = async (): Promise<string> => {
+      if (!memo || host.now() - memo.at > 60_000) {
+        const info = await host.connectionCredential!(companyId, connectionId);
+        if (!info) throw new AdoError('ado_config', 0, 'The connection chosen for background work is not available. Pick another one in the Azure DevOps settings.');
+        memo = { at: host.now(), info };
+      }
+      return connectionAuthHeader(memo.info, { fetch: host.fetch, now: host.now, ...(host.clientDeps?.loginBase ? { loginBase: host.clientDeps.loginBase } : {}) });
+    };
+    const made = this.connectionApi(companyId, cfg, role, connectionId, header);
+    this.bg.set(key, { sig, ...made });
+    return made;
+  }
   gate(companyId: string, role: Role): RateGate | undefined { return this.sets.get(companyId)?.gates[role]; }
 
   projectOf(cfg: Config, nameOrId?: string | null): ProjectConfig {

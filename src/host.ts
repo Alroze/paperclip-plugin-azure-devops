@@ -24,6 +24,11 @@ export interface Host {
   /** Companies that have a saved configuration. */
   configuredCompanies(): Promise<string[]>;
   resolveSecret(companyId: string, ref: SecretRef, configPath: string): Promise<string>;
+  /**
+   * The credential of a company-owned connection of this plugin, for background work. Absent when the host cannot deliver one (older hosts):
+   * the identities in the settings are then used. Never cache the result beyond a minute, never log it.
+   */
+  connectionCredential?(companyId: string, connectionId: string): Promise<import('./connector/auth.ts').ConnectionInfo | null>;
   issues: {
     findByIdentifier(companyId: string, key: string): Promise<IssueRef | null>;
     get(companyId: string, issueId: string): Promise<IssueRef | null>;

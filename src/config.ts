@@ -106,6 +106,8 @@ export interface Config {
   /** Install the Azure DevOps tools natively for agents on the opencode adapter, which the host gives no plugin tools. */
   agentTools: { opencodeNative: boolean };
   approval: ApprovalConfig;
+  /** Connections (Connections page) whose credentials background work uses, per role. Empty: the identities above are used. */
+  background: { author?: { connectionId: string }; reviewer?: { connectionId: string } };
   reconcile: { activeIntervalMinutes: number; dormantIntervalMinutes: number; maxCallsPerTickPerIdentity: number; paused: boolean };
 }
 /** Roles stored in connection_state (DB CHECK allows only these two). The admin identity is deliberately not a Role. */
@@ -287,6 +289,12 @@ function parseApproval(v: unknown): ApprovalConfig {
   };
 }
 
+const parseBackground = (v: unknown): Config['background'] => {
+  const b = rec(v), out: Config['background'] = {};
+  for (const role of ['author', 'reviewer'] as const) { const id = str(rec(b[role]).connectionId).trim(); if (UUID.test(id)) out[role] = { connectionId: id }; }
+  return out;
+};
+
 export function parseConfig(raw: unknown): Config {
   const c = rec(raw);
   const org = rec(c.organization), wh = rec(c.webhook), roles = rec(c.roles), rev = rec(c.review), links = rec(c.links), rec_ = rec(c.reconcile), ids = rec(c.identities);
@@ -314,6 +322,7 @@ export function parseConfig(raw: unknown): Config {
     agentTools: { opencodeNative: rec(c.agentTools).opencodeNative === true },
     approval: parseApproval(c.approval),
     limits: { maxToolCallsPerRun: int(rec(c.limits).maxToolCallsPerRun, 60, 5, 1000) },
+    background: parseBackground(c.background),
     reconcile: { activeIntervalMinutes: int(rec_.activeIntervalMinutes, 10, 5, 1440), dormantIntervalMinutes: int(rec_.dormantIntervalMinutes, 360, 60, 10080), maxCallsPerTickPerIdentity: int(rec_.maxCallsPerTickPerIdentity, 60, 5, 150), paused: bool(rec_.paused, false) },
   };
 }
@@ -331,6 +340,8 @@ export function validateConfig(cfg: Config): { ok: boolean; errors: string[]; wa
     seen.add(p.projectId.toLowerCase());
   }
   const check = (role: Role | 'admin') => {
+    // A role whose background work uses a Connections-page connection needs no identity in the settings.
+    if (role !== 'admin' && cfg.background[role]?.connectionId) return;
     const i = cfg.identities[role]!;
     if (i.kind === 'entra') {
       if (!i.tenantId || !UUID.test(i.tenantId)) errors.push(`${role}: tenantId is required for entra`);

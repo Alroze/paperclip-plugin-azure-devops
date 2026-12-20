@@ -3,6 +3,10 @@ import fs from 'node:fs';
 import { TOOLS } from '../src/tools/catalog.ts';
 const m = JSON.parse(fs.readFileSync('manifest.json', 'utf8'));
 m.tools = TOOLS.map((t) => ({ name: t.name, displayName: t.displayName, description: t.description, parametersSchema: t.parametersSchema }));
+// The Connections-page connector (src/connector/app-def.ts). Hosts that predate connector support ignore the capability and keep using the legacy tools.
+import { appDefinition } from '../src/connector/app-def.ts';
+m.apps = [appDefinition(process.env.PUBLISH_OAUTH_METHOD === '1')];
+if (!m.capabilities.includes('connectors.provide')) m.capabilities.push('connectors.provide');
 fs.writeFileSync('manifest.json', JSON.stringify(m, null, 2) + '\n');
 console.log(`manifest tools synced: ${m.tools.length}`);
 // Embed the stdio MCP server so the worker can install it next to each opencode agent's config.

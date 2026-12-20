@@ -18,6 +18,8 @@ import { ConfigError, Service } from './service.ts';
 import { ConfiguredCompanies } from './configured.ts';
 import { TOOLS } from './tools/catalog.ts';
 import { makeToolRunner, settleApprovedActions } from './tools/index.ts';
+import { registerConnector } from './connector/register.ts';
+import { connectionInfoFrom } from './connector/background.ts';
 import { reconcileStanding } from './standing/engine.ts';
 import { settleAutoComplete } from './autocomplete/engine.ts';
 import { wireOpencodeAgents } from './opencode.ts';
@@ -55,6 +57,10 @@ function createHost(ctx: PluginContext, db: Db): Host {
     },
     // Only companies delivered through onConfigChanged are read: the host refuses config.get for any other company, and each refusal was logged as an error.
     configuredCompanies: () => configured.list((companyId) => ctx.config.get(companyId)),
+    // Core's connection API for background work (list / getCredential). Present only on hosts that have it.
+    ...(typeof (ctx as never as { connections?: { getCredential?: unknown } }).connections?.getCredential === 'function' ? {
+      connectionCredential: async (companyId: string, connectionId: string) => connectionInfoFrom(await (ctx as never as { connections: { getCredential(i: { companyId: string; connectionId: string }): Promise<unknown> } }).connections.getCredential({ companyId, connectionId }), connectionId),
+    } : {}),
     resolveSecret: (companyId, ref, configPath) => ctx.secrets.resolve({ type: 'secret_ref', secretId: ref.secretId, ...(ref.version !== undefined ? { version: ref.version as string | number } : {}) } as never, { companyId, configPath }),
     issues: {
       async findByIdentifier(companyId, key) {
@@ -135,6 +141,9 @@ const plugin = definePlugin({
     for (const t of TOOLS) {
       ctx.tools.register(t.name, { displayName: t.displayName, description: t.description, parametersSchema: t.parametersSchema as never }, async (params, run) => runTool(t.name, params, run));
     }
+
+    // The Connections-page connector. Hosts without connector support skip it and keep serving the legacy tools above.
+    if (!registerConnector(ctx as never, svc, runTool)) ctx.logger.info('this host has no plugin connector support; only the legacy tools are served');
 
     ctx.jobs.register('inbox-drain', async () => {
       await drainInbox(svc, host, 25);
