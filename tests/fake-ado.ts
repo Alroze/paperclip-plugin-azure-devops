@@ -51,6 +51,7 @@ export class FakeAdo {
   lastPushRefUpdates: Array<{ name: string; newObjectId: string }> | null = null;
   builds = new Map<number, Record<string, unknown>>();
   timelines = new Map<number, Array<Record<string, unknown>>>();
+  logs = new Map<string, string>();
   approvals = new Map<string, Record<string, unknown>>();
   /** Test hooks: apply no decision although the PATCH answers 200; run code on every approvals GET (1-based count). */
   /** Test hook: the next N reviewer PUTs answer 500 without applying the vote. */
@@ -266,7 +267,7 @@ export class FakeAdo {
     if ((g = /^\/[^/]+\/_apis\/build\/builds\/(\d+)$/.exec(p)) && req.method === 'PATCH') { const b = this.builds.get(Number(g[1])); if (!b) return send(404, { message: 'no build' }); if ((body as { status?: string }).status === 'cancelling') b.status = 'cancelling'; return send(200, b); }
     if ((g = /^\/[^/]+\/_apis\/build\/builds\/(\d+)$/.exec(p))) { const b = this.builds.get(Number(g[1])); return b ? send(200, b) : send(404, { message: 'no build' }); }
     if ((g = /^\/[^/]+\/_apis\/build\/builds\/(\d+)\/timeline$/.exec(p))) return send(200, { records: this.timelines.get(Number(g[1])) ?? [{ id: 't1', type: 'Task', name: 'Deploy', result: 'failed', log: { id: 7 } }] });
-    if ((g = /^\/[^/]+\/_apis\/build\/builds\/(\d+)\/logs\/(\d+)$/.exec(p))) return send(200, 'line1\nline2\nerror: boom\n');
+    if ((g = /^\/[^/]+\/_apis\/build\/builds\/(\d+)\/logs\/(\d+)$/.exec(p))) return send(200, this.logs.get(`${g[1]}:${g[2]}`) ?? 'line1\nline2\nerror: boom\n');
     if (this.queueGate && req.method === 'POST' && /\/_apis\/pipelines\/\d+\/runs$/.test(p)) await this.queueGate;
     if ((g = /^\/[^/]+\/_apis\/pipelines\/(\d+)\/runs$/.exec(p))) { const id = this.nextId++; return send(200, { id, state: 'inProgress', _links: { web: { href: `https://dev.azure.com/${this.org}/p/_build/results?buildId=${id}` } } }); }
     if ((g = /^\/_apis\/wit\/workitems\/(\d+)$/.exec(p))) {

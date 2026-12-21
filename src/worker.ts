@@ -28,7 +28,7 @@ import { WebhookIngress } from './webhook.ts';
 import { GitBroker } from './gitbroker.ts';
 import { gitAccessStatus } from './gitaccess.ts';
 import { fileURLToPath } from 'node:url';
-import { prChipStatus } from './ado/model.ts';
+import { failureExcerpt, failureWeight, prChipStatus } from './ado/model.ts';
 import { BundleStore } from './bundle/store.ts';
 import { revokeBundle } from './bundle/engine.ts';
 import { bundleDeps, releaseBundleJob } from './bundle/adapter.ts';
@@ -380,9 +380,13 @@ const plugin = definePlugin({
       const name = cfg.projects.find((x) => x.projectId === project)?.name ?? project;
       const records = await svc.read(companyId, cfg, (api) => api.buildTimeline(name, buildId));
       const steps = records.filter((r) => r.type === 'Task' || r.type === 'Job').map((r) => ({ type: r.type, name: r.name, state: r.state, result: r.result, logId: r.log?.id ?? null }));
-      const failed = records.filter((r) => r.type === 'Task' && r.result === 'failed' && r.log?.id).slice(0, 3);
-      const tails: Array<{ step?: string; tail: string }> = [];
-      for (const f of failed) tails.push({ step: f.name, tail: await svc.read(companyId, cfg, (api) => api.buildLog(name, buildId, f.log!.id!, 3000)).catch((e) => `unreadable: ${String((e as Error)?.message ?? e).slice(0, 100)}`) });
+      const failed = records.filter((r) => r.type === 'Task' && r.result === 'failed' && r.log?.id).slice(0, 5);
+      const tails: Array<{ step?: string; tail: string; failures: string }> = [];
+      for (const f of failed) {
+        const text = await svc.read(companyId, cfg, (api) => api.buildLog(name, buildId, f.log!.id!, 4_000_000)).catch((e) => `unreadable: ${String((e as Error)?.message ?? e).slice(0, 100)}`);
+        tails.push({ step: f.name, tail: text.slice(-3000), failures: failureExcerpt(text) });
+      }
+      tails.sort((x, y) => failureWeight(y.failures) - failureWeight(x.failures));
       return { steps, failedLogTails: tails };
     });
     // Board-only: ask Azure DevOps to evaluate the build policies of a pull request again (for example after its pipeline was re-enabled).

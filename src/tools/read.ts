@@ -1,5 +1,5 @@
 // Read tools (class R). Free text is omitted unless asked for and always fenced as untrusted data.
-import { prChipStatus, wiChipStatus, type PrSnapshot } from '../ado/model.ts';
+import { failureExcerpt, failureWeight, prChipStatus, wiChipStatus, type PrSnapshot } from '../ado/model.ts';
 import { neutralize, untrusted } from '../sanitize.ts';
 import { NS } from '../namespace.ts';
 import type { Service } from '../service.ts';
@@ -136,10 +136,18 @@ export function makeReadTools(svc: Service) {
     if (b.result === 'failed' || b.result === 'partiallySucceeded' || bool(a.includeLogTail)) {
       const tl = await svc.read(run.companyId, cfg, (api) => api.buildTimeline(project.projectId, buildId)).catch(() => []);
       const failed = tl.filter((r) => r.result === 'failed' && r.type === 'Task');
-      data.failedTasks = failed.slice(0, 10).map((r) => ({ name: short(r.name ?? '', 80), result: r.result }));
-      if (bool(a.includeLogTail) && failed[0]?.log?.id) {
-        const tail = await svc.read(run.companyId, cfg, (api) => api.buildLog(project.projectId, buildId, failed[0]!.log!.id!, 16 * 1024)).catch(() => '');
-        data.logTail = untrusted(scrub(tail), 16 * 1024);
+      data.failedTasks = failed.slice(0, 10).map((r) => ({ name: short(r.name ?? '', 80), result: r.result, logId: r.log?.id ?? null }));
+      if (bool(a.includeLogTail)) {
+        const read = await Promise.all(failed.filter((r) => r.log?.id).slice(0, 5).map(async (r) => {
+          const text = await svc.read(run.companyId, cfg, (api) => api.buildLog(project.projectId, buildId, r.log!.id!, 4_000_000)).catch(() => '');
+          const excerpt = failureExcerpt(scrub(text));
+          return { r, text, excerpt, weight: failureWeight(excerpt) };
+        }));
+        read.sort((x, y) => y.weight - x.weight);
+        const withLines = read.filter((x) => x.excerpt);
+        if (withLines.length) data.failures = withLines.map((x) => ({ task: short(x.r.name ?? '', 80), logId: x.r.log!.id!, lines: untrusted(x.excerpt, 6100) }));
+        const top = read[0];
+        if (top) data.logTail = untrusted(scrub(top.text.slice(-16 * 1024)), 16 * 1024);
       }
     }
     if (b.status === 'completed') {
@@ -160,8 +168,10 @@ export function makeReadTools(svc: Service) {
       const text = await svc.read(run.companyId, cfg, (api) => api.buildLog(project.projectId, buildId, id!, maxChars));
       data.log = { id, tail: untrusted(scrub(text), maxChars) };
     }
+    const failedCount = Array.isArray(data.failedTasks) ? data.failedTasks.length : 0;
+    const why = failedCount === 0 ? '' : data.failures ? ` The failing lines of ${(data.failures as unknown[]).length} failed step(s) are in data.failures, the step that names failing tests first.` : bool(a.includeLogTail) ? '' : ' Call again with includeLogTail: true to see the failing lines (failing tests, errors) of every failed step.';
     const nothing = data.testedNothing ? ' Every job was skipped, so this run tested nothing and is not CI evidence. A pull request build must come from its Build policy.' : '';
-    return { content: `Build ${buildId}: ${b.status ?? 'unknown'}${b.result ? ` / ${b.result}` : ''}.${nothing}`, data };
+    return { content: `Build ${buildId}: ${b.status ?? 'unknown'}${b.result ? ` / ${b.result}` : ''}.${why}${nothing}`, data };
   }
 
   async function workItemGet(a: A, run: RunCtx): Promise<ToolOut> {

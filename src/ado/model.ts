@@ -148,3 +148,21 @@ export function wiChipStatus(w: WiSnapshot): ChipStatus {
     default: return { statusKey: 'unknown', statusLabel: w.state || 'Unknown', statusIconKey: 'circle-dot', statusCategory: 'unknown', statusTone: 'neutral', isTerminal: false };
   }
 }
+
+const FAILURE_LINE = /\bFAIL(?:ED)?\b|AssertionError|\b[A-Z][A-Za-z]*Error\b|##\[error\]|\bTest Files\b.*\bfailed\b|\bTests\b.*\bfailed\b|✗|×|\bexit code [1-9]/;
+
+/** The lines of a build log that say what failed, each with a little context, without colour codes or timestamps. */
+export function failureExcerpt(log: string, maxChars = 6000, context = 3): string {
+  const lines = log.split(/\r?\n/).map((l) => l.replace(/\u001b\[[0-9;]*m/g, '').replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z ?/, ''));
+  const keep = new Set<number>();
+  lines.forEach((l, i) => { if (FAILURE_LINE.test(l)) for (let k = i; k <= Math.min(lines.length - 1, i + context); k++) keep.add(k); });
+  const out: string[] = []; let last = -2;
+  for (const i of [...keep].sort((a, b) => a - b)) { out.push((i !== last + 1 && out.length ? '…\n' : '') + lines[i]!.slice(0, 400)); last = i; }
+  const all = out.join('\n');
+  return all.length <= maxChars ? all : '[earlier failure lines cut]\n' + all.slice(all.length - maxChars);
+}
+
+/** Rank failed steps so the one that names the failing test comes before generic "publish results" steps. */
+export function failureWeight(excerpt: string): number {
+  return (excerpt.match(/\bFAIL\b|AssertionError|\b[A-Z][A-Za-z]*Error\b/g) ?? []).length;
+}

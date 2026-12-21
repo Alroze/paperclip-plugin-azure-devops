@@ -259,6 +259,33 @@ ok('a repeated identical comment from the same run is acknowledged, not posted t
   assert.ok(bad2.error && bad2.data === undefined, 'a failed call is not remembered as done');
 });
 
+ok('ado_pipeline_run_get shows the failing test lines of every failed step, the step naming tests first', async () => {
+  fake.builds.set(9003, { id: 9003, status: 'completed', result: 'failed', reason: 'pullRequest', sourceBranch: 'refs/pull/7/merge', definition: { id: 139, name: 'pr_validation' } });
+  fake.timelines.set(9003, [
+    { type: 'Job', name: 'Hosted PR tests (unit)', result: 'failed' },
+    { type: 'Task', name: 'Publish suite results', result: 'failed', log: { id: 40 } },
+    { type: 'Task', name: 'Run toolchain', result: 'failed', log: { id: 39 } },
+    { type: 'Task', name: 'Checkout', result: 'succeeded', log: { id: 3 } },
+  ]);
+  const noise = Array.from({ length: 4000 }, (_, i) => `2026-12-21T17:50:00.0000000Z \u001b[32m✓\u001b[39m unit test ${i} passed`).join('\n');
+  fake.logs.set('9003:39', `${noise}\n2026-12-21T17:52:46.4460103Z \u001b[41m\u001b[1m FAIL \u001b[22m\u001b[49m unit scripts/image-build-pipeline.test.ts > hosted e2e is one job\n2026-12-21T17:52:46.4461947Z \u001b[31mTypeError\u001b[39m: Cannot read properties of undefined (reading 'filter')\n ❯ scripts/image-build-pipeline.test.ts:443:16\n Test Files  1 failed | 588 passed (592)\n${noise}\nverify FAILED: test`);
+  fake.logs.set('9003:40', 'Publishing test results\n##[error]There are one or more test failures.\n');
+  const brief = await run('ado_pipeline_run_get', { buildId: 9003 }, ctx(REVIEWER_AGENT));
+  assert.equal(data(brief).failures, undefined, 'log text only on request');
+  assert.deepEqual((data(brief).failedTasks as Array<{ logId: number }>).map((t) => t.logId), [40, 39]);
+  assert.match(String(brief.content), /includeLogTail: true/);
+  const full = await run('ado_pipeline_run_get', { buildId: 9003, includeLogTail: true }, ctx(REVIEWER_AGENT));
+  const f = data(full).failures as Array<{ task: string; logId: number; lines: string }>;
+  assert.equal(f[0]!.task, 'Run toolchain');
+  assert.match(f[0]!.lines, /FAIL {2}unit scripts\/image-build-pipeline\.test\.ts/);
+  assert.match(f[0]!.lines, /TypeError: Cannot read properties of undefined/);
+  assert.match(f[0]!.lines, /verify FAILED: test/);
+  assert.doesNotMatch(f[0]!.lines, /unit test (?:[4-9]|\d{2,}) passed|\u001b|2026-12-21T/);
+  assert.equal(f[1]!.task, 'Publish suite results');
+  assert.match(String(data(full).logTail), /verify FAILED: test/);
+  assert.match(String(full.content), /data\.failures/);
+});
+
 ok('ado_pipeline_run_get says when a finished run skipped every job, and lists skipped jobs', async () => {
   const build = (id: number) => ({ id, status: 'completed', result: 'succeeded', reason: 'manual', sourceBranch: 'refs/heads/main', definition: { id: 139, name: 'pr_validation' } });
   fake.builds.set(9001, build(9001));
