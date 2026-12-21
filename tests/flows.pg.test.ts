@@ -200,3 +200,31 @@ ok('a Build policy that stays queued with no build is evaluated again once, on t
   await reconcileCompany(svc, h!.host, COMPANY, cfg()); h!.now.t += 11 * 60_000; await reconcileCompany(svc, h!.host, COMPANY, cfg());
   assert.equal(patches(), before + 1);
 });
+
+ok('a Build policy still showing a build of an older commit is evaluated again once after the next look; manual-only and current ones are left alone', async () => {
+  fake.evaluations.delete(520); fake.evaluations.delete(521);
+  const policy = (status: string, built: string, manual = false) => [{ status, context: { buildId: 70, lastMergeSourceCommitId: built }, configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' }, settings: { manualQueueOnly: manual } } }] as any;
+  fake.addPr({ pullRequestId: 530, title: 'Pushed', sourceRefName: 'refs/heads/alice/eng-530-pushed', lastMergeSourceCommit: { commitId: 'c'.repeat(40) } });
+  fake.evaluations.set(530, policy('rejected', 'b'.repeat(40)));
+  fake.addPr({ pullRequestId: 531, title: 'Manual', sourceRefName: 'refs/heads/alice/eng-531-manual' });
+  fake.evaluations.set(531, policy('rejected', 'b'.repeat(40), true));
+  fake.addPr({ pullRequestId: 532, title: 'Current', sourceRefName: 'refs/heads/alice/eng-532-current' });
+  fake.evaluations.set(532, policy('rejected', 'a'.repeat(40)));
+  fake.addPr({ pullRequestId: 533, title: 'Draft', sourceRefName: 'refs/heads/alice/eng-533-draft', isDraft: true });
+  fake.evaluations.set(533, policy('approved', 'b'.repeat(40)));
+  const all = () => fake.calls.filter((c) => c.method === 'PATCH' && /policy\/evaluations/.test(c.path)).length;
+  const c = cfg(); const project = c.projects[0]!;
+  const look = async () => { for (const pr of [530, 531, 532, 533]) await svc.syncPr(COMPANY, c, project, 'r1', pr, 'test'); };
+  const before = all();
+  await look();
+  assert.equal(all(), before, 'the first look only notes it');
+  h!.now.t += 4 * 60_000;
+  await look();
+  assert.equal(all(), before, 'not before 8 minutes');
+  h!.now.t += 11 * 60_000;
+  await look();
+  assert.equal(all(), before + 1, 'only the automatic policy on the active pull request was requeued');
+  h!.now.t += 11 * 60_000;
+  await look();
+  assert.equal(all(), before + 1, 'not again within the hour');
+});

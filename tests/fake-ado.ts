@@ -50,6 +50,7 @@ export class FakeAdo {
   lastPushHead: string | null = null;
   lastPushRefUpdates: Array<{ name: string; newObjectId: string }> | null = null;
   builds = new Map<number, Record<string, unknown>>();
+  timelines = new Map<number, Array<Record<string, unknown>>>();
   approvals = new Map<string, Record<string, unknown>>();
   /** Test hooks: apply no decision although the PATCH answers 200; run code on every approvals GET (1-based count). */
   /** Test hook: the next N reviewer PUTs answer 500 without applying the vote. */
@@ -264,7 +265,7 @@ export class FakeAdo {
     if ((g = /^\/[^/]+\/_apis\/git\/repositories\/([^/]+)\/items$/.exec(p)) && !url.searchParams.get('scopePath')) { const f = this.files.get(url.searchParams.get('path') ?? ''); if (f === undefined) return send(404, { message: 'no file' }); if ((url.searchParams.get('path') ?? '').endsWith('.html')) { res.statusCode = 200; res.setHeader('content-type', 'text/html'); return void res.end(f); } return send(200, f); }
     if ((g = /^\/[^/]+\/_apis\/build\/builds\/(\d+)$/.exec(p)) && req.method === 'PATCH') { const b = this.builds.get(Number(g[1])); if (!b) return send(404, { message: 'no build' }); if ((body as { status?: string }).status === 'cancelling') b.status = 'cancelling'; return send(200, b); }
     if ((g = /^\/[^/]+\/_apis\/build\/builds\/(\d+)$/.exec(p))) { const b = this.builds.get(Number(g[1])); return b ? send(200, b) : send(404, { message: 'no build' }); }
-    if ((g = /^\/[^/]+\/_apis\/build\/builds\/(\d+)\/timeline$/.exec(p))) return send(200, { records: [{ id: 't1', type: 'Task', name: 'Deploy', result: 'failed', log: { id: 7 } }] });
+    if ((g = /^\/[^/]+\/_apis\/build\/builds\/(\d+)\/timeline$/.exec(p))) return send(200, { records: this.timelines.get(Number(g[1])) ?? [{ id: 't1', type: 'Task', name: 'Deploy', result: 'failed', log: { id: 7 } }] });
     if ((g = /^\/[^/]+\/_apis\/build\/builds\/(\d+)\/logs\/(\d+)$/.exec(p))) return send(200, 'line1\nline2\nerror: boom\n');
     if (this.queueGate && req.method === 'POST' && /\/_apis\/pipelines\/\d+\/runs$/.test(p)) await this.queueGate;
     if ((g = /^\/[^/]+\/_apis\/pipelines\/(\d+)\/runs$/.exec(p))) { const id = this.nextId++; return send(200, { id, state: 'inProgress', _links: { web: { href: `https://dev.azure.com/${this.org}/p/_build/results?buildId=${id}` } } }); }

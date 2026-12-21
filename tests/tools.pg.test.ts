@@ -258,3 +258,19 @@ ok('a repeated identical comment from the same run is acknowledged, not posted t
   const bad2 = await run('ado_pr_comment_post', { prId: 999999, repository: 'widgets', content: 'x' }, c);
   assert.ok(bad2.error && bad2.data === undefined, 'a failed call is not remembered as done');
 });
+
+ok('ado_pipeline_run_get says when a finished run skipped every job, and lists skipped jobs', async () => {
+  const build = (id: number) => ({ id, status: 'completed', result: 'succeeded', reason: 'manual', sourceBranch: 'refs/heads/main', definition: { id: 139, name: 'pr_validation' } });
+  fake.builds.set(9001, build(9001));
+  fake.timelines.set(9001, [{ type: 'Job', name: 'Hosted PR tests (check)', result: 'skipped' }, { type: 'Job', name: 'Hosted PR tests (unit)', result: 'skipped' }, { type: 'Task', name: 'Checkout', result: 'skipped' }]);
+  fake.builds.set(9002, build(9002));
+  fake.timelines.set(9002, [{ type: 'Job', name: 'Hosted PR tests (check)', result: 'succeeded' }, { type: 'Job', name: 'Validate YAML', result: 'skipped' }]);
+  const nothing = await run('ado_pipeline_run_get', { buildId: 9001 }, ctx(REVIEWER_AGENT));
+  assert.equal(data(nothing).testedNothing, true);
+  assert.deepEqual(data(nothing).skippedJobs, ['Hosted PR tests (check)', 'Hosted PR tests (unit)']);
+  assert.match(String(nothing.content), /tested nothing and is not CI evidence/);
+  const real = await run('ado_pipeline_run_get', { buildId: 9002 }, ctx(REVIEWER_AGENT));
+  assert.equal(data(real).testedNothing, undefined);
+  assert.deepEqual(data(real).skippedJobs, ['Validate YAML']);
+  assert.doesNotMatch(String(real.content), /tested nothing/);
+});

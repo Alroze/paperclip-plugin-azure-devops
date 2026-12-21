@@ -142,6 +142,12 @@ export function makeReadTools(svc: Service) {
         data.logTail = untrusted(scrub(tail), 16 * 1024);
       }
     }
+    if (b.status === 'completed') {
+      const jobs = (await svc.read(run.companyId, cfg, (api) => api.buildTimeline(project.projectId, buildId)).catch(() => [])).filter((r) => r.type === 'Job');
+      const skipped = jobs.filter((r) => r.result === 'skipped').map((r) => short(r.name ?? '', 80));
+      if (skipped.length) data.skippedJobs = skipped.slice(0, 20);
+      if (jobs.length > 0 && skipped.length === jobs.length) data.testedNothing = true;
+    }
     const taskName = str(a.taskName); const logId = num(a.logId);
     if (taskName || logId) {
       let id = logId;
@@ -154,7 +160,8 @@ export function makeReadTools(svc: Service) {
       const text = await svc.read(run.companyId, cfg, (api) => api.buildLog(project.projectId, buildId, id!, maxChars));
       data.log = { id, tail: untrusted(scrub(text), maxChars) };
     }
-    return { content: `Build ${buildId}: ${b.status ?? 'unknown'}${b.result ? ` / ${b.result}` : ''}.`, data };
+    const nothing = data.testedNothing ? ' Every job was skipped, so this run tested nothing and is not CI evidence. A pull request build must come from its Build policy.' : '';
+    return { content: `Build ${buildId}: ${b.status ?? 'unknown'}${b.result ? ` / ${b.result}` : ''}.${nothing}`, data };
   }
 
   async function workItemGet(a: A, run: RunCtx): Promise<ToolOut> {

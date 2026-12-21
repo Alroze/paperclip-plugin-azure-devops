@@ -257,12 +257,12 @@ export class Service {
    * evaluate it again. That only queues the policy's own validation build on the unchanged head, so reviews stay valid. At most once per policy, head and hour.
    */
   private async healStuckBuildPolicies(companyId: string, cfg: Config, project: ProjectConfig, snap: PrSnapshot): Promise<void> {
-    const due = await this.stuckClock(companyId, 'buildstuck', snap, (p) => p.noBuild === true && p.blocking);
+    const due = await this.stuckClock(companyId, 'buildstuck', snap, (p) => (p.noBuild === true || p.staleBuild === true) && p.blocking);
     for (const p of snap.policies) {
       if (!p.evaluationId || !due.includes(p.evaluationId)) continue;
       const key = `policyheal:${p.evaluationId}:${snap.lastMergeSourceCommit}:${Math.floor(this.host.now() / 3600_000)}`;
       if (!(await this.store.once(companyId, key, new Date(this.host.now()).toISOString()))) continue;
-      try { await this.read(companyId, cfg, (api) => api.requeuePolicyEvaluation(project.projectId, p.evaluationId!)); this.host.log.info('requeued a build policy that had no build', { pr: snap.prId, repo: snap.repoName }); this.host.metric('ado.policy.requeued', 1, { company: companyId }); }
+      try { await this.read(companyId, cfg, (api) => api.requeuePolicyEvaluation(project.projectId, p.evaluationId!)); this.host.log.info(p.staleBuild ? 'requeued a build policy whose build was for an older commit' : 'requeued a build policy that had no build', { pr: snap.prId, repo: snap.repoName }); this.host.metric('ado.policy.requeued', 1, { company: companyId }); }
       catch (e) { this.host.log.warn('could not requeue a build policy', { pr: snap.prId, error: String((e as Error)?.message ?? e).slice(0, 160) }); }
     }
   }

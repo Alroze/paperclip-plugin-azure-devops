@@ -20,6 +20,7 @@ export interface AdoBuild { id: number; status?: string; result?: string; source
 export interface AdoWorkItem { id: number; rev?: number; fields?: Record<string, unknown>; relations?: Array<{ rel?: string; url?: string; attributes?: Record<string, unknown> }>; url?: string }
 
 export interface PolicyBrief { name: string; status: string; blocking: boolean; evaluationId?: string; /** A Build policy that is queued but has no build on this head. */ noBuild?: boolean;
+  /** An automatic Build policy whose last build ran on an older source commit than this head and that is not queued or running. */ staleBuild?: boolean;
   /** A "Minimum number of reviewers" policy that is queued and stuck: empty context, or exactly evaluatedSourceCommit = the current head (isStuckReviewerEvaluation). */ reviewerQueued?: boolean;
   /** Set only with reviewerQueued, for the head shape: the policy is queued with evaluatedSourceCommit = the current head, not an empty context. */ reviewerQueuedOnHead?: true }
 export interface PrSnapshot {
@@ -74,12 +75,21 @@ export function isStuckReviewerEvaluation(e: AdoPolicyEvaluation, currentCommit?
     && !!currentCommit && commit.toLowerCase() === currentCommit.toLowerCase();
 }
 
+/** An automatic Build policy that still shows a finished build of an older source commit: Azure DevOps missed the push. Manual-only policies are left alone. */
+export function isStaleBuildEvaluation(e: AdoPolicyEvaluation, headCommit: string | undefined): boolean {
+  if (e.configuration?.type?.displayName !== 'Build' || e.configuration?.settings?.manualQueueOnly === true) return false;
+  if (e.status !== 'approved' && e.status !== 'rejected') return false;
+  const built = e.context?.lastMergeSourceCommitId;
+  return typeof built === 'string' && built.length > 0 && !!headCommit && built.toLowerCase() !== headCommit.toLowerCase();
+}
+
 /** The policy list of a pull request as the snapshot states it, for one head. Shared by the snapshot and the auto-complete gates, so both read one result. */
 export function policyBriefs(evals: AdoPolicyEvaluation[], headCommit: string | undefined): PolicyBrief[] {
   return evals
     .filter((e) => e.status !== 'notApplicable' && e.configuration?.isEnabled !== false)
     .map((e) => ({ name: e.configuration?.type?.displayName ?? 'policy', status: e.status ?? 'queued', blocking: e.configuration?.isBlocking !== false,
       ...(e.evaluationId ? { evaluationId: e.evaluationId } : {}), ...(e.configuration?.type?.displayName === 'Build' && (e.status ?? 'queued') === 'queued' && !e.context?.buildId ? { noBuild: true } : {}),
+      ...(isStaleBuildEvaluation(e, headCommit) ? { staleBuild: true } : {}),
       ...(isStuckReviewerEvaluation(e, headCommit) ? { reviewerQueued: true, ...(Object.keys(e.context ?? {}).length > 0 ? { reviewerQueuedOnHead: true } : {}) } : {}) }));
 }
 
