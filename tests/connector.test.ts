@@ -221,14 +221,39 @@ test('both-roles service principal: per-role client id and secret, cached per ro
   clearMintedTokens();
   const calls: Array<{ url: string; auth?: string; body?: string }> = [];
   const deps = { fetch: fakeFetch(calls) as never, now: () => 1000 };
-  const conn = { id: 'cs', methodKey: 'service-principal', settings: { botRole: 'both', tenantId: G1, authorClientId: G2, reviewerClientId: G1 }, credential: { kind: 'api_key' as const, value: 'a-sec', values: { author_client_secret: 'a-sec', reviewer_client_secret: 'r-sec' } } };
+  const conn = { id: 'cs', methodKey: 'service-principal', settings: { botRole: 'both' }, credential: { kind: 'api_key' as const, value: G1, values: { tenant_id: ` ${G1}\n`, author_client_id: G2, reviewer_client_id: `${G1} `, author_client_secret: ' a-sec\n', reviewer_client_secret: 'r-sec' } } };
   await connectionAuthHeader(conn, deps, 'author');
   await connectionAuthHeader(conn, deps, 'reviewer');
   await connectionAuthHeader(conn, deps, 'author');
   const bodies = calls.filter((c) => c.url.includes('login.microsoftonline.com')).map((c) => new URLSearchParams(c.body));
   assert.equal(bodies.length, 2);
   assert.deepEqual(bodies.map((b) => [b.get('client_id'), b.get('client_secret')]), [[G2, 'a-sec'], [G1, 'r-sec']]);
-  await assert.rejects(connectionAuthHeader({ ...conn, settings: { ...conn.settings, reviewerClientId: '' } }, deps, 'reviewer'), /reviewer .*id/);
+  await assert.rejects(connectionAuthHeader({ ...conn, credential: { ...conn.credential, values: { ...conn.credential.values, reviewer_client_id: '' } } }, deps, 'reviewer'), /reviewer .*client id/);
+});
+
+test('connections whose tenant and client ids are still settings keep working, and ids in the vault win', async () => {
+  clearMintedTokens();
+  const calls: Array<{ url: string; auth?: string; body?: string }> = [];
+  const deps = { fetch: fakeFetch(calls) as never, now: () => 1000 };
+  const legacy = { id: 'l', methodKey: 'service-principal', settings: { botRole: 'both', tenantId: G1, authorClientId: G2, reviewerClientId: G1 }, credential: { kind: 'api_key' as const, value: 'a-sec', values: { author_client_secret: 'a-sec', reviewer_client_secret: 'r-sec' } } };
+  await connectionAuthHeader(legacy, deps, 'author');
+  await connectionAuthHeader(legacy, deps, 'reviewer');
+  assert.deepEqual(calls.map((c) => new URLSearchParams(c.body).get('client_id')), [G2, G1]);
+  assert.ok(calls[0]!.url.includes(`/${G1}/`));
+  const mixed = { ...legacy, id: 'm', credential: { ...legacy.credential, values: { ...legacy.credential.values, author_client_id: G1 } } };
+  await connectionAuthHeader(mixed, deps, 'author');
+  assert.equal(new URLSearchParams(calls[2]!.body).get('client_id'), G1);
+});
+
+test('a rejected service principal names the role and Entra code, hints at a pasted secret id, and never echoes the secret', async () => {
+  clearMintedTokens();
+  const failing = (body: unknown, status = 401) => ({ fetch: (async () => new Response(JSON.stringify(body), { status })) as never });
+  const SECRET_ID = '11111111-2222-3333-4444-555555555555';
+  const conn = (secret: string) => ({ id: 'e', methodKey: 'service-principal', settings: { botRole: 'both' }, credential: { kind: 'api_key' as const, value: G1, values: { tenant_id: G1, author_client_id: G2, author_client_secret: secret } } });
+  const description = 'AADSTS7000215: Invalid client secret provided. Ensure the secret being sent in the request is the client secret value, not the client secret ID, for a secret added to app. Trace ID: abc\r\nCorrelation ID: def';
+  await assert.rejects(connectionAuthHeader(conn(SECRET_ID), failing({ error: 'invalid_client', error_description: description }), 'author'), (e: Error) => /author service principal/.test(e.message) && /AADSTS7000215/.test(e.message) && /Invalid client secret provided/.test(e.message) && /Secret ID/.test(e.message) && !e.message.includes(SECRET_ID) && !/Trace ID/.test(e.message));
+  await assert.rejects(connectionAuthHeader(conn('real-secret-value~x'), failing({ error: 'invalid_client', error_description: description }), 'author'), (e: Error) => /AADSTS7000215/.test(e.message) && !/Secret ID/.test(e.message));
+  await assert.rejects(connectionAuthHeader(conn('s'), failing({}), 'author'), /HTTP 401/);
 });
 
 test('connections made before roles had their own fields keep working', async () => {
@@ -245,7 +270,8 @@ test('the manifest declares per-role optional credential fields and a roles choi
   const methods = appDefinition().methods as unknown as Array<{ key: string; credentialFields?: Array<{ key: string; required: boolean }>; settingsSchema: { properties: Record<string, { enum?: string[] }> } }>;
   const pat = methods.find((m) => m.key === 'pat')!, sp = methods.find((m) => m.key === 'service-principal')!, oauth = methods.find((m) => m.key === 'microsoft')!;
   assert.deepEqual(pat.credentialFields!.map((f) => [f.key, f.required]), [['author_pat', false], ['reviewer_pat', false]]);
-  assert.deepEqual(sp.credentialFields!.map((f) => f.key), ['author_client_secret', 'reviewer_client_secret']);
+  assert.deepEqual(sp.credentialFields!.map((f) => [f.key, f.required]), [['tenant_id', true], ['author_client_id', false], ['author_client_secret', false], ['reviewer_client_id', false], ['reviewer_client_secret', false]]);
+  assert.deepEqual(Object.keys(sp.settingsSchema.properties), ['botRole']);
   assert.deepEqual(pat.settingsSchema.properties.botRole!.enum, ['both', 'author', 'reviewer']);
   assert.deepEqual(oauth.settingsSchema.properties.botRole!.enum, ['author', 'reviewer']);
 });

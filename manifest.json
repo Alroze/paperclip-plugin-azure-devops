@@ -2869,33 +2869,32 @@
                   "reviewer"
                 ],
                 "default": "both"
-              },
-              "tenantId": {
-                "type": "string",
-                "title": "Tenant id",
-                "description": "Directory (tenant) ID of the Microsoft Entra tenant.",
-                "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-              },
-              "authorClientId": {
-                "type": "string",
-                "title": "Author application (client) id",
-                "description": "Application (client) ID of the author bot app registration. Leave empty if this connection has no author.",
-                "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-              },
-              "reviewerClientId": {
-                "type": "string",
-                "title": "Reviewer application (client) id",
-                "description": "Application (client) ID of the reviewer bot app registration, a different app from the author. Leave empty if this connection has no reviewer.",
-                "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
               }
             },
             "required": [
-              "botRole",
-              "tenantId"
+              "botRole"
             ],
             "additionalProperties": false
           },
           "credentialFields": [
+            {
+              "key": "tenant_id",
+              "label": "Tenant id",
+              "type": "password",
+              "required": true,
+              "secret": true,
+              "placeholder": "Directory (tenant) ID",
+              "helperMd": "Directory (tenant) ID of the Microsoft Entra tenant, a GUID. Shown on the Overview page of the app registration."
+            },
+            {
+              "key": "author_client_id",
+              "label": "Author application (client) id",
+              "type": "password",
+              "required": false,
+              "secret": true,
+              "placeholder": "Author application (client) ID",
+              "helperMd": "Application (client) ID of the author bot app registration, a GUID. Leave empty if this connection has no author."
+            },
             {
               "key": "author_client_secret",
               "label": "Author client secret value",
@@ -2904,6 +2903,15 @@
               "secret": true,
               "placeholder": "Paste the author secret value",
               "helperMd": "The secret VALUE (not the secret id) from Certificates & secrets in the author app registration."
+            },
+            {
+              "key": "reviewer_client_id",
+              "label": "Reviewer application (client) id",
+              "type": "password",
+              "required": false,
+              "secret": true,
+              "placeholder": "Reviewer application (client) ID",
+              "helperMd": "Application (client) ID of the reviewer bot app registration, a different app from the author. Leave empty if this connection has no reviewer."
             },
             {
               "key": "reviewer_client_secret",
