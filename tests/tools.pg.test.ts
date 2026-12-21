@@ -265,14 +265,16 @@ ok('ado_pipeline_run_get shows the failing test lines of every failed step, the 
     { type: 'Job', name: 'Hosted PR tests (unit)', result: 'failed' },
     { type: 'Task', name: 'Publish suite results', result: 'failed', log: { id: 40 } },
     { type: 'Task', name: 'Run toolchain', result: 'failed', log: { id: 39 } },
+    { type: 'Task', name: 'Scan', result: 'failed', log: { id: 41 } },
     { type: 'Task', name: 'Checkout', result: 'succeeded', log: { id: 3 } },
   ]);
   const noise = Array.from({ length: 4000 }, (_, i) => `2026-12-21T17:50:00.0000000Z \u001b[32m✓\u001b[39m unit test ${i} passed`).join('\n');
   fake.logs.set('9003:39', `${noise}\n2026-12-21T17:52:46.4460103Z \u001b[41m\u001b[1m FAIL \u001b[22m\u001b[49m unit scripts/image-build-pipeline.test.ts > hosted e2e is one job\n2026-12-21T17:52:46.4461947Z \u001b[31mTypeError\u001b[39m: Cannot read properties of undefined (reading 'filter')\n ❯ scripts/image-build-pipeline.test.ts:443:16\n Test Files  1 failed | 588 passed (592)\n${noise}\nverify FAILED: test`);
   fake.logs.set('9003:40', 'Publishing test results\n##[error]There are one or more test failures.\n');
+  fake.logs.set('9003:41', `${noise}\n2026-12-21T17:08:01.6172082Z Error: UI word violation: apps/web/src/statement-columns.ts\n    at scripts/scan.mjs:34:15\n${noise}\nverify FAILED: scan`);
   const brief = await run('ado_pipeline_run_get', { buildId: 9003 }, ctx(REVIEWER_AGENT));
   assert.equal(data(brief).failures, undefined, 'log text only on request');
-  assert.deepEqual((data(brief).failedTasks as Array<{ logId: number }>).map((t) => t.logId), [40, 39]);
+  assert.deepEqual((data(brief).failedTasks as Array<{ logId: number }>).map((t) => t.logId), [40, 39, 41]);
   assert.match(String(brief.content), /includeLogTail: true/);
   const full = await run('ado_pipeline_run_get', { buildId: 9003, includeLogTail: true }, ctx(REVIEWER_AGENT));
   const f = data(full).failures as Array<{ task: string; logId: number; lines: string }>;
@@ -281,7 +283,9 @@ ok('ado_pipeline_run_get shows the failing test lines of every failed step, the 
   assert.match(f[0]!.lines, /TypeError: Cannot read properties of undefined/);
   assert.match(f[0]!.lines, /verify FAILED: test/);
   assert.doesNotMatch(f[0]!.lines, /unit test (?:[4-9]|\d{2,}) passed|\u001b|2026-12-21T/);
-  assert.equal(f[1]!.task, 'Publish suite results');
+  const scan = f.find((x) => x.task === 'Scan')!;
+  assert.match(scan.lines, /Error: UI word violation: apps\/web\/src\/statement-columns\.ts/);
+  assert.equal(f[f.length - 1]!.task, 'Publish suite results');
   assert.match(String(data(full).logTail), /verify FAILED: test/);
   assert.match(String(full.content), /data\.failures/);
 });

@@ -149,7 +149,7 @@ export function wiChipStatus(w: WiSnapshot): ChipStatus {
   }
 }
 
-const FAILURE_LINE = /\bFAIL(?:ED)?\b|AssertionError|\b[A-Z][A-Za-z]*Error\b|##\[error\]|\bTest Files\b.*\bfailed\b|\bTests\b.*\bfailed\b|✗|×|\bexit code [1-9]/;
+const FAILURE_LINE = /\bFAIL(?:ED)?\b|AssertionError|\b(?:[A-Z][A-Za-z]*)?Error\b|##\[error\]|\bTest Files\b.*\bfailed\b|\bTests\b.*\bfailed\b|✗|×|\bexit code [1-9]/;
 
 /** The lines of a build log that say what failed, each with a little context, without colour codes or timestamps. */
 export function failureExcerpt(log: string, maxChars = 6000, context = 3): string {
@@ -164,5 +164,5 @@ export function failureExcerpt(log: string, maxChars = 6000, context = 3): strin
 
 /** Rank failed steps so the one that names the failing test comes before generic "publish results" steps. */
 export function failureWeight(excerpt: string): number {
-  return (excerpt.match(/\bFAIL\b|AssertionError|\b[A-Z][A-Za-z]*Error\b/g) ?? []).length;
+  return (excerpt.match(/\bFAIL\b|AssertionError|\b(?:[A-Z][A-Za-z]*)?Error\b/g) ?? []).length;
 }
