@@ -18,6 +18,7 @@ import { armAutoComplete } from '../autocomplete/engine.ts';
 import { argsMatchFixedScope, scopeOf } from '../autocomplete/scope.ts';
 import { inStagingLightScope, lightGateCandidate } from '../gate/staging-observation.ts';
 import { applyStandingAction, proposeStanding } from '../standing/engine.ts';
+import { ChildCreateNotSent } from '../host.ts';
 
 type A = Record<string, unknown>;
 const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? Math.trunc(v) : undefined);
@@ -28,6 +29,16 @@ const STRATEGIES = ['noFastForward', 'squash', 'rebase', 'rebaseMerge'];
 
 const canonical = (v: unknown): string => (v === null || typeof v !== 'object' ? JSON.stringify(v) : Array.isArray(v) ? `[${v.map(canonical).join(',')}]` : `{${Object.keys(v as object).sort().map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`).join(',')}}`);
 export const hashArgs = (v: unknown): string => createHash('sha256').update(canonical(v)).digest('hex');
+
+const prApprovalScope = (snap: PrSnapshot, tool: string) => hashArgs({ org: snap.org.toLowerCase(), project: snap.projectId.toLowerCase(), repository: snap.repoId.toLowerCase(), prId: snap.prId, tool });
+
+export async function withApprovalLock<T>(svc: Service, companyId: string, scope: string | undefined, work: () => Promise<T>): Promise<T> {
+  if (!scope) return work();
+  const key = `approval:${scope}`; const owner = svc.host.uuid(); const at = new Date(svc.host.now()).toISOString();
+  if (!await svc.store.once(companyId, key, at, owner)) throw new ToolError('approval_busy', 'This pull request approval is being changed. Retry shortly.');
+  try { return await work(); }
+  finally { await svc.store.forgetIfAt(companyId, key, at, owner); }
+}
 
 interface ActionRow { id: string; issue_id: string | null; agent_id: string; tool: string; args_hash: string; args_redacted: Record<string, unknown>; status: string; interaction_id: string | null; expires_at: Date; result: unknown; gate_mode: string; approved_by_agent_id: string | null; approval_deadline_at: Date | null; approval_issue_id: string | null }
 const ACTION_COLS = 'id,issue_id,agent_id,tool,args_hash,args_redacted,status,interaction_id,expires_at,result,gate_mode,approved_by_agent_id,approval_deadline_at,approval_issue_id';
@@ -87,15 +98,42 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         await host.issues.wake(run.companyId, t.id, 'approval_requested', `ado:approval-task:${actionId}`).catch(() => {});
         await host.issues.comment(run.companyId, issueId, `Merge approval requested: ${t.identifier} (approvers: ${cfg.approval.approverAgentIds.length}).`).catch(() => {});
         return `${t.identifier}, assigned to the first approver`;
-      } catch (e) { host.log.warn('approval task could not be created, falling back to a comment', { error: String((e as Error)?.message ?? e).slice(0, 200) }); }
+      } catch (e) { if (!(e instanceof ChildCreateNotSent)) throw e; host.log.warn('approval task could not be created, falling back to a comment', { error: String((e as Error)?.message ?? e).slice(0, 200) }); }
     }
-    await host.issues.comment(run.companyId, issueId, `**Merge approval needed** from one of the configured approvers.\n\n${body}`).catch(() => {});
+    await host.issues.comment(run.companyId, issueId, `**Merge approval needed** from one of the configured approvers.\n\n${body}`);
     await host.issues.wake(run.companyId, issueId, 'approval_requested', `ado:approval:${actionId}`).catch(() => {});
     return 'the approvers (comment on the issue)';
   }
 
   async function humanCard(companyId: string, issueId: string, actionId: string, prompt: string, details: string, why: string): Promise<string> {
     return (await host.issues.requestConfirmation(companyId, issueId, { prompt, detailsMarkdown: `${why}\n\n${details}`, acceptLabel: 'Approve', rejectLabel: 'Reject', idempotencyKey: `ado:human:${actionId}`.slice(0, 250) })).id;
+  }
+
+  async function supersedePending(run: RunCtx, tool: string, scope: string, commit: string, replacementActionId: string): Promise<void> {
+    const where = `company_id=$1 AND tool=$2 AND args_redacted->>'approvalScope'=$3
+      AND ((status IN ('proposed','awaiting_confirmation','awaiting_approval','escalated') AND (args_redacted->>'commit'<>$4 OR expires_at<=$6::timestamptz))
+        OR (status='expired' AND (result->>'withdrawalPending'='true' OR ((interaction_id IS NOT NULL OR approval_issue_id IS NOT NULL) AND COALESCE(result->>'withdrawalPending','true')<>'false'))))`;
+    const params = [run.companyId, tool, scope, commit, replacementActionId, nowIso()];
+    const stale = await host.db.query<ActionRow>(`SELECT ${ACTION_COLS} FROM ${NS}.action WHERE ${where}`, params);
+    await host.db.execute(`UPDATE ${NS}.action SET status='expired', result=jsonb_build_object('replacementActionId',$5::text,'withdrawalPending',true,'previousStatus',COALESCE(result->>'previousStatus',status)) WHERE ${where}`, params);
+    for (const row of stale) {
+      if (row.status === 'proposed' || (row.result as A)?.previousStatus === 'proposed') throw new ToolError('approval_incomplete', `Action ${row.id} has an unknown approval surface. Reconcile it before creating replacement ${replacementActionId}.`);
+      if (row.interaction_id) {
+        const card = row.issue_id ? await host.issues.interaction(run.companyId, row.issue_id, row.interaction_id) : null;
+        if (!card) throw new ToolError('withdrawal_unavailable', `Cannot read the approval card for action ${row.id}; replacement action ${replacementActionId} is blocked.`);
+        if (card.status === 'pending') {
+          if (!host.issues.withdrawInteraction || !row.issue_id) throw new ToolError('withdrawal_unavailable', `Action ${row.id} is revoked; this host has no withdrawal bridge. Reconcile its card before replacement action ${replacementActionId}.`);
+          await host.issues.withdrawInteraction(run.companyId, row.issue_id, row.interaction_id, `Superseded by replacement action ${replacementActionId} for head ${commit}. Action ${row.id} is revoked.`);
+          const after = await host.issues.interaction(run.companyId, row.issue_id, row.interaction_id);
+          if (!after || after.status === 'pending') throw new ToolError('withdrawal_unavailable', `Withdrawal of action ${row.id} is unconfirmed; replacement action ${replacementActionId} is blocked.`);
+        }
+      }
+      if (row.approval_issue_id) {
+        await host.issues.comment(run.companyId, row.approval_issue_id, `Superseded by replacement action \`${replacementActionId}\` for head \`${commit}\`. Action \`${row.id}\` can no longer be approved or applied.`);
+        await host.issues.setStatus(run.companyId, row.approval_issue_id, 'cancelled');
+      }
+      await host.db.execute(`UPDATE ${NS}.action SET result=jsonb_build_object('replacementActionId',$3::text,'withdrawalPending',false) WHERE company_id=$1 AND id=$2 AND status='expired'`, [run.companyId, row.id, replacementActionId]);
+    }
   }
 
   /** A run that was started is spent: asking again is a new attempt with its own approval. */
@@ -106,15 +144,21 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
 
   /** The tool approvers use. Everything is re-evaluated from ledger and live state at this moment. */
   async function approvalPost(a: A, run: RunCtx): Promise<ToolOut> {
+    const row = str(a.actionId) ? await load(run, str(a.actionId)!) : null;
+    return withApprovalLock(svc, run.companyId, str(row?.args_redacted.approvalScope), () => decideApproval(a, run));
+  }
+
+  async function decideApproval(a: A, run: RunCtx): Promise<ToolOut> {
     const cfg = await svc.cfg(run.companyId);
     const actionId = str(a.actionId); const decision = str(a.decision);
     if (!actionId || (decision !== 'approve' && decision !== 'reject')) throw new ToolError('bad_request', 'actionId and decision (approve or reject) are required');
     const row = await load(run, actionId);
     if (!row || !['ado_pr_complete_apply', 'ado_pr_abandon_apply', 'ado_pipeline_run_create', 'ado_pr_policy_queue_apply'].includes(row.tool)) throw new ToolError('action_not_found', 'Unknown action');
+    if (str(row.args_redacted.approvalPolicy) && row.args_redacted.approvalPolicy !== hashArgs(cfg)) throw new ToolError('state_changed', 'The approval configuration changed; propose the action again.');
     if (row.gate_mode === 'board') throw new ToolError('not_an_approver_action', 'This action is decided by a person on the issue');
     if (!cfg.approval.approverAgentIds.some((x) => lc(x) === lc(run.agentId))) throw new ToolError('role_denied', 'Only a configured approver may decide');
     if (lc(row.agent_id) === lc(run.agentId)) throw new ToolError('self_approval', 'You proposed this action and cannot also decide it');
-    if (row.approved_by_agent_id && decision === 'approve') return { content: 'Already approved.', data: { actionId, status: row.status } };
+    if (row.approved_by_agent_id && decision === 'approve' && ['approved', 'awaiting_confirmation', 'applied'].includes(row.status)) return { content: 'Already approved.', data: { actionId, status: row.status } };
     if (row.status !== 'awaiting_approval') throw new ToolError('wrong_state', `This action is ${row.status.replace('_', ' ')}; it cannot be decided now`);
     if (new Date(row.expires_at).getTime() < host.now()) { await setStatus(run, actionId, 'expired'); throw new ToolError('action_expired', 'This action expired; the proposer must propose it again'); }
     const issueId = row.issue_id;
@@ -137,6 +181,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         throw new ToolError('scoped_autocomplete_required', 'Use the scoped auto-complete route for this pull request.');
       }
       commitNow = snap.lastMergeSourceCommit;
+      if (str(stored.approvalScope) && stored.approvalScope !== prApprovalScope(snap, row.tool)) throw new ToolError('state_changed', 'The approval scope changed; propose the action again.');
       facts = await evaluateApproval(svc, run.companyId, cfg, project, snap, links, { approverId: run.agentId, proposerId: row.agent_id });
       const live = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
       if (live.length) facts.missing.push(...live);
@@ -150,14 +195,16 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     let interactionId: string | null = null;
     if (both) {
       if (!issueId) throw new ToolError('no_issue_for_confirmation', 'No issue to ask the person on');
+      const claimed = await host.db.execute(`UPDATE ${NS}.action SET status='proposed' WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`, [run.companyId, actionId]);
+      if (!claimed.rowCount) throw new ToolError('wrong_state', 'The action changed while you were deciding');
       // A queued policy names the operation it performs (build queue or reviewer refresh), never a merge.
       const queue = row.tool === 'ado_pr_policy_queue_apply' ? policyQueueAction(row.args_redacted) : null;
       const prompt = row.tool === 'ado_pipeline_run_create' ? `Confirm: run pipeline ${String(row.args_redacted.pipelineId ?? '')} on ${String(row.args_redacted.branch ?? '')}` : queue ? `Confirm: ${queue}` : `Confirm: ${String(row.args_redacted.repository ?? '')} !${String(row.args_redacted.prId ?? '')}`;
       const details = row.tool === 'ado_pipeline_run_create' ? 'An approver agent already approved. Confirm to run it.' : queue ? `An approver agent already approved the facts. Confirm to ${queue}.` : 'An approver agent already approved the facts. Confirm to merge.';
       interactionId = await humanCard(run.companyId, issueId, actionId, prompt, details, `Approved by ${await agentName(run.companyId, run.agentId)}.`);
     }
-    const r = await host.db.execute(`UPDATE ${NS}.action SET status=$3, approved_by_agent_id=$4, approved_commit=$5, approved_at=$6::timestamptz, interaction_id=COALESCE($7::uuid,interaction_id), precondition_snapshot=$8::jsonb WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`,
-      [run.companyId, actionId, both ? 'awaiting_confirmation' : 'approved', run.agentId, commitNow || null, nowIso(), interactionId, JSON.stringify(facts ?? {})]);
+    const r = await host.db.execute(`UPDATE ${NS}.action SET status=$3, approved_by_agent_id=$4, approved_commit=$5, approved_at=$6::timestamptz, interaction_id=COALESCE($7::uuid,interaction_id), precondition_snapshot=$8::jsonb WHERE company_id=$1 AND id=$2 AND status=$9`,
+      [run.companyId, actionId, both ? 'awaiting_confirmation' : 'approved', run.agentId, commitNow || null, nowIso(), interactionId, JSON.stringify(facts ?? {}), both ? 'proposed' : 'awaiting_approval']);
     if (!r.rowCount) throw new ToolError('wrong_state', 'The action changed while you were deciding');
     const who = await agentName(run.companyId, run.agentId);
     await audit(svc, host, run, row.tool, row.args_redacted, 'approved', issueId, { by: who, commit: commitNow.slice(0, 7), verdicts: facts?.verdicts.map((v) => `${v.fn}:${v.vote}`) });
@@ -192,7 +239,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     const facts = await evaluateApproval(svc, run.companyId, cfg, project, snap, links, { ...(isApprover ? { approverId: run.agentId } : {}), proposerId: action?.agent_id });
     const names = new Map<string, string>(); for (const v of facts.verdicts) if (!names.has(v.agentId)) names.set(v.agentId, await agentName(run.companyId, v.agentId));
     const problems = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
-    const missing = [...new Set([...facts.missing, ...problems])];
+    const missing = [...new Set([...facts.missing, ...problems, ...(action && action.status !== 'awaiting_approval' ? [`the action is ${action.status.replace('_', ' ')}`] : []), ...(action && action.args_redacted.commit !== snap.lastMergeSourceCommit ? ['the proposed head changed'] : [])])];
     return { content: missing.length ? `Not ready: ${missing.join('; ')}.` : 'Ready: every condition holds on the current head commit.', data: {
       ready: missing.length === 0, missing, headCommit: snap.lastMergeSourceCommit, mode: cfg.approval.mode, action: action ? { id: action.id, status: action.status, tool: action.tool } : null,
       verdicts: facts.verdicts.map((v) => ({ function: v.fn, by: neutralize(names.get(v.agentId) ?? '').slice(0, 60), vote: v.vote, at: v.at })), stagingGate: facts.stagingGate,
@@ -217,6 +264,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
 
   /** Shared phase machinery. describe() validates and says what the human must see; execute() runs only after acceptance. */
   async function twoPhase(run: RunCtx, tool: string, actionId: string | undefined, plan: {
+    prScope?: () => Promise<string>;
     describe: () => Promise<{ issueId: string; hash: string; args: Record<string, unknown>; prompt: string; details: string }>;
     /** Live state again after approval: the hash must equal the approved one, and any problem refuses execution. */
     recheck: (row: ActionRow) => Promise<{ hash: string; problems?: string[] }>;
@@ -226,16 +274,27 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     facts?: () => Promise<ApprovalFacts>;
     /** Decided by approver agents when the approval mode asks for them, although there are no pull request facts to verify (protected pipeline runs). */
     agentDecides?: boolean;
-  }): Promise<ToolOut> {
+  }, lockedScope?: string): Promise<ToolOut> {
+    if (plan.prScope && !lockedScope) {
+      const scope = await plan.prScope();
+      return withApprovalLock(svc, run.companyId, scope, () => twoPhase(run, tool, actionId, plan, scope));
+    }
     if (!actionId) {
       const d = await plan.describe();
+      const cfg = await svc.cfg(run.companyId);
+      if (lockedScope) d.args = { ...d.args, approvalScope: lockedScope, approvalPolicy: hashArgs(cfg) };
+      if (lockedScope) {
+        const legacy = await host.db.query<{ id: string }>(`SELECT id FROM ${NS}.action WHERE company_id=$1 AND tool=$2 AND args_redacted->>'approvalScope' IS NULL AND lower(args_redacted->>'project')=lower($3) AND lower(args_redacted->>'repository')=lower($4) AND args_redacted->>'prId'=$5 AND status IN ('proposed','awaiting_confirmation','awaiting_approval','escalated') LIMIT 1`, [run.companyId, tool, d.args.project, d.args.repository, String(d.args.prId)]);
+        if (legacy[0]) throw new ToolError('approval_scope_unknown', `Pending action ${legacy[0].id} predates stable approval scope binding. Reconcile it before proposing again.`);
+      }
       // The newest attempt for the same arguments decides: reuse a live one, wait out a recent rejection, otherwise start fresh.
       // A consumed (applied) pipeline run is spent: a new proposal is a new attempt with its own approval. Other tools keep "already applied".
       // On equal timestamps an applied row sorts last, so it never masks a pending attempt created in the same instant.
-      const latest = (await host.db.query<ActionRow & { created_at: Date }>(`SELECT ${ACTION_COLS},created_at FROM ${NS}.action WHERE company_id=$1 AND tool=$2 AND args_hash=$3 ORDER BY created_at DESC, (status='applied') ASC LIMIT 1`, [run.companyId, tool, d.hash]))[0];
+      const latest = (await host.db.query<ActionRow & { created_at: Date }>(`SELECT ${ACTION_COLS},created_at FROM ${NS}.action WHERE company_id=$1 AND tool=$2 AND args_hash=$3${lockedScope ? ' AND args_redacted=$4::jsonb AND agent_id=$5 AND issue_id=$6' : ''} ORDER BY created_at DESC, (status='applied') ASC LIMIT 1`, [run.companyId, tool, d.hash, ...(lockedScope ? [JSON.stringify(d.args), run.agentId, d.issueId] : [])]))[0];
+      if (lockedScope && latest?.status === 'proposed') throw new ToolError('approval_incomplete', `Approval ${latest.id} has an incomplete creation outcome; reconcile it before retrying.`);
       const live = latest && new Date(latest.expires_at).getTime() > host.now();
       if (latest && live && ['proposed', 'awaiting_confirmation', 'awaiting_approval', 'escalated', 'approved'].includes(latest.status)) {
-        return { content: `Already ${latest.status.replace('_', ' ')}.`, data: { actionId: latest.id, status: latest.status, interactionId: latest.interaction_id } };
+        return { content: `Already ${latest.status.replace('_', ' ')}.`, data: { actionId: latest.id, status: latest.status, interactionId: latest.interaction_id, approvalIssueId: latest.approval_issue_id } };
       }
       if (latest && live && latest.status === 'applied' && !SPENT_WHEN_APPLIED.has(tool)) {
         return { content: 'Already applied.', data: { actionId: latest.id, status: latest.status, interactionId: latest.interaction_id } };
@@ -244,43 +303,50 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         throw new ToolError('recently_rejected', 'A person rejected this exact action a moment ago. Do not propose it again unless something changed; ask on the issue first.');
       }
       const id = host.uuid();
-      const key = latest ? `${tool}:${d.hash}:${id}` : `${tool}:${d.hash}`;
-      const cfg = await svc.cfg(run.companyId);
+      const key = latest || lockedScope ? `${tool}:${d.hash}:${id}` : `${tool}:${d.hash}`;
       // Approvers decide completions of pull requests, where the plugin can verify the facts. Abandon and protected pipeline runs stay with a person.
       const mode = plan.facts || (plan.agentDecides && cfg.approval.pipelineRunsByApprovers) ? cfg.approval.mode : 'board';
       const facts = mode !== 'board' && plan.facts ? await plan.facts() : null;
+      if (lockedScope && facts && facts.commit !== d.args.commit) throw new ToolError('state_changed', 'The pull request head changed while proposing; retry on the current head.');
       const eligible = facts ? facts.eligibleApprovers : cfg.approval.approverAgentIds.filter((x) => lc(x) !== lc(run.agentId));
       if (facts && !facts.ready) throw new ToolError('not_ready', `Not ready for approval: ${facts.missing.join('; ')}.`);
       // Ledger row first: a card or task can never exist without the row that gives it meaning.
       await host.db.execute(`INSERT INTO ${NS}.action (id,company_id,issue_id,agent_id,run_id,tool,args_hash,args_redacted,risk_class,status,created_at,expires_at,idempotency_key,gate_mode) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,'G','proposed',$9,$10,$11,$12)`,
         [id, run.companyId, d.issueId, run.agentId, run.runId, tool, d.hash, JSON.stringify(d.args), nowIso(), new Date(host.now() + TTL_MS).toISOString(), key, mode]);
+      if (lockedScope) {
+        try { await supersedePending(run, tool, lockedScope, String(d.args.commit), id); }
+        catch (e) { await setStatus(run, id, 'failed', { result: { error: 'supersession_failed' } }); throw e; }
+      }
       if (mode !== 'board' && cfg.approval.boardWhenNoApprover && eligible.length === 0) {
         // Nobody independent can approve (for example the approver is the author): the board decides, on the issue, and the plugin applies it.
         let card: string;
-        try { card = await humanCard(run.companyId, d.issueId, id, d.prompt, d.details, 'No approver agent may decide this pull request (each one authored it, proposed it or gave a verdict), so the decision comes to the board. ' + (facts ? 'The plugin has verified the QA and Security verdicts, the build policy and the staging gate on this exact commit. Approving here merges it.' : 'Approving here runs it.')); } catch (e) { await setStatus(run, id, 'failed', { result: { error: 'confirmation_failed' } }); throw e; }
+        try { card = await humanCard(run.companyId, d.issueId, id, d.prompt, d.details, 'No approver agent may decide this pull request (each one authored it, proposed it or gave a verdict), so the decision comes to the board. ' + (facts ? 'The plugin has verified the QA and Security verdicts, the build policy and the staging gate on this exact commit. Approving here merges it.' : 'Approving here runs it.')); } catch (e) { if (!lockedScope) await setStatus(run, id, 'failed', { result: { error: 'confirmation_failed' } }); throw e; }
         await host.db.execute(`UPDATE ${NS}.action SET status='escalated', escalated_at=$3::timestamptz, interaction_id=$4::uuid, precondition_snapshot=$5::jsonb WHERE company_id=$1 AND id=$2`, [run.companyId, id, nowIso(), card, JSON.stringify(facts ?? {})]);
         await audit(svc, host, run, tool, d.args, 'proposed', d.issueId, { mode, route: 'board_no_eligible_approver' });
         return { content: 'No approver agent can decide this pull request, so a confirmation card was put on the issue for the board. Once a person approves it there, the plugin applies it within a minute and comments the result. Do not ask anyone on the portal.', data: { actionId: id, status: 'escalated', interactionId: card } };
       }
       if (mode !== 'board') {
         const deadline = new Date(host.now() + cfg.approval.approvalTimeoutMinutes * 60_000).toISOString();
-        await host.db.execute(`UPDATE ${NS}.action SET status='awaiting_approval', approval_deadline_at=$3, precondition_snapshot=$4::jsonb WHERE company_id=$1 AND id=$2`, [run.companyId, id, deadline, JSON.stringify(facts ?? {})]);
         const how = await askApprovers(run, cfg, id, d.issueId, d.prompt, d.details, facts);
+        await host.db.execute(`UPDATE ${NS}.action SET status='awaiting_approval', approval_deadline_at=$3, precondition_snapshot=$4::jsonb WHERE company_id=$1 AND id=$2`, [run.companyId, id, deadline, JSON.stringify(facts ?? {})]);
         await audit(svc, host, run, tool, d.args, 'proposed', d.issueId, { mode });
         return { content: `Approval requested from ${how}. An approver decides with ado_pr_approval_post; the plugin then applies the action by itself within a minute. If nobody decides in ${cfg.approval.approvalTimeoutMinutes} minutes ${cfg.approval.escalateToBoardOnTimeout ? 'it goes to the board' : 'it expires'}.`, data: { actionId: id, status: 'awaiting_approval', mode } };
       }
       let interactionId: string;
       try {
         interactionId = (await host.issues.requestConfirmation(run.companyId, d.issueId, { prompt: d.prompt, detailsMarkdown: d.details, acceptLabel: 'Approve', rejectLabel: 'Reject', idempotencyKey: `ado:${tool}:${d.hash}:${id}`.slice(0, 250) })).id;
-      } catch (e) { await setStatus(run, id, 'failed', { result: { error: 'confirmation_failed' } }); throw e; }
+      } catch (e) { if (!lockedScope) await setStatus(run, id, 'failed', { result: { error: 'confirmation_failed' } }); throw e; }
       await host.db.execute(`UPDATE ${NS}.action SET status='awaiting_confirmation', interaction_id=$3 WHERE company_id=$1 AND id=$2`, [run.companyId, id, interactionId]);
       await audit(svc, host, run, tool, d.args, 'proposed', d.issueId);
       return { content: 'A confirmation was requested on the issue. A person must approve it there; the plugin then applies it by itself within a minute.', data: { actionId: id, status: 'awaiting_confirmation', interactionId } };
     }
     const row = await load(run, actionId);
     if (!row || row.tool !== tool) throw new ToolError('action_not_found', 'Unknown action');
+    if (str(row.args_redacted.approvalPolicy) && row.args_redacted.approvalPolicy !== hashArgs(await svc.cfg(run.companyId))) throw new ToolError('state_changed', 'The approval configuration changed; propose the action again.');
+    if (lockedScope && str(row.args_redacted.approvalScope) && row.args_redacted.approvalScope !== lockedScope) throw new ToolError('state_changed', 'The approval scope changed; propose the action again.');
     if (row.agent_id.toLowerCase() !== run.agentId.toLowerCase()) throw new ToolError('action_not_yours', 'This action was proposed by another agent');
     if (row.status === 'applied') return { content: 'Already applied.', data: { actionId: row.id, status: 'applied', result: row.result } };
+    if (lockedScope && row.status === 'proposed') throw new ToolError('approval_incomplete', 'The approval surface has not been confirmed; reconcile this action before retrying.');
     if (['rejected', 'expired', 'failed'].includes(row.status)) throw new ToolError(`action_${row.status}`, `This action is ${row.status}; propose it again if it is still needed`);
     if (new Date(row.expires_at).getTime() < host.now()) { await setStatus(run, row.id, 'expired'); throw new ToolError('action_expired', 'The confirmation expired; propose the action again'); }
     // Who still has to decide? Approvers (agents) first when the mode asks for them; a person when the mode is board or both, or after escalation.
@@ -370,8 +436,9 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (!STRATEGIES.includes(strategy)) throw new ToolError('bad_request', `mergeStrategy must be one of ${STRATEGIES.join(', ')}`);
     const opts = { mergeStrategy: strategy, deleteSourceBranch: stored ? stored.deleteSourceBranch !== false : a.deleteSourceBranch !== false, transitionWorkItems: stored ? stored.transitionWorkItems === true : a.transitionWorkItems === true };
     const current = (id: number) => svc.syncPr(run.companyId, cfg, project, repo, id, 'gate:ado_pr_complete_apply');
-    const approvedFields = (snap: Awaited<ReturnType<typeof current>>['snap']) => ({ prId: snap.prId, repository: snap.repoName, project: snap.projectName, strategy, deleteSourceBranch: opts.deleteSourceBranch, transitionWorkItems: opts.transitionWorkItems, target: snap.targetRef, commit: snap.lastMergeSourceCommit, protectedTarget: project.protectedBranches.includes(snap.targetRef) });
+    const approvedFields = (snap: Awaited<ReturnType<typeof current>>['snap']) => ({ prId: snap.prId, org: snap.org, repoId: snap.repoId, projectId: snap.projectId, repository: snap.repoName, project: snap.projectName, strategy, deleteSourceBranch: opts.deleteSourceBranch, transitionWorkItems: opts.transitionWorkItems, target: snap.targetRef, commit: snap.lastMergeSourceCommit, protectedTarget: project.protectedBranches.includes(snap.targetRef) });
     return twoPhase(run, 'ado_pr_complete_apply', str(a.actionId), {
+      prScope: async () => prApprovalScope(await svc.loadPr(run.companyId, cfg, project, repo, prId), 'ado_pr_complete_apply'),
       facts: async () => { const { snap, links } = await current(prId); return evaluateApproval(svc, run.companyId, cfg, project, snap, links, { proposerId: run.agentId }); },
       describe: async () => {
         const { snap, links } = await current(prId);
@@ -430,16 +497,23 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     const cfg = await svc.cfg(run.companyId);
     const { project, repo } = await requireRepo(svc, run.companyId, cfg, { repository: str(stored?.repository ?? a.repository), project: str(stored?.project ?? a.project) });
     const prId = num(stored?.prId ?? a.prId); if (!prId) throw new ToolError('bad_request', 'prId is required');
-    const fields = (s: { prId: number; repoId: string; projectId: string; status: string }) => ({ prId: s.prId, repo: s.repoId, project: s.projectId });
+    const fields = (s: PrSnapshot) => ({ prId: s.prId, repo: s.repoId, project: s.projectId, org: s.org, commit: s.lastMergeSourceCommit, target: s.targetRef });
     return twoPhase(run, 'ado_pr_abandon_apply', str(a.actionId), {
+      prScope: async () => prApprovalScope(await svc.loadPr(run.companyId, cfg, project, repo, prId), 'ado_pr_abandon_apply'),
       describe: async () => {
         const { snap, links } = await svc.syncPr(run.companyId, cfg, project, repo, prId, 'gate:ado_pr_abandon_apply');
         if (snap.status !== 'active') throw new ToolError('not_ready', `The pull request is ${snap.status}`);
         const reason = neutralize(String(a.reason ?? '').slice(0, 500));
-        return { issueId: await issueFor(run, links), hash: hashArgs(fields(snap)), args: { prId: snap.prId, repository: snap.repoName, project: snap.projectName, reason }, prompt: `Abandon pull request !${snap.prId}?`, details: `**${snap.repoName} !${snap.prId}** ${snap.url}\n\nReason: ${reason || 'not given'}\n\nAbandoning closes the pull request without merging.` };
+        return { issueId: await issueFor(run, links), hash: hashArgs(fields(snap)), args: { prId: snap.prId, repository: snap.repoName, project: snap.projectName, commit: snap.lastMergeSourceCommit, reason }, prompt: `Abandon pull request !${snap.prId}?`, details: `**${snap.repoName} !${snap.prId}** ${snap.url}\n\nReason: ${reason || 'not given'}\n\nAbandoning closes the pull request without merging.` };
       },
       recheck: async () => { const { snap } = await svc.syncPr(run.companyId, cfg, project, repo, prId, 'gate'); return { hash: hashArgs(fields(snap)), problems: snap.status === 'active' ? [] : [`the pull request is ${snap.status}`] }; },
-      execute: async () => { const s = await svc.loadPr(run.companyId, cfg, project, repo, prId); await svc.api(run.companyId, cfg, 'author').abandonPr(s.projectId, s.repoId, prId); await svc.syncPr(run.companyId, cfg, project, repo, prId, 'gate'); return { summary: `Pull request !${prId} was abandoned.`, data: { prStatus: 'abandoned' } }; },
+      execute: async (row) => {
+        const snap = await svc.loadPr(run.companyId, cfg, project, repo, prId);
+        if (snap.status !== 'active' || hashArgs(fields(snap)) !== row.args_hash) throw new ToolError('state_changed', 'The pull request changed before abandonment; propose the action again.');
+        await svc.api(run.companyId, cfg, 'author').abandonPr(snap.projectId, snap.repoId, prId);
+        await svc.syncPr(run.companyId, cfg, project, repo, prId, 'gate');
+        return { summary: `Pull request !${prId} was abandoned.`, data: { prStatus: 'abandoned' } };
+      },
     });
   }
 
