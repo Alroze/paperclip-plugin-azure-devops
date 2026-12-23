@@ -131,6 +131,8 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
     const out = await run(row.tool, { actionId: row.id }, { agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id });
     // The card is read again inside the apply. Nothing was decided there, so the action stays pending and unsettled.
     if (isCardProblem(out.error)) { await waiting(row, out.error); continue; }
+    // Another call is executing it now and will record the outcome: there is nothing to announce yet.
+    if (!out.error && (out.data as { status?: string } | undefined)?.status === 'applying') continue;
     // A transient failure (rate limit, outage) is retried on the next tick; anything else ends the attempt and is reported once.
     if (out.error && /rate_limited|unavailable|timeout|network|5\d\d/.test(out.error)) continue;
     const key = `action:${row.id}:settled`;

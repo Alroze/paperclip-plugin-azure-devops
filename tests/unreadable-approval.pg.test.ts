@@ -207,6 +207,89 @@ ok('proposing again from an open task replaces an approval whose card cannot be 
   assert.equal(await settleApprovedActions(svc, run), 1); assert.equal(merges(c.prId), 1);
 });
 
+const RUN = 'ado_pipeline_run_create';
+const queuedRuns = (branch: string) => fake.calls.filter((c) => c.method === 'POST' && /\/pipelines\/77\/runs$/.test(c.path) && JSON.stringify(c.body ?? '').includes(branch)).length;
+/** A protected pipeline run (a spent action may be proposed again, so a second run is a real second effect) with an accepted card. */
+async function acceptedRun(key: string) {
+  h!.configs.set(COMPANY, parseConfig(baseConfig(fake, { projects: [{ projectId: fake.project.id, name: fake.project.name, protectedBranches: ['refs/heads/main'], protectedPipelines: [77] }] })));
+  const issue = addIssue(h!, key, { assigneeAgentId: OPERATOR_AGENT });
+  const branch = `race-${key.toLowerCase()}`; const args = { pipelineId: 77, branch, reason: 'race' };
+  const r = await run(RUN, args, ctx(OPERATOR_AGENT, issue.id));
+  assert.equal(data(r)?.status, 'awaiting_confirmation', JSON.stringify(r)); decide(data(r).interactionId, 'accepted');
+  return { issue, branch, args, id: data(r).actionId as string };
+}
+/** Holds the first call of one host or database function after it has its answer, until released. */
+function holdFirst(match: (...a: any[]) => boolean, target: Record<string, any>, name: string) {
+  const original = target[name]; let hold = true; let release!: () => void; let reached!: () => void;
+  const blocked = new Promise<void>((r) => { release = r; }); const seen = new Promise<void>((r) => { reached = r; });
+  target[name] = async (...a: any[]) => { const out = await original.apply(target, a); if (hold && match(...a)) { hold = false; reached(); await blocked; } return out; };
+  return { seen, release, restore: () => { release(); target[name] = original; } };
+}
+
+for (const via of ['apply', 'settle'] as const) ok(`replacement against ${via === 'apply' ? 'an apply' : 'a settle'} that already read the accepted card: the ended action is never revived and one run is queued`, async () => {
+  const a = await acceptedRun(`ENG-97${via === 'apply' ? 0 : 1}`);
+  const open = addIssue(h!, `${a.issue.identifier}9`, { assigneeAgentId: OPERATOR_AGENT });
+  // The background step reads the card once itself; the read inside its apply is the one that matters.
+  let reads = 0;
+  const gate = holdFirst((_c, i) => i === a.issue.id && ++reads === (via === 'apply' ? 1 : 2), h!.host.issues as never, 'interactions');
+  try {
+    const applying = via === 'apply' ? run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT)) : settleApprovedActions(svc, run);
+    await gate.seen; a.issue.isPrivate = true;
+    const next = await run(RUN, a.args, ctx(OPERATOR_AGENT, open.id));
+    assert.equal(next.error, undefined, JSON.stringify(next)); assert.notEqual(data(next).actionId, a.id);
+    gate.release(); const old = await applying;
+    if (via === 'apply') assert.equal((old as { error?: string }).error, 'action_expired', JSON.stringify(old));
+    assert.equal((await action(a.id)).status, 'expired', 'a terminal state is final'); assert.equal(queuedRuns(a.branch), 0);
+    decide(data(next).interactionId, 'accepted');
+    assert.equal((await run(RUN, { actionId: data(next).actionId }, ctx(OPERATOR_AGENT))).error, undefined);
+    assert.equal(queuedRuns(a.branch), 1);
+  } finally { gate.restore(); }
+});
+
+ok('replacement against an apply that won: the replacement is refused and one run is queued', async () => {
+  const a = await acceptedRun('ENG-972'); a.issue.isPrivate = true;
+  const open = addIssue(h!, 'ENG-973', { assigneeAgentId: OPERATOR_AGENT });
+  // The proposal has found the old card unreadable; then the task opens and the old action is applied.
+  const gate = holdFirst((_c, i) => i === a.issue.id, h!.host.issues as never, 'readable');
+  try {
+    const proposing = run(RUN, a.args, ctx(OPERATOR_AGENT, open.id));
+    await gate.seen; a.issue.isPrivate = false;
+    assert.equal((await run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT))).error, undefined);
+    gate.release();
+    assert.equal((await proposing).error, 'wrong_state'); assert.equal((await action(a.id)).status, 'applied');
+    assert.equal(cardsOn(open.id).length, 0); assert.equal(await liveActions(open.id), 0); assert.equal(queuedRuns(a.branch), 1);
+  } finally { gate.restore(); }
+});
+
+ok('an action that is being executed cannot be expired, replaced or run again by a second caller', async () => {
+  const a = await acceptedRun('ENG-974'); const t0 = h!.now.t;
+  const open = addIssue(h!, 'ENG-975', { assigneeAgentId: OPERATOR_AGENT });
+  const queue = holdFirst((sql: string, p?: unknown[]) => /INSERT INTO .*effect/.test(sql) && p?.[1] === `apply:${a.id}`, h!.host.db as never, 'execute');
+  try {
+    const first = run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT));
+    await queue.seen;
+    // The apply key is taken but the row is not claimed yet: an expiry that lands here wins, and nothing runs.
+    h!.now.t = t0 + 25 * 3600_000;
+    assert.equal((await run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT))).error, 'action_expired');
+    h!.now.t = t0; queue.release();
+    assert.equal((await first).error, 'action_expired'); assert.equal(queuedRuns(a.branch), 0); assert.equal((await action(a.id)).status, 'expired');
+  } finally { queue.restore(); h!.now.t = t0; }
+  // Once claimed, the row belongs to the executing call until it records the outcome.
+  const b = await acceptedRun('ENG-976');
+  const sent = holdFirst((sql: string, p?: unknown[]) => /UPDATE .*action SET status/.test(sql) && p?.[1] === b.id && p?.[2] === 'applying', h!.host.db as never, 'execute');
+  try {
+    const first = run(RUN, { actionId: b.id }, ctx(OPERATOR_AGENT)); await sent.seen;
+    assert.equal(data(await run(RUN, { actionId: b.id }, ctx(OPERATOR_AGENT))).status, 'applying');
+    h!.now.t = t0 + 25 * 3600_000; await run(RUN, { actionId: b.id }, ctx(OPERATOR_AGENT));
+    assert.equal(await settleApprovedActions(svc, run), 0); h!.now.t = t0;
+    b.issue.isPrivate = true;
+    assert.equal(data(await run(RUN, b.args, ctx(OPERATOR_AGENT, open.id))).actionId, b.id, 'a running action is reused, not replaced');
+    sent.release(); assert.equal((await first).error, undefined);
+    assert.equal((await action(b.id)).status, 'applied'); assert.equal(queuedRuns(b.branch), 1);
+    assert.equal(b.issue.comments.filter((x) => /was applied/.test(x)).length, 0, 'no outcome is announced before it is known');
+  } finally { sent.restore(); h!.now.t = t0; }
+});
+
 test('a tool step that returns nothing leaves the boundary as a clear error, never null or an empty object', () => {
   for (const out of [undefined, null, {}, { data: null }]) {
     const r = finish(out as never);
