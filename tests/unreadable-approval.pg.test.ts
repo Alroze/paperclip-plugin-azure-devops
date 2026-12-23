@@ -1,4 +1,4 @@
-// ALR-255: the host hides a private task and its cards from the plugin, but still lets the plugin post a card there. An approval the
+// The host hides a private task and its cards from the plugin, but still lets the plugin post a card there. An approval the
 // plugin cannot read must say so, must never be asked for, and must never be spent or ended by a failed read.
 import test from 'node:test';
 import assert from 'node:assert/strict';

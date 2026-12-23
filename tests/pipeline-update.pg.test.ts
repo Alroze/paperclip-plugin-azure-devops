@@ -148,7 +148,7 @@ ok('false never removes a trigger and malformed boolean inputs are refused', asy
   assert.equal(result.error, undefined, JSON.stringify(result)); assert.deepEqual((puts()[0]!.body as any).triggers, [CI]);
 });
 
-// ALR-255: the CI trigger approval goes through the shared two-phase step, so its card, claim and recovery rules must hold here too.
+// The CI trigger approval goes through the shared two-phase step, so its card, claim and recovery rules must hold here too.
 const issue = () => [...h!.issues.values()].find((i) => i.identifier === 'ENG-307')!;
 const status = async (id: string) => (await h!.pg.query<{ status: string }>(`SELECT status FROM ${NS}.action WHERE id=$1`, [id]))[0]!.status;
 const actionCount = async () => (await h!.pg.query(`SELECT 1 FROM ${NS}.action`)).length;
@@ -168,14 +168,14 @@ async function acceptedCi() {
   return data(proposal).actionId as string;
 }
 
-ok('ALR-255: YAML CI is never proposed on an unreadable task, also with disable; a plain disable needs no card and still works there', async () => {
+ok('YAML CI is never proposed on an unreadable task, also with disable; a plain disable needs no card and still works there', async () => {
   issue().isPrivate = true;
   for (const args of [{ enableYamlCi: true }, { enableYamlCi: true, queueStatus: 'disabled' }]) assert.equal((await call({ pipelineId: 135, ...args })).error, 'task_unreadable');
   assert.equal(h!.interactions.size, 0); assert.equal(await actionCount(), 0); assert.equal(puts().length, 0);
   assert.equal((await call({ pipelineId: 135, queueStatus: 'disabled' })).error, undefined); assert.equal(puts().length, 1);
 });
 
-ok('ALR-255: an accepted YAML CI card that cannot be read keeps the approval, and a claim that fails sends nothing; then it is written once', async () => {
+ok('an accepted YAML CI card that cannot be read keeps the approval, and a claim that fails sends nothing; then it is written once', async () => {
   const id = await acceptedCi();
   issue().isPrivate = true; assert.equal(await settleApprovedActions(svc, run), 0); assert.equal((await call({ actionId: id })).error, 'task_unreadable'); issue().isPrivate = false;
   const mend = onStatusWrite(id, 'applying', async (write) => { await write(); throw new Error('injected'); });
@@ -185,7 +185,7 @@ ok('ALR-255: an accepted YAML CI card that cannot be read keeps the approval, an
   assert.equal(await status(id), 'applied'); assert.equal(puts().length, 1); assert.deepEqual(fake.definitions.get(135)!.triggers, [CI]);
 });
 
-ok('ALR-255: a YAML CI apply that outlives its approval is reused by a new proposal and writes once', async () => {
+ok('a YAML CI apply that outlives its approval is reused by a new proposal and writes once', async () => {
   const id = await acceptedCi(); const t0 = h!.now.t;
   let release!: () => void; let reached!: () => void; const blocked = new Promise<void>((r) => { release = r; }); const claimed = new Promise<void>((r) => { reached = r; });
   const mend = onStatusWrite(id, 'applying', async (write) => { const out = await write(); reached(); await blocked; return out; });
@@ -198,7 +198,7 @@ ok('ALR-255: a YAML CI apply that outlives its approval is reused by a new propo
   } finally { release(); mend(); h!.now.t = t0; }
 });
 
-ok('ALR-255: a YAML CI apply whose worker stopped ends as outcome unknown and is not written again', async () => {
+ok('a YAML CI apply whose worker stopped ends as outcome unknown and is not written again', async () => {
   const id = await acceptedCi(); const t0 = h!.now.t;
   await h!.pg.execute(`UPDATE ${NS}.action SET status='applying', result=$2::jsonb WHERE id=$1`, [id, JSON.stringify({ claim: 'a-stopped-worker', claimedAt: new Date(t0).toISOString() })]);
   try {
@@ -211,7 +211,7 @@ ok('ALR-255: a YAML CI apply whose worker stopped ends as outcome unknown and is
   } finally { h!.now.t = t0; }
 });
 
-ok('ALR-255: a YAML CI write that could not be recorded is not repeated by a new approval', async () => {
+ok('a YAML CI write that could not be recorded is not repeated by a new approval', async () => {
   const id = await acceptedCi(); const mend = onStatusWrite(id, 'applied', async () => { throw new Error('injected'); });
   let r; try { r = await call({ actionId: id }); } finally { mend(); }
   assert.equal(r.error, 'outcome_unrecorded'); assert.match(String(r.content), /was updated.*Check Azure DevOps before/s); assert.equal(puts().length, 1);

@@ -10,7 +10,7 @@ import { Service } from '../src/service.ts';
 import { makeToolRunner, settleApprovedActions } from '../src/tools/index.ts';
 import { parseConfig, type Config } from '../src/config.ts';
 import { NS } from '../src/namespace.ts';
-import { standingHooks, standingPort, reconcileStanding, applyStandingAction, type StandingPort } from '../src/standing/engine.ts';
+import { decide, standingHooks, standingPort, reconcileStanding, applyStandingAction, type StandingPort } from '../src/standing/engine.ts';
 import { deployTargetsOf } from '../src/standing/model.ts';
 import { StandingStore } from '../src/standing/store.ts';
 import { runBody } from '../src/ado/api.ts';
@@ -86,7 +86,7 @@ test.beforeEach(async () => {
   port.main = { contains: true, behind: 0 }; port.envs = ['kippiowl-staging']; port.defRev = 3; port.envId = 7; port.runs.clear(); port.files.clear(); port.buildOk(500);
   standingHooks.port = () => port;
   issue = addIssue(h, 'ALRAA-3117', { status: 'in_progress', assigneeAgentId: PROPOSER });
-  addIssue(h, 'ALRAA-3112', { id: GRANT_ISSUE, status: 'todo', assigneeAgentId: null });
+  addIssue(h, 'GRANT-1', { id: GRANT_ISSUE, status: 'todo', assigneeAgentId: null });
 });
 
 let n = 0;
@@ -146,7 +146,7 @@ test('activation: the first in-scope proposal posts one human-only card on the g
   assert.equal(activationCards().length, 1, 'no second card for the same configuration');
 });
 
-test('a grant issue the plugin cannot read gets no activation card and no revision; the run takes the ordinary route (ALR-255)', async t => {
+test('a grant issue the plugin cannot read gets no activation card and no revision; the run takes the ordinary route', async t => {
   if (skip(t)) return;
   h!.issues.get(GRANT_ISSUE)!.isPrivate = true;
   await run140();
@@ -154,6 +154,36 @@ test('a grant issue the plugin cannot read gets no activation card and no revisi
   h!.issues.get(GRANT_ISSUE)!.isPrivate = false;
   await propose({ pipelineId: 140, commit: 'b'.repeat(40) });
   assert.equal(activationCards().length, 1, 'asked once the issue is readable');
+});
+
+const unreadable: Array<[string, string, () => () => void]> = [
+  ['a private grant issue', 'task_unreadable', () => { const i = h!.issues.get(GRANT_ISSUE)!; i.isPrivate = true; return () => { i.isPrivate = false; }; }],
+  ['a failed card read', 'card_list_failed', () => { h!.failReads.cards = 1; return () => { h!.failReads.cards = 0; }; }],
+  ['an empty list and a failed issue read', 'task_read_failed', () => { const all = new Map(h!.interactions); h!.interactions.clear(); h!.failReads.task = 99; return () => { h!.failReads.task = 0; for (const [k, v] of all) h!.interactions.set(k, v); }; }],
+  ['an empty card list', 'card_list_empty', () => { const all = new Map(h!.interactions); h!.interactions.clear(); return () => { for (const [k, v] of all) h!.interactions.set(k, v); }; }],
+];
+for (const [what, code, hide] of unreadable) test(`an accepted activation card behind ${what} stays pending, and activates once it can be read`, async t => {
+  if (skip(t)) return;
+  await run140(); answerLastCard();
+  const show = hide();
+  // Called at the engine: the ordinary route a refused run falls back to reads the same faulty host.
+  const first = await decide(svc, h!.host, ctx(), { projectId: PROJECT, projectName: 'alroze-technologies', pipelineId: 140, branch: 'main', commit: COMMIT, parameters: undefined, initiatorIsApprover: false, issue: { id: issue.id, assigneeAgentId: PROPOSER, status: 'in_progress' } });
+  show();
+  assert.deepEqual([first.kind, (first as { code?: string }).code], ['refused', code]);
+  assert.equal((await matches()).at(-1)!.refusal_code, code); assert.deepEqual((await revisions()).map((x) => x.state), ['pending']);
+  await settle(); assert.equal(queued(), 0);
+  assert.match(String((await run140()).content), /Standing approval granted/);
+  assert.deepEqual((await revisions()).map((x) => x.state), ['pending', 'active']); assert.equal(activationCards().length, 1, 'nobody is asked twice');
+});
+
+test('an activation card that is not among the readable cards is missing, and never activates', async t => {
+  if (skip(t)) return;
+  await run140(); answerLastCard();
+  const [id, card] = [...h!.interactions].find(([, x]) => /Activate standing approval/.test(x.prompt))!;
+  h!.interactions.delete(id); h!.interactions.set('other', { ...card, id: 'other' });
+  await run140();
+  assert.equal((await matches()).at(-1)!.refusal_code, 'activation_card_missing'); assert.deepEqual((await revisions()).map((x) => x.state), ['pending', 'rejected']);
+  await settle(); assert.equal(queued(), 0);
 });
 
 test('an activation accepted by an agent, or by a person who is not listed, never activates', async t => {
