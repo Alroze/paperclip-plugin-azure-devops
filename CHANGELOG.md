@@ -1,10 +1,17 @@
 # Changelog
 
 ## Unreleased
-- Clarify the unreadable-issue error for missing, foreign, or private issues without changing access checks; private issues cannot be linked by issueId.
+
 - An issue named by a branch, a pull request title or a `releaseIssue` argument is now read through the host's privacy check. A private or unreadable issue counts as not found: it is not linked, and none of its details are returned or written to Azure DevOps.
 - Private release issues no longer resolve in the release tools: `ado_release_verdict_post` and `ado_release_bundle_create` answer `release_not_found`, `ado_release_bundle_get` answers `not_found` when it looks up by `releaseIssue`, and the environment approval tools report `release_blocked`. Use an open release issue.
 - `ado_environment_approval_post` refuses to approve, as it already did to reject, when its own lookup of the release issue fails.
+- Clarify the unreadable-issue error for missing, foreign, or private issues without changing access checks; private issues cannot be linked by issueId.
+- Approvals on a task the plugin cannot read. The host hides a private task and its cards from the plugin but still accepts a new card there, so an accepted card could look "gone". A person is now asked only on a task the plugin can read; otherwise the proposal is refused with `task_unreadable` and creates no card and no action. Decisions by approver agents on private tasks work as before. An agent approval that times out, or needs a second decision by a person, on an unreadable task is ended with a comment to propose it again from an open task.
+- `confirmation_missing` is replaced by `task_unreadable`, `task_read_failed`, `card_list_failed`, `card_list_empty` and `card_not_found`. The background apply keeps such an action pending until it expires and records each reason once per action. Proposing the same action again replaces one whose card can never be read.
+- A standing-approval activation card that cannot be read leaves its revision pending instead of rejecting it, and a release bundle whose task cannot be read waits until its own expiry instead of ending as closed.
+- A tool step that returns nothing is reported as `empty_result`.
+- An ended action stays ended: every status change of a gated action is a compare-and-set, and execution first claims the action (`approved` to `applying`). An action and its replacement cannot both run, also when the approval expires during the apply.
+- A claim that could not be written gives the approval back (`apply_not_started`). An apply whose worker stopped is ended after 15 minutes as `outcome_unknown`, with a comment to check Azure DevOps before proposing it again; it is never run again by itself. A result that could not be recorded is reported as `outcome_unrecorded`.
 
 ## 0.18.3
 
