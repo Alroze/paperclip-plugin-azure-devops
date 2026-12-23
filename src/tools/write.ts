@@ -6,6 +6,7 @@ import { provenanceMarker } from '../links.ts';
 import { issueKeyFromBranch } from '../links.ts';
 import { NS } from '../namespace.ts';
 import { neutralize } from '../sanitize.ts';
+import { markUnsure, mayHaveWritten } from '../write-outcome.ts';
 import type { Service } from '../service.ts';
 import { audit, footer, identityId, isAuthorAgent, requireRepo, resolvePrTarget, roleAllowed, sourceBranchOk, toRef, ToolError, workProductStep, type RunCtx, type ToolOut } from './common.ts';
 import { prView } from './read.ts';
@@ -257,12 +258,23 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
   /**
    * A client that loses a tool result (or an agent that retries after an error it could not read) must not post twice. The same run
    * sending the same call within the retention window gets the first outcome's acknowledgement instead of a duplicate write.
-   * The key is released when the first attempt fails, so a real retry still works.
+   * The key is released when the first attempt fails with nothing written, so a real retry still works. After a write that applied or may have,
+   * the key is kept; only an attempt that returned a result is acknowledged as done.
    */
   const noReplay = (name: string, fn: (a: A, run: RunCtx) => Promise<ToolOut>) => async (a: A, run: RunCtx): Promise<ToolOut> => {
     const key = `replay:${run.runId}:${name}:${createHash('sha256').update(JSON.stringify(a)).digest('hex').slice(0, 32)}`;
-    if (!(await svc.store.once(run.companyId, key, nowIso()))) return { content: 'This exact call was already made in this run and went through; it was not repeated. Check the pull request instead of retrying.', data: { duplicate: true } };
-    try { return await fn(a, run); } catch (e) { await svc.store.forget(run.companyId, key).catch(() => {}); throw e; }
+    const done = `${key}:done`;
+    if (!(await svc.store.once(run.companyId, key, nowIso()))) {
+      if (await svc.store.seen(run.companyId, done)) return { content: 'This exact call was already made in this run and went through; it was not repeated. Check the pull request instead of retrying.', data: { duplicate: true } };
+      // The first attempt is still running, stopped, or ended without a definite answer: nothing is known about its write.
+      markUnsure();
+      throw new ToolError('earlier_attempt_unconfirmed', 'This exact call was already made in this run and has no confirmed result; it was not repeated. Check the pull request.');
+    }
+    try {
+      const out = await fn(a, run);
+      await svc.store.once(run.companyId, done, nowIso());
+      return out;
+    } catch (e) { if (!mayHaveWritten()) await svc.store.forget(run.companyId, key).catch(() => {}); throw e; }
   };
 
   return { ado_pr_create: prCreate, ado_pr_update: prUpdate, ado_pr_comment_post: noReplay('ado_pr_comment_post', prComment), ado_pr_review_post: noReplay('ado_pr_review_post', prReview), ado_work_item_update: workItemUpdate, ado_link_create: linkCreate };

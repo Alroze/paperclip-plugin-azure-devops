@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FakeAdo } from './fake-ado.ts';
-import { addIssue, baseConfig, COMPANY, makeHarness, OPERATOR_AGENT, type Harness } from './test-host.ts';
+import { addIssue, baseConfig, COMPANY, makeHarness, OPERATOR_AGENT, type Harness, unknownOutcome } from './test-host.ts';
 import { parseConfig } from '../src/config.ts';
 import { NS } from '../src/namespace.ts';
 import { Service } from '../src/service.ts';
@@ -213,7 +213,7 @@ ok('a YAML CI apply whose worker stopped ends as outcome unknown and is not writ
 
 ok('a YAML CI write that could not be recorded is not repeated by a new approval', async () => {
   const id = await acceptedCi(); const mend = onStatusWrite(id, 'applied', async () => { throw new Error('injected'); });
-  let r; try { r = await call({ actionId: id }); } finally { mend(); }
+  let r; try { r = await unknownOutcome(call({ actionId: id })); } finally { mend(); }
   assert.equal(r.error, 'outcome_unrecorded'); assert.match(String(r.content), /was updated.*Check Azure DevOps before/s); assert.equal(puts().length, 1);
   // The write moved the revision, so this is a new request with its own card; it finds the trigger present and writes nothing.
   const next = await acceptedCi(); assert.notEqual(next, id);

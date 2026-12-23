@@ -16,6 +16,7 @@ import { armAutoComplete, cancelAutoComplete, getAutoComplete } from '../autocom
 import { AUTOCOMPLETE_FIXED } from '../config.ts';
 import { inStagingLightScope, lightGateCandidate } from '../gate/staging-observation.ts';
 import { NS } from '../namespace.ts';
+import { noteFailure, resultOf, trackWrites } from '../write-outcome.ts';
 
 export type Handler = (args: Record<string, unknown>, run: RunCtx) => Promise<ToolOut>;
 
@@ -34,7 +35,7 @@ export function makeToolRunner(svc: Service, agentName: (companyId: string, agen
     ado_pr_autocomplete_get: (args, run) => getAutoComplete(svc, svc.host, run, args),
   };
   for (const t of TOOLS) if (!handlers[t.name]) throw new Error(`no handler for tool ${t.name}`);
-  return async function run(name: string, params: unknown, ctx: RunCtx): Promise<ToolOut> {
+  async function attempt(name: string, params: unknown, ctx: RunCtx): Promise<ToolOut> {
     const spec = TOOLS.find((t) => t.name === name);
     const h = handlers[name];
     if (!spec || !h) return { error: 'unknown_tool', content: `No such tool: ${name.slice(0, 60)}` };
@@ -64,8 +65,14 @@ export function makeToolRunner(svc: Service, agentName: (companyId: string, agen
       if (!enteredHandler && (name === 'ado_securefile_pipeline_permission_update' || name === 'ado_variable_group_update' || name === 'ado_environment_check_create' || name === 'ado_environment_approval_post' || name === 'ado_pipeline_trigger_get')) await audit(svc, svc.host, ctx, name, {}, e instanceof ToolError ? `refused:${e.code}` : 'failed');
       svc.host.metric('ado.tool.calls', 1, { tool: name, outcome: 'error' });
       if (!(e instanceof ToolError)) svc.host.log.error('tool failed', { tool: name, error: String((e as Error)?.message ?? e).slice(0, 300), stack: String((e as Error)?.stack ?? '').split('\n').slice(0, 4).join(' | ').slice(0, 500) });
-      return finish(fail(e));
+      const out = finish(fail(e));
+      if (enteredHandler) noteFailure(e, out);
+      return out;
     }
+  }
+  return function run(name: string, params: unknown, ctx: RunCtx): Promise<ToolOut> {
+    const cls = TOOLS.find((t) => t.name === name)?.cls;
+    return trackWrites(cls === 'W' || cls === 'G', () => attempt(name, params, ctx));
   };
 }
 
@@ -134,7 +141,7 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
       if (read.card.status === 'pending' && !read.card.outcome) continue;
     }
     // A fresh run id per attempt: the proposer's own run may be long over and its call quota used up.
-    const out = await run(row.tool, { actionId: row.id }, { agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id });
+    const out = await resultOf(run(row.tool, { actionId: row.id }, { agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id }));
     // The card is read again inside the apply. Nothing was decided or sent there, so the action stays pending and unsettled.
     if (isCardProblem(out.error) || out.error === 'apply_not_started') { await waiting(row, out.error); continue; }
     // Another call is executing it now and will record the outcome: there is nothing to announce yet.

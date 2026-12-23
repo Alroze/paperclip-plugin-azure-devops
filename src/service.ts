@@ -16,6 +16,7 @@ import { neutralize } from './sanitize.ts';
 import { alertPayload, decideEvent, failedTasks, qaPayload, verifyDeploy } from './pipeline-events.ts';
 import { pipelineEventsOf } from './config.ts';
 import { prsForBuild, Store, type LinkRow, type PrRow } from './store.ts';
+import { untracked } from './write-outcome.ts';
 
 /** Thrown when a delivery must be retried later without releasing its claims: another delivery owns the key, or a create outcome is unknown. */
 class RetryLater extends Error {}
@@ -485,9 +486,9 @@ export class Service {
     if (!this.repoInScope(project, snap.repoName, snap.repoId)) throw new ScopeError('Repository is not in the configured scope');
     const prev = await this.store.getPr(companyId, snap.projectId, snap.repoId, prId);
     const nowIso = new Date(this.host.now()).toISOString();
-    await this.healStuckBuildPolicies(companyId, cfg, project, snap);
+    await untracked(() => this.healStuckBuildPolicies(companyId, cfg, project, snap));
     await this.countRecoveredReviewerPolicies(companyId, snap, prev);
-    await this.healStuckReviewerPolicies(companyId, cfg, project, snap);
+    await untracked(() => this.healStuckReviewerPolicies(companyId, cfg, project, snap));
     await this.store.upsertPr(companyId, snap, { nowIso, changed: snapshotChanged(prev, snap), nextReconcileAt: this.nextReconcile(cfg, snap, prId) });
     await this.discoverLinks(companyId, cfg, snap);
     const links = await this.store.linksForObject(companyId, 'pull_request', snap.org, snap.projectId, snap.repoId, String(prId));
@@ -529,7 +530,7 @@ export class Service {
         // A pull request seen for the first time keeps a review status that already exists; a new push resets it.
         // Only pull requests tied to a Paperclip issue get a review status: unrelated pull requests in the same repositories are left alone.
         if (cfg.review.publishStatus && links.length > 0 && !snap.isDraft && !(ev.first && snap.reviewStatus !== 'none') && await this.store.once(companyId, `pr:${pk}:status-pending:${ev.iteration}:${snap.lastMergeSourceCommit}`, nowIso)) {
-          try { await this.api(companyId, cfg, 'reviewer').postStatus(snap.projectId, snap.repoId, snap.prId, { state: 'pending', description: 'Awaiting Paperclip review', genre: cfg.review.statusGenre, name: cfg.review.statusName, iterationId: ev.iteration }); }
+          try { await untracked(() => this.api(companyId, cfg, 'reviewer').postStatus(snap.projectId, snap.repoId, snap.prId, { state: 'pending', description: 'Awaiting Paperclip review', genre: cfg.review.statusGenre, name: cfg.review.statusName, iterationId: ev.iteration })); }
           catch (e) { await this.store.forget(companyId, `pr:${pk}:status-pending:${ev.iteration}:${snap.lastMergeSourceCommit}`); this.host.log.warn('could not publish pending review status', { code: (e as AdoError).code }); }
         }
         if (ev.iteration > 1) await this.tell(companyId, links, `pr:${pk}:iter:${ev.iteration}`, `Azure DevOps pull request ${label} has a new iteration (${ev.iteration}) and is ready for review: ${snap.url}`, null, nowIso);

@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FakeAdo } from './fake-ado.ts';
-import { addIssue, AUTHOR_AGENT, baseConfig, COMPANY, makeHarness, OPERATOR_AGENT, OTHER_COMPANY, REVIEWER_AGENT, type Harness } from './test-host.ts';
+import { addIssue, AUTHOR_AGENT, baseConfig, COMPANY, makeHarness, OPERATOR_AGENT, OTHER_COMPANY, REVIEWER_AGENT, type Harness, unknownOutcome } from './test-host.ts';
 import { Service } from '../src/service.ts';
 import { makeToolRunner, settleApprovedActions } from '../src/tools/index.ts';
 import { finish } from '../src/tools/common.ts';
@@ -416,7 +416,7 @@ ok('a run that was sent but could not be recorded is reported as sent, never as 
   const a = await acceptedRun('ENG-996'); const t0 = h!.now.t; const db = h!.host.db as any; const original = db.execute;
   db.execute = async (sql: string, p?: unknown[]) => { if (/UPDATE .*action SET status/.test(sql) && p?.[1] === a.id && p?.[2] === 'applied') throw new Error('injected'); return original.call(db, sql, p); };
   try {
-    const r = await run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT));
+    const r = await unknownOutcome(run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT)));
     assert.equal(r.error, 'outcome_unrecorded', JSON.stringify(r)); assert.match(String(r.content), /queued.*[Cc]heck Azure DevOps before/s);
   } finally { db.execute = original; }
   try {
