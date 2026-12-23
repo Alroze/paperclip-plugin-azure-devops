@@ -92,7 +92,9 @@ async function awaiting(d: Deps, row: BundleRow): Promise<void> {
   const rb = d.cfg.platformAdmin.deployApproval.releaseBundle; const nowMs = d.host.now();
   const end = async (to: 'rejected' | 'expired', why: string) => { if (await d.bundles.endProposal(d.companyId, row.id, to, iso(nowMs), why)) await auditBundle(d, to === 'rejected' ? 'bundle_rejected' : 'bundle_expired', row, why); };
   const issue = await d.host.issues.get(d.companyId, row.issueId);
-  if (!issue || issue.status === 'done' || issue.status === 'cancelled') return end('expired', 'issue_closed');
+  // No answer is not a closed task: it may be private, or the read failed. The proposal waits, without starting anything, until its own expiry.
+  if (!issue) { if (Date.parse(row.expiresAt) <= nowMs) await end('expired', 'proposal_ttl'); return; }
+  if (issue.status === 'done' || issue.status === 'cancelled') return end('expired', 'issue_closed');
   const inter = row.interactionId ? await d.host.issues.interaction(d.companyId, row.issueId, row.interactionId) : null;
   if (inter?.outcome === 'rejected') return end('rejected', 'card_rejected');
   if (inter?.outcome !== 'accepted') {

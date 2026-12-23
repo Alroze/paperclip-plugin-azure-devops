@@ -18,7 +18,7 @@ import { ARTIFACT, parseProvenance, parseRunReadback, type RunFacts } from '../b
 import { neutralize } from '../sanitize.ts';
 import { NS } from '../namespace.ts';
 import { hashArgs } from '../tools/gate.ts';
-import { audit, auditRequired, identityId, type RunCtx, type ToolOut } from '../tools/common.ts';
+import { audit, auditRequired, identityId, readCard, type RunCtx, type ToolOut } from '../tools/common.ts';
 import { StandingStore, type DispatchRow, type MatchRow } from './store.ts';
 import { cheapChecks, evaluateStandingRun, normalizeBranch, scopeHashOf, scopeOf, type LiveFacts, type Revision, type StandingRequest, type StandingScope } from './model.ts';
 
@@ -170,7 +170,10 @@ async function activeRevision(svc: Service, host: Host, run: RunCtx, cfg: Config
   const sameGen = latest?.configGeneration === gen;
   if (latest?.state === 'active' && latest.configHash === hash && sameGen) return { rev: latest };
   if (latest?.state === 'pending' && latest.configHash === hash && sameGen && latest.interactionId) {
-    const i = await host.issues.interaction(run.companyId, sa.grantIssueId, latest.interactionId);
+    const read = await readCard(host, run.companyId, sa.grantIssueId, latest.interactionId);
+    // Only a card list that was read and does not hold this card proves it missing. Otherwise the revision stays pending, so the person's answer still counts later.
+    if ('problem' in read && read.problem !== 'card_not_found') return { refusal: read.problem, revision: latest.revision };
+    const i = 'card' in read ? read.card : null;
     if (!i) { await store.append(run.companyId, latest, { ...rowOf(latest, gen), state: 'rejected', revokedReason: 'activation card missing' }, nowIso); return { refusal: 'activation_card_missing', revision: latest.revision + 1 }; }
     if (i.status === 'pending' || i.outcome == null) return { refusal: 'activation_pending', revision: latest.revision };
     const accepted = i.outcome === 'accepted' && !i.resolvedByAgentId && !!i.resolvedByUserId && sa.approverUserIds.includes(i.resolvedByUserId);
@@ -197,6 +200,8 @@ async function activeRevision(svc: Service, host: Host, run: RunCtx, cfg: Config
     `- Grant ${neutralize(scope.grantRef)} on issue ${scope.grantIssueId}. Scope hash ${hash.slice(0, 12)}.`, '',
     'If you accept, matching runs are queued without an approver card until the window ends or the policy is switched off. If you reject, nothing changes and each run still needs an approver.',
   ].join('\n');
+  // The host would accept a card on a grant issue the plugin cannot read, and its answer would never be seen.
+  if (!(await host.issues.readable(run.companyId, sa.grantIssueId).catch(() => false))) return { refusal: 'activation_card_failed', revision: next };
   const card = await host.issues.requestConfirmation(run.companyId, sa.grantIssueId, {
     prompt: `Activate standing approval ${neutralize(scope.policyId)}? Only a listed person can accept.`, detailsMarkdown: details, acceptLabel: 'Activate', rejectLabel: 'Reject',
     idempotencyKey: `standing:${scope.policyId}:${hash}:${gen}:${next}`.slice(0, 250), humanOnly: true,
