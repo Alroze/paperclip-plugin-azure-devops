@@ -6,7 +6,8 @@
 - Approvals on a task the plugin cannot read (ALR-255). The host hides a private task and its cards from the plugin but still accepts a new card there, so an accepted card could look "gone". A person is now asked only on a task the plugin can read; otherwise the proposal is refused with `task_unreadable` and creates no card and no action. Decisions by approver agents on private tasks work as before. An agent approval that times out, or needs a second decision by a person, on an unreadable task is ended with a comment to propose it again from an open task.
 - `confirmation_missing` is replaced by `task_unreadable`, `task_read_failed`, `card_list_failed`, `card_list_empty` and `card_not_found`. The background apply keeps such an action pending until it expires and records each reason once per action. Proposing the same action again replaces one whose card can never be read.
 - A tool step that returns nothing is reported as `empty_result`.
-- An ended action stays ended: every status change of a gated action is a compare-and-set, and execution first claims the action (`approved` to `applying`). A slow apply can no longer revive an action that was replaced, rejected or expired, so an action and its replacement cannot both run.
+- An ended action stays ended: every status change of a gated action is a compare-and-set, and execution first claims the action (`approved` to `applying`). An action and its replacement cannot both run, also when the approval expires during the apply.
+- A claim that could not be written gives the approval back (`apply_not_started`). An apply whose worker stopped is ended after 15 minutes as `outcome_unknown`, with a comment to check Azure DevOps before proposing it again; it is never run again by itself. A result that could not be recorded is reported as `outcome_unrecorded`.
 
 ## 0.18.3
 

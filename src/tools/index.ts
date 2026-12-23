@@ -77,10 +77,10 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
   const host = svc.host;
   const gate = makeGatedTools(svc);
   type Row = { id: string; company_id: string; issue_id: string | null; agent_id: string; run_id: string | null; tool: string; interaction_id: string | null; status: string; gate_mode: string; approved_by_agent_id: string | null; args_redacted: Record<string, unknown> };
-  /** A read that failed leaves the action pending. It is recorded once per action and reason, not on every tick. */
+  /** The approval could not be read or the apply could not start: the action stays pending. It is recorded once per action and reason, not on every tick. */
   const waiting = async (row: Row, reason: string): Promise<void> => {
     if (!(await svc.store.once(row.company_id, `action:${row.id}:waiting:${reason}`, new Date(host.now()).toISOString()))) return;
-    host.log.warn('the approval could not be read; the action stays pending', { action: row.id, reason });
+    host.log.warn('an approved action could not be applied yet; it stays pending', { action: row.id, reason });
     await audit(svc, host, { agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id }, row.tool, { actionId: row.id }, `waiting:${reason}`, row.issue_id);
   };
   // 1. Approvers who did not decide in time: hand the decision to a person (a human-only card) or let the request lapse.
@@ -112,6 +112,12 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
       host.log.warn('escalation failed', { action: row.id, error: String((e as Error)?.message ?? e).slice(0, 200) });
     }
   }
+  // Applies whose worker stopped: handed back if nothing was sent, otherwise ended with a notice. Also past the approval's expiry, so none is left silently.
+  const claimed = await host.db.query<Row & { result: unknown }>(`SELECT id,company_id,issue_id,agent_id,tool,status,result FROM ${NS}.action WHERE status='applying' AND result->>'claim' IS NOT NULL ORDER BY created_at LIMIT 20`);
+  for (const row of claimed) {
+    try { await gate.recoverClaim({ agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id }, row); }
+    catch (e) { host.log.warn('an interrupted apply could not be settled', { action: row.id, error: String((e as Error)?.message ?? e).slice(0, 200) }); }
+  }
   // 2. Decided actions: a person resolved the card, or an approver approved (nothing more is needed in approvers mode).
   const rows = await host.db.query<Row>(
     `SELECT id,company_id,issue_id,agent_id,run_id,tool,interaction_id,status,gate_mode,approved_by_agent_id,args_redacted FROM ${NS}.action WHERE expires_at>$1 AND (status IN ('awaiting_confirmation','escalated') OR (status='approved' AND approved_at>$2)) ORDER BY created_at LIMIT 20`, [new Date(host.now()).toISOString(), new Date(host.now() - 24 * 3600_000).toISOString()]);
@@ -129,8 +135,8 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
     }
     // A fresh run id per attempt: the proposer's own run may be long over and its call quota used up.
     const out = await run(row.tool, { actionId: row.id }, { agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id });
-    // The card is read again inside the apply. Nothing was decided there, so the action stays pending and unsettled.
-    if (isCardProblem(out.error)) { await waiting(row, out.error); continue; }
+    // The card is read again inside the apply. Nothing was decided or sent there, so the action stays pending and unsettled.
+    if (isCardProblem(out.error) || out.error === 'apply_not_started') { await waiting(row, out.error); continue; }
     // Another call is executing it now and will record the outcome: there is nothing to announce yet.
     if (!out.error && (out.data as { status?: string } | undefined)?.status === 'applying') continue;
     // A transient failure (rate limit, outage) is retried on the next tick; anything else ends the attempt and is reported once.

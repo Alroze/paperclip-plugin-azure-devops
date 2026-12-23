@@ -264,11 +264,11 @@ ok('replacement against an apply that won: the replacement is refused and one ru
 ok('an action that is being executed cannot be expired, replaced or run again by a second caller', async () => {
   const a = await acceptedRun('ENG-974'); const t0 = h!.now.t;
   const open = addIssue(h!, 'ENG-975', { assigneeAgentId: OPERATOR_AGENT });
-  const queue = holdFirst((sql: string, p?: unknown[]) => /INSERT INTO .*effect/.test(sql) && p?.[1] === `apply:${a.id}`, h!.host.db as never, 'execute');
+  const queue = holdFirst((sql: string, p?: unknown[]) => /UPDATE .*action SET status/.test(sql) && p?.[1] === a.id && p?.[2] === 'approved', h!.host.db as never, 'execute');
   try {
     const first = run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT));
     await queue.seen;
-    // The apply key is taken but the row is not claimed yet: an expiry that lands here wins, and nothing runs.
+    // Approved but not claimed yet: an expiry that lands here wins, and nothing runs.
     h!.now.t = t0 + 25 * 3600_000;
     assert.equal((await run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT))).error, 'action_expired');
     h!.now.t = t0; queue.release();
@@ -288,6 +288,115 @@ ok('an action that is being executed cannot be expired, replaced or run again by
     assert.equal((await action(b.id)).status, 'applied'); assert.equal(queuedRuns(b.branch), 1);
     assert.equal(b.issue.comments.filter((x) => /was applied/.test(x)).length, 0, 'no outcome is announced before it is known');
   } finally { sent.restore(); h!.now.t = t0; }
+});
+
+/** Fails the write that claims the action for execution, before or after it reaches the database; `alsoRelease` fails the hand-back too. */
+function breakClaim(id: string, when: 'before' | 'after', alsoRelease = false) {
+  const db = h!.host.db as any; const original = db.execute; let claim = true; let release = alsoRelease;
+  db.execute = async (sql: string, p?: unknown[]) => {
+    if (claim && /UPDATE .*action SET status/.test(sql) && p?.[1] === id && p?.[2] === 'applying') { claim = false; if (when === 'after') await original.call(db, sql, p); throw new Error('injected'); }
+    if (!claim && release && /UPDATE .*action SET status='approved'/.test(sql)) { release = false; throw new Error('injected'); }
+    return original.call(db, sql, p);
+  };
+  return () => { db.execute = original; };
+}
+/** Leaves the row as a worker that stopped in the middle of an apply leaves it. */
+const abandon = (id: string) => h!.pg.execute(`UPDATE ${NS}.action SET status='applying', approved_at=$2::timestamptz, result=$3::jsonb WHERE id=$1`, [id, new Date(h!.now.t).toISOString(), JSON.stringify({ claim: 'a-stopped-worker', claimedAt: new Date(h!.now.t).toISOString() })]);
+
+for (const [when, alsoRelease] of [['before', false], ['after', false], ['after', true]] as const) for (const via of ['apply', 'settle'] as const)
+  ok(`a claim that fails ${when} the write lands${alsoRelease ? ', and whose hand-back fails too,' : ''} (${via}) sends nothing and keeps the approval for one later run`, async () => {
+    const a = await acceptedRun(`ENG-98${n}`); const mend = breakClaim(a.id, when, alsoRelease);
+    try {
+      if (via === 'apply') { const r = await run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT)); assert.equal(r.error, 'apply_not_started', JSON.stringify(r)); }
+      else assert.equal(await settleApprovedActions(svc, run), 0);
+    } finally { mend(); }
+    assert.equal(queuedRuns(a.branch), 0); assert.equal(await effect(`action:${a.id}:settled`), 0);
+    if (!alsoRelease) assert.equal((await action(a.id)).status, 'approved');
+    assert.equal(await settleApprovedActions(svc, run), 1); assert.equal(await settleApprovedActions(svc, run), 0);
+    assert.equal((await action(a.id)).status, 'applied'); assert.equal(queuedRuns(a.branch), 1);
+    assert.equal(a.issue.comments.filter((x) => /was applied/.test(x)).length, 1);
+  });
+
+ok('a claim write that lands only after the approval was handed back is still known to have sent nothing', async () => {
+  const a = await acceptedRun('ENG-1989'); const db = h!.host.db as any; const original = db.execute; let late: (() => Promise<unknown>) | null = null;
+  db.execute = async (sql: string, p?: unknown[]) => {
+    if (!late && /UPDATE .*action SET status/.test(sql) && p?.[1] === a.id && p?.[2] === 'applying') { late = () => original.call(db, sql, p); throw new Error('injected'); }
+    return original.call(db, sql, p);
+  };
+  try { assert.equal((await run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT))).error, 'apply_not_started'); } finally { db.execute = original; }
+  await late!(); assert.equal((await action(a.id)).status, 'applying');
+  assert.equal(await settleApprovedActions(svc, run), 1);
+  assert.equal((await action(a.id)).status, 'applied'); assert.equal(queuedRuns(a.branch), 1);
+});
+
+ok('an approval that expires during its own apply is reused by a new proposal, however long the apply takes', async () => {
+  const a = await acceptedRun('ENG-990'); const t0 = h!.now.t;
+  const held = holdFirst((sql: string, p?: unknown[]) => /UPDATE .*action SET status/.test(sql) && p?.[1] === a.id && p?.[2] === 'applying', h!.host.db as never, 'execute');
+  try {
+    const first = run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT)); await held.seen;
+    h!.now.t = t0 + 48 * 3600_000; await settleApprovedActions(svc, run);
+    const again = await run(RUN, a.args, ctx(OPERATOR_AGENT, a.issue.id));
+    assert.deepEqual([data(again)?.actionId, data(again)?.status], [a.id, 'applying'], JSON.stringify(again));
+    held.release(); assert.equal((await first).error, undefined);
+    assert.equal((await action(a.id)).status, 'applied'); assert.equal(queuedRuns(a.branch), 1);
+  } finally { held.restore(); h!.now.t = t0; }
+});
+
+ok('an approval that expires just before the claim: a new proposal ends it, and the late claim runs nothing', async () => {
+  const a = await acceptedRun('ENG-991'); const t0 = h!.now.t;
+  const held = holdFirst((sql: string, p?: unknown[]) => /UPDATE .*action SET status/.test(sql) && p?.[1] === a.id && p?.[2] === 'approved', h!.host.db as never, 'execute');
+  try {
+    const first = run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT)); await held.seen;
+    h!.now.t = t0 + 25 * 3600_000;
+    const next = await run(RUN, a.args, ctx(OPERATOR_AGENT, a.issue.id)); assert.notEqual(data(next)?.actionId, a.id, JSON.stringify(next));
+    held.release(); assert.equal((await first).error, 'action_expired'); assert.equal(queuedRuns(a.branch), 0);
+    decide(data(next).interactionId, 'accepted');
+    assert.equal((await run(RUN, { actionId: data(next).actionId }, ctx(OPERATOR_AGENT))).error, undefined); assert.equal(queuedRuns(a.branch), 1);
+  } finally { held.restore(); h!.now.t = t0; }
+});
+
+for (const via of ['settle', 'apply', 'propose'] as const) ok(`an apply whose worker stopped is ended by ${via} as outcome unknown, only after a safe wait, and is never run again`, async () => {
+  const a = await acceptedRun(`ENG-99${{ settle: 2, apply: 3, propose: 4 }[via]}`); const t0 = h!.now.t; await abandon(a.id);
+  const touch = () => via === 'settle' ? settleApprovedActions(svc, run) : run(RUN, via === 'apply' ? { actionId: a.id } : a.args, ctx(OPERATOR_AGENT, a.issue.id));
+  try {
+    h!.now.t = t0 + 14 * 60_000; await touch(); assert.equal((await action(a.id)).status, 'applying', 'its owner may still be running');
+    // Also past the approval's own expiry: the unknown outcome does not lapse silently.
+    h!.now.t = t0 + (via === 'propose' ? 25 * 3600_000 : 16 * 60_000);
+    const r = await touch();
+    if (via !== 'settle') { assert.equal((r as { error?: string }).error, 'outcome_unknown', JSON.stringify(r)); assert.match(String((r as { content?: string }).content), /[Cc]heck Azure DevOps before/); }
+    assert.equal((await action(a.id)).status, 'failed'); await settleApprovedActions(svc, run);
+    assert.equal(a.issue.comments.filter((x) => /outcome is unknown.*[Cc]heck Azure DevOps before/s.test(x)).length, 1);
+    assert.equal((await run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT))).error, 'outcome_unknown');
+    assert.equal(queuedRuns(a.branch), 0);
+    // A person may still approve a new attempt, and the card says why to look first.
+    const before = cardsOn(a.issue.id).length; const next = await run(RUN, a.args, ctx(OPERATOR_AGENT, a.issue.id));
+    assert.equal(next.error, undefined, JSON.stringify(next)); assert.equal(cardsOn(a.issue.id).length, before + 1); assert.equal(queuedRuns(a.branch), 0);
+    assert.match(h!.interactions.get(data(next).interactionId)!.prompt, /earlier attempt.*unknown/i);
+  } finally { h!.now.t = t0; }
+});
+
+ok('an apply left behind by an earlier plugin version (apply key, still approved) is not run again', async () => {
+  const a = await acceptedRun('ENG-995'); const t0 = h!.now.t;
+  await svc.store.once(COMPANY, `apply:${a.id}`, new Date(t0).toISOString());
+  try {
+    assert.equal(data(await run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT))).status, 'applying');
+    h!.now.t = t0 + 16 * 60_000; assert.equal((await run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT))).error, 'outcome_unknown');
+    assert.equal(queuedRuns(a.branch), 0); assert.equal((await action(a.id)).status, 'failed');
+  } finally { h!.now.t = t0; }
+});
+
+ok('a run that was sent but could not be recorded is reported as sent, never as failed or retried', async () => {
+  const a = await acceptedRun('ENG-996'); const t0 = h!.now.t; const db = h!.host.db as any; const original = db.execute;
+  db.execute = async (sql: string, p?: unknown[]) => { if (/UPDATE .*action SET status/.test(sql) && p?.[1] === a.id && p?.[2] === 'applied') throw new Error('injected'); return original.call(db, sql, p); };
+  try {
+    const r = await run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT));
+    assert.equal(r.error, 'outcome_unrecorded', JSON.stringify(r)); assert.match(String(r.content), /queued.*[Cc]heck Azure DevOps before/s);
+  } finally { db.execute = original; }
+  try {
+    assert.equal((await action(a.id)).status, 'applying');
+    h!.now.t = t0 + 16 * 60_000; await settleApprovedActions(svc, run);
+    assert.equal((await action(a.id)).status, 'failed'); assert.equal(queuedRuns(a.branch), 1);
+  } finally { h!.now.t = t0; }
 });
 
 test('a tool step that returns nothing leaves the boundary as a clear error, never null or an empty object', () => {
