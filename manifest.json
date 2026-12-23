@@ -1,7 +1,7 @@
 {
   "id": "mzaferyahsi.azure-devops",
   "apiVersion": 1,
-  "version": "0.18.2",
+  "version": "0.18.3",
   "displayName": "Azure DevOps",
   "description": "Azure DevOps pull requests, work items and builds as first-class citizens: live link chips, issue tab, brokered agent tools, webhooks and a reconciler.",
   "author": "mzaferyahsi",
@@ -2704,7 +2704,7 @@
     {
       "name": "ado_pipeline_update",
       "displayName": "Update pipeline (gated)",
-      "description": "Disable or pause a pipeline at once; enabling it or changing its YAML path or queue is proposed, confirmed by a person, then applied against the approved revision.",
+      "description": "Disable or pause a pipeline at once; enabling it, enabling YAML CI or changing its YAML path or queue is proposed, confirmed by a person, then applied against the approved revision.",
       "parametersSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -2732,6 +2732,10 @@
           "queueId": {
             "type": "integer",
             "minimum": 1
+          },
+          "enableYamlCi": {
+            "type": "boolean",
+            "description": "True adds a YAML-owned CI trigger only, with no filters or batching overrides. Always needs human approval, even with disabled/paused. Pushes on branches whose YAML allows a trigger can start this pipeline, not only main. Existing YAML CI is unchanged; an existing override refuses the entire request. False does nothing."
           },
           "reason": {
             "type": "string",

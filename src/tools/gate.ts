@@ -720,32 +720,54 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     const queueStatus = str(stored?.queueStatus ?? a.queueStatus); if (queueStatus && !['enabled', 'paused', 'disabled'].includes(queueStatus)) throw new ToolError('bad_request', 'queueStatus must be enabled, paused or disabled');
     const yamlPath = str(stored?.yamlPath ?? a.yamlPath); if (yamlPath && (yamlPath.length > 260 || yamlPath.includes('..') || yamlPath.includes('\0'))) throw new ToolError('bad_request', 'Invalid yamlPath');
     const queueId = num(stored?.queueId ?? a.queueId); if (queueId !== undefined && !cfg.pipelines.allowedQueueIds.includes(queueId)) throw new ToolError('queue_not_allowed', `queueId must be one of the allowed queues: ${cfg.pipelines.allowedQueueIds.join(', ') || 'none configured'}`);
-    if (!queueStatus && !yamlPath && queueId === undefined) throw new ToolError('bad_request', 'Nothing to change');
+    const enableYamlCi = stored ? stored.enableYamlCi : a.enableYamlCi;
+    if (enableYamlCi !== undefined && typeof enableYamlCi !== 'boolean') throw new ToolError('bad_request', 'enableYamlCi must be a boolean');
+    if (!queueStatus && !yamlPath && queueId === undefined && !enableYamlCi) throw new ToolError('bad_request', 'Nothing to change');
     const api = svc.api(run.companyId, cfg, 'author');
+    const hasYamlCi = (raw: Record<string, any>) => {
+      const entries = (raw.triggers ?? []).filter((trigger: Record<string, unknown>) => trigger.triggerType === 'continuousIntegration' || trigger.triggerType === 2 || trigger.triggerType === '2');
+      if (entries.some((trigger: Record<string, unknown>) => trigger.settingsSourceType !== 2 && trigger.settingsSourceType !== '2')) throw new ToolError('ci_override', 'An existing continuous integration trigger overrides the YAML (or has no settingsSourceType). No changes were applied; remove the override separately before proposing again.');
+      return entries.length > 0;
+    };
     const apply = async (revisionMustBe?: number) => {
       const raw = await api.getBuildDefinitionRaw(project.projectId, id);
       if (revisionMustBe !== undefined && raw.revision !== revisionMustBe) throw new ToolError('state_changed', 'The pipeline changed since it was proposed; propose again');
+      const existingCi = enableYamlCi ? hasYamlCi(raw) : false;
+      if (enableYamlCi && !existingCi) raw.triggers = [...(raw.triggers ?? []), { triggerType: 'continuousIntegration', settingsSourceType: 2 }];
       if (queueStatus) raw.queueStatus = queueStatus;
       if (yamlPath) raw.process = { ...(raw.process ?? {}), yamlFilename: yamlPath.startsWith('/') ? yamlPath.slice(1) : yamlPath };
       if (queueId !== undefined) raw.queue = { ...(raw.queue ?? {}), id: queueId };
-      const done = await api.updateBuildDefinition(project.projectId, id, raw);
-      return { summary: `Pipeline ${id} was updated.`, data: { pipelineId: id, revision: done.revision ?? null, ...(queueStatus ? { queueStatus } : {}) } };
+      const unchanged = enableYamlCi && existingCi && !queueStatus && !yamlPath && queueId === undefined;
+      const done = unchanged ? raw : await api.updateBuildDefinition(project.projectId, id, raw);
+      let ciTriggerKept: boolean | null = null;
+      if (enableYamlCi) {
+        try { const readBack = await api.getBuildDefinitionRaw(project.projectId, id); ciTriggerKept = hasYamlCi(readBack); }
+        catch (error) { if (error instanceof ToolError && error.code === 'ci_override') ciTriggerKept = false; }
+      }
+      const ciReport = !enableYamlCi ? '' : `${existingCi ? ' The existing YAML-owned CI trigger was left unchanged.' : ''}${ciTriggerKept === true ? ' Read-back confirms the YAML-owned CI trigger is present.' : ciTriggerKept === false ? ' WARNING: the YAML-owned CI trigger was not kept by Azure DevOps.' : ' WARNING: read-back failed; could not verify whether Azure DevOps kept the CI trigger.'}`;
+      return { summary: `Pipeline ${id} ${unchanged ? 'already has a YAML-owned CI trigger; no definition was written' : 'was updated'}.${ciReport}`, data: { pipelineId: id, revision: done.revision ?? null, ...(queueStatus ? { queueStatus } : {}), ...(enableYamlCi ? { ciTrigger: existingCi ? 'already_yaml_owned' : 'added', ciTriggerKept } : {}) } };
     };
     // Switching a pipeline off or pausing it only reduces what it can do: applied at once and audited. Everything else is confirmed by a person.
-    if (!str(a.actionId) && queueStatus && queueStatus !== 'enabled' && !yamlPath && queueId === undefined) {
+    if (!str(a.actionId) && queueStatus && queueStatus !== 'enabled' && !yamlPath && queueId === undefined && !enableYamlCi) {
       const done = await apply();
       await audit(svc, host, run, 'ado_pipeline_update', { pipelineId: id, queueStatus }, 'applied');
       return { content: done.summary, data: done.data };
     }
-    const revisionNow = async () => (await api.getBuildDefinitionRaw(project.projectId, id)).revision as number;
+    const revisionNow = async () => {
+      const raw = await api.getBuildDefinitionRaw(project.projectId, id);
+      if (enableYamlCi) hasYamlCi(raw);
+      return raw.revision as number;
+    };
     return twoPhase(run, 'ado_pipeline_update', str(a.actionId), {
       describe: async () => {
-        const rev = await revisionNow(); const reason = neutralize(String(a.reason ?? '').slice(0, 500));
-        const approved = { projectId: project.projectId, pipelineId: id, revision: rev, queueStatus: queueStatus ?? null, yamlPath: yamlPath ?? null, queueId: queueId ?? null };
-        return { issueId: await issueOf(run), hash: hashArgs(approved), args: { ...approved, project: project.name, reason }, prompt: `Change pipeline ${id}${queueStatus ? `: ${queueStatus}` : ''}${yamlPath ? `, YAML ${neutralize(yamlPath.slice(0, 120))}` : ''}${queueId !== undefined ? `, queue ${queueId}` : ''}?`,
-          details: `Pipeline **${id}** in ${neutralize(project.name)} (revision ${rev}). Enabling lets it run when something queues it; a changed YAML path or queue changes what runs and where.\n\nReason: ${reason || 'not given'}` };
+        const raw = await api.getBuildDefinitionRaw(project.projectId, id);
+        const existingCi = enableYamlCi ? hasYamlCi(raw) : false;
+        const rev = raw.revision as number; const reason = neutralize(String(a.reason ?? '').slice(0, 500));
+        const approved = { projectId: project.projectId, pipelineId: id, revision: rev, queueStatus: queueStatus ?? null, yamlPath: yamlPath ?? null, queueId: queueId ?? null, ...(enableYamlCi !== undefined ? { enableYamlCi } : {}) };
+        return { issueId: await issueOf(run), hash: hashArgs(approved), args: { ...approved, project: project.name, reason }, prompt: `Change pipeline ${id}${queueStatus ? `: ${queueStatus}` : ''}${yamlPath ? `, YAML ${neutralize(yamlPath.slice(0, 120))}` : ''}${queueId !== undefined ? `, queue ${queueId}` : ''}?${enableYamlCi ? ' Enable YAML CI: pushes will start this pipeline as its YAML allows, on branches carrying YAML with a trigger, not only main (once the queue is enabled).' : ''}`,
+          details: `Pipeline **${id}** in ${neutralize(project.name)} (revision ${rev}). Enabling lets it run when something queues it; a changed YAML path or queue changes what runs and where.${existingCi ? ' The existing YAML-owned CI trigger will be left unchanged.' : ''}\n\nReason: ${reason || 'not given'}` };
       },
-      recheck: async () => ({ hash: hashArgs({ projectId: project.projectId, pipelineId: id, revision: await revisionNow(), queueStatus: queueStatus ?? null, yamlPath: yamlPath ?? null, queueId: queueId ?? null }) }),
+      recheck: async () => ({ hash: hashArgs({ projectId: project.projectId, pipelineId: id, revision: await revisionNow(), queueStatus: queueStatus ?? null, yamlPath: yamlPath ?? null, queueId: queueId ?? null, ...(enableYamlCi !== undefined ? { enableYamlCi } : {}) }) }),
       execute: (row) => apply(num(row.args_redacted.revision)),
     });
   }

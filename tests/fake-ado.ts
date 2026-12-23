@@ -63,7 +63,7 @@ export class FakeAdo {
   patchNoop = false; onApprovalsGet: ((n: number) => void) | null = null; private approvalGets = 0;
   workItems = new Map<number, { id: number; rev: number; fields: Record<string, unknown>; relations?: unknown[] }>();
   files = new Map<string, string>();
-  /** Test hook (ALRAA-3190): build definition fixtures by id, GET only. A fixture replaces the default definition for its id. */
+  /** Build definition fixtures by id; PUT updates a fixture when one exists. */
   definitions = new Map<number, Record<string, unknown>>();
   /** Test hook (ALRAA-3190): holds every GET of definition 140 until this resolves (an overlapping read in flight). */
   definitionGate: Promise<void> | null = null;
@@ -292,7 +292,11 @@ export class FakeAdo {
     if (/\/_apis\/git\/repositories\/[^/]+\/refs$/.test(p)) return send(200, { value: [{ name: 'refs/heads/alice/eng-1-x', objectId: 'a'.repeat(40), creator: { displayName: 'Author', uniqueName: 'secret@example.com' } }] });
     if (/\/_apis\/git\/repositories\/[^/]+\/commits$/.test(p)) return send(200, { value: [{ commitId: 'b'.repeat(40), comment: 'first line\nsecond', author: { name: 'A', email: 'a@example.com', date: '2026-10-27T10:00:00Z' } }] });
     if (/\/_apis\/build\/definitions$/.test(p) && req.method === 'POST') return send(200, { id: 200, name: (body as { name: string }).name, revision: 1 });
-    if (/\/_apis\/build\/definitions\/\d+$/.test(p) && req.method === 'PUT') return send(200, { id: 135, revision: 4 });
+    if (/\/_apis\/build\/definitions\/\d+$/.test(p) && req.method === 'PUT') {
+      const definition = body as Record<string, unknown>;
+      if (this.definitions.has(Number(definition.id))) this.definitions.set(Number(definition.id), { ...definition, revision: Number(definition.revision) + 1 });
+      return send(200, { id: definition.id ?? 135, revision: Number(definition.revision ?? 3) + 1 });
+    }
     if (/\/_apis\/git\/repositories$/.test(p) && req.method === 'POST') return send(201, { id: 'r9', name: (body as { name: string }).name });
     if (/\/_apis\/build\/definitions$/.test(p)) return send(200, { value: [{ id: 135, name: 'preflight', path: '\\', queueStatus: 'disabled', revision: 3 }] });
     // ALRAA-3190: a fixture set for an id is served as it is (the trigger tests); every other id keeps the default below.

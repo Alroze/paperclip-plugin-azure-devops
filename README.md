@@ -18,6 +18,7 @@ Status: beta. Built and tested against Paperclip 2026.1012.0 and 2026.1023.0. Li
 - **Review flow.** Two bot identities (author and reviewer). The reviewer publishes a `paperclip/review` PR status that you make a required Status policy. The plugin never sets `bypassPolicy`.
 - **Staging light gate (0.18.0).** An opt-in cardless route for KippiOwl pull requests into main. It requires a TechLead verdict on the current head and also a Security verdict when sensitive files changed or the file list is incomplete. [Staging light gate runbook](docs/staging-light-gate.md).
 - **Gated actions.** Legacy PR completion, pull request abandonment, and running protected pipelines use a two phase ledger: propose, approve, then apply against the live state. Approval is a person on the issue by default, or approver agents (for example the CEO and Tech Lead) after the plugin has verified the QA and Security verdicts, the pipeline and any staging gate on the exact commit.
+- **YAML CI (0.18.3).** `ado_pipeline_update` with `enableYamlCi: true` adds a YAML-owned CI trigger through the normal human approval card, including with disabled/paused queues. Pushes can start the pipeline on branches whose YAML allows a trigger, not only main. Existing overrides are refused, other triggers are preserved, and read-back reports whether the entry was kept. [Tool details and REST contract limits](docs/pipeline-update.md).
 
 ## What it cannot do (host limits)
 
