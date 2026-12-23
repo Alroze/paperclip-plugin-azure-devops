@@ -653,3 +653,94 @@ ok('a refusal that ends the action is still reported once and settled', async ()
   assert.equal(notices(c, /could not be applied: action_rejected/), 1); assert.equal(notices(c, /stays pending/), 0);
   assert.equal(await effect(`action:${c.id}:settled`), 1);
 });
+
+// An action the background job already reported on its task must never run afterwards: an earlier version could report it and leave it pending.
+/** What an earlier version left behind: the action still pending, and its one report already made. */
+const reported = (id: string) => svc.store.once(COMPANY, `action:${id}:settled`, new Date(h!.now.t).toISOString());
+const retired = (e: { issue: { comments: string[] } }) => notices(e, /earlier notice.*will not be used.*Check Azure DevOps/s);
+
+for (const via of ['settle', 'apply'] as const) for (const status of ['approved', 'awaiting_confirmation', 'escalated']) ok(`a reported action still ${status} is ended by ${via === 'apply' ? 'a direct apply' : 'the background job'} and never runs`, async () => {
+  let e: Awaited<ReturnType<typeof escalated>>;
+  const key = `ENG-8${via === 'apply' ? 1 : 0}${['approved', 'awaiting_confirmation', 'escalated'].indexOf(status)}`;
+  if (status === 'approved') e = await stalled(key);
+  else if (status === 'escalated') e = await escalated(key);
+  else { const c = await carded(key); decide(c.card, 'accepted'); e = c; }
+  assert.equal((await action(e.id)).status, status); await reported(e.id);
+  for (let i = 0; i < 3; i++) {
+    if (via === 'settle') await settleApprovedActions(svc, run);
+    else assert.equal((await apply(e.id)).error, 'action_expired');
+  }
+  assert.equal(merges(e.prId), 0); assert.equal((await action(e.id)).status, 'expired');
+  assert.equal(retired(e), 1, e.issue.comments.join('\n')); assert.equal(notices(e, /action was applied:/), 0);
+});
+
+ok('a reported action does not block a new proposal, and only the new one runs', async () => {
+  const a = await stalledRun('ENG-820'); await reported(a.id);
+  const next = await run(RUN, a.args, ctx(OPERATOR_AGENT, a.issue.id));
+  assert.notEqual(data(next)?.actionId, a.id, JSON.stringify(next)); assert.equal((await action(a.id)).status, 'expired'); assert.equal(retired(a), 1);
+  decide(data(next).interactionId, 'accepted'); await settleApprovedActions(svc, run);
+  assert.equal(queuedRuns(a.branch), 1);
+});
+
+ok('ending a reported standing action releases its pipeline lease', async () => {
+  const a = await stalledRun('ENG-821'); await reported(a.id);
+  await h!.pg.execute(`UPDATE ${NS}.action SET gate_mode='standing_policy' WHERE id=$1`, [a.id]);
+  await h!.pg.execute(`INSERT INTO ${NS}.standing_policy_lease (company_id,pipeline_id,action_id,state,claimed_at) VALUES ($1,77,$2,'approved',$3::timestamptz)`, [COMPANY, a.id, new Date(h!.now.t).toISOString()]);
+  await settleApprovedActions(svc, run);
+  assert.equal((await action(a.id)).status, 'expired'); assert.equal(queuedRuns(a.branch), 0);
+  assert.equal((await h!.pg.query(`SELECT 1 FROM ${NS}.standing_policy_lease WHERE action_id=$1`, [a.id])).length, 0);
+});
+
+for (const other of ['still applying', 'already applied', 'handed back'] as const) ok(`a background refusal while another call has the action ${other} does not settle it`, async () => {
+  const c = await carded(`ENG-83${['still applying', 'already applied', 'handed back'].indexOf(other)}`); decide(c.card, 'accepted');
+  const green = fake.evaluations.get(c.prId)!;
+  let held: ReturnType<typeof holdFirst> | undefined; let second: ReturnType<typeof apply> | undefined; let mend = () => {};
+  // The job's own apply is refused; before the job looks at the action again, another call claims it.
+  const racing: typeof run = async (name, args, at) => {
+    fake.evaluations.set(c.prId, [{ status: 'running', configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' } } }]);
+    const out = await run(name, args, at);
+    assert.equal(out.error, 'not_ready', JSON.stringify(out)); fake.evaluations.set(c.prId, green);
+    held = holdFirst((sql: string, p?: unknown[]) => /UPDATE .*action SET status/.test(sql) && p?.[1] === c.id && p?.[2] === 'applying', h!.host.db as never, 'execute');
+    if (other === 'handed back') {
+      // The other call's claim lands but its reply and its own hand-back are lost: it is given back at the next look.
+      held.restore(); held = undefined; mend = breakClaim(c.id, 'after', true);
+      assert.equal((await apply(c.id)).error, 'apply_not_started');
+    } else {
+      second = apply(c.id); await held.seen;
+      if (other === 'already applied') { held.release(); assert.equal((await second).error, undefined); }
+    }
+    return out;
+  };
+  try {
+    assert.equal(await settleApprovedActions(svc, racing), 0);
+    mend();
+    assert.equal(await effect(`action:${c.id}:settled`), 0); assert.equal(notices(c, /could not be applied/), 0, c.issue.comments.join('\n'));
+    held?.release(); if (second) assert.equal((await second).error, undefined);
+    if (other === 'handed back') assert.equal(await settleApprovedActions(svc, run), 1);
+    assert.equal((await action(c.id)).status, 'applied'); assert.equal(merges(c.prId), 1); assert.equal(retired(c), 0);
+  } finally { mend(); held?.restore(); }
+});
+
+/** A protected run whose first attempt was interrupted, and the second attempt proposed after it. */
+async function secondAttempt(key: string) {
+  const a = await acceptedRun(key); await abandon(a.id); h!.now.t += 16 * 60_000; await settleApprovedActions(svc, run);
+  assert.equal((await action(a.id)).status, 'failed');
+  const next = data(await run(RUN, a.args, ctx(OPERATOR_AGENT, a.issue.id)));
+  return { ...a, second: next.actionId as string, card: next.interactionId as string };
+}
+for (const [i, end] of (['lapsed', 'rejected', 'replaced'] as const).entries()) ok(`the interrupted warning is kept when the next attempt is ${end}`, async () => {
+  const a = await secondAttempt(`ENG-84${i}`);
+  if (end === 'lapsed') h!.now.t += 25 * 3600_000;
+  if (end === 'rejected') { decide(a.card, 'rejected'); await settleApprovedActions(svc, run); h!.now.t += 31 * 60_000; }
+  if (end === 'replaced') { h!.interactions.delete(a.card); h!.now.t += 60_000; }
+  const third = data(await run(RUN, a.args, ctx(OPERATOR_AGENT, a.issue.id)));
+  assert.notEqual(third.actionId, a.second);
+  assert.match(h!.interactions.get(third.interactionId)!.prompt, /earlier attempt.*unknown/i);
+});
+
+ok('the interrupted warning ends with an attempt that was applied', async () => {
+  const a = await secondAttempt('ENG-843'); h!.now.t += 60_000;
+  decide(a.card, 'accepted'); await settleApprovedActions(svc, run); assert.equal((await action(a.second)).status, 'applied');
+  const third = data(await run(RUN, a.args, ctx(OPERATOR_AGENT, a.issue.id)));
+  assert.doesNotMatch(h!.interactions.get(third.interactionId)!.prompt, /earlier attempt/i);
+});

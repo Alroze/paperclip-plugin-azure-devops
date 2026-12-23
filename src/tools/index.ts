@@ -124,6 +124,7 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
   let settled = 0;
   for (const row of rows) {
     if (!row.issue_id) continue;
+    if (await gate.retireReported({ agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id }, row)) continue;
     const agentOnly = row.gate_mode === 'approvers' && row.status === 'approved' && !!row.approved_by_agent_id;
     // A standing action (ALRAA-3117) was approved by its revision, not by a card: the engine checks it again before it queues anything.
     const standing = row.gate_mode === 'standing_policy' && row.status === 'approved';
@@ -140,6 +141,8 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
     // Without an error it may still be waiting or running: only the ledger says whether it was applied.
     const status = (await host.db.query<{ status: string }>(`SELECT status FROM ${NS}.action WHERE company_id=$1 AND id=$2`, [row.company_id, row.id]))[0]?.status;
     if (!out.error && status !== 'applied') continue;
+    // Another call took the action after this refusal: its outcome is not this refusal, and a hand-back makes it pending again. The codes excluded report this call's own unrecorded result.
+    if (out.error && !/^(outcome|effect|effect_audit)_unrecorded$/.test(out.error) && (status === 'applying' || status === 'applied')) continue;
     // A transient failure (rate limit, outage) is retried on the next tick; anything else ends the attempt and is reported once.
     if (out.error && /rate_limited|unavailable|timeout|network|5\d\d/.test(out.error)) continue;
     // Refused while still pending: nothing ran and a later tick tries again, so it is announced once and stays unsettled.
