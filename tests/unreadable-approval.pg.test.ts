@@ -630,3 +630,26 @@ ok('a background apply that is not ready yet is reported once as pending, and th
   assert.equal(await settleApprovedActions(svc, run), 1); assert.equal(await settleApprovedActions(svc, run), 0);
   await appliedOnce(e); assert.equal(pending(), 1); assert.equal(await effect(`action:${e.id}:settled`), 1);
 });
+
+const notices = (e: { issue: { comments: string[] } }, pattern: RegExp) => e.issue.comments.filter((x) => pattern.test(x)).length;
+for (const status of ['awaiting_confirmation', 'escalated']) ok(`a refusal that leaves the action ${status} is reported once as pending, and the later success is announced once`, async () => {
+  let e: Awaited<ReturnType<typeof escalated>>;
+  if (status === 'escalated') e = await escalated('ENG-760');
+  else { const c = await carded('ENG-761'); decide(c.card, 'accepted'); e = c; }
+  const config = h!.configs.get(COMPANY)!;
+  h!.configs.set(COMPANY, { ...config, roles: { ...config.roles, operatorAgentIds: [] } });
+  try { for (let i = 0; i < 3; i++) assert.equal(await settleApprovedActions(svc, run), 0); } finally { h!.configs.set(COMPANY, config); }
+  assert.equal((await action(e.id)).status, status);
+  assert.equal(notices(e, /could not be applied yet: role_denied.*stays pending/s), 1, e.issue.comments.join('\n'));
+  assert.equal(await effect(`action:${e.id}:settled`), 0);
+  assert.equal(await settleApprovedActions(svc, run), 1); assert.equal(await settleApprovedActions(svc, run), 0);
+  await appliedOnce(e); assert.equal(notices(e, /could not be applied/), 1); assert.equal(await effect(`action:${e.id}:settled`), 1);
+});
+
+ok('a refusal that ends the action is still reported once and settled', async () => {
+  const c = await carded('ENG-762'); decide(c.card, 'rejected');
+  for (let i = 0; i < 3; i++) await settleApprovedActions(svc, run);
+  assert.equal((await action(c.id)).status, 'rejected');
+  assert.equal(notices(c, /could not be applied: action_rejected/), 1); assert.equal(notices(c, /stays pending/), 0);
+  assert.equal(await effect(`action:${c.id}:settled`), 1);
+});

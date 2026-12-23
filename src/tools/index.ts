@@ -142,8 +142,8 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
     if (!out.error && status !== 'applied') continue;
     // A transient failure (rate limit, outage) is retried on the next tick; anything else ends the attempt and is reported once.
     if (out.error && /rate_limited|unavailable|timeout|network|5\d\d/.test(out.error)) continue;
-    // Refused while still approved: nothing ran and a later tick tries again, so it is announced once and stays unsettled.
-    if (out.error && status === 'approved') {
+    // Refused while still pending: nothing ran and a later tick tries again, so it is announced once and stays unsettled.
+    if (out.error && ['awaiting_confirmation', 'escalated', 'approved'].includes(status ?? '')) {
       await waiting(row, out.error);
       if (await svc.store.once(row.company_id, `action:${row.id}:pending-notice`, new Date(host.now()).toISOString())) await host.issues.comment(row.company_id, row.issue_id, `The approved Azure DevOps action could not be applied yet: ${out.error}. Nothing ran and it stays pending. ${String(out.content ?? '').slice(0, 300)}`).catch(() => {});
       continue;
