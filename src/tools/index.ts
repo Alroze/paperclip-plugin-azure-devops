@@ -138,9 +138,16 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
     // The card is read again inside the apply. Nothing was decided or sent there, so the action stays pending and unsettled.
     if (isCardProblem(out.error) || out.error === 'apply_not_started') { await waiting(row, out.error); continue; }
     // Without an error it may still be waiting or running: only the ledger says whether it was applied.
-    if (!out.error && (await host.db.query<{ status: string }>(`SELECT status FROM ${NS}.action WHERE company_id=$1 AND id=$2`, [row.company_id, row.id]))[0]?.status !== 'applied') continue;
+    const status = (await host.db.query<{ status: string }>(`SELECT status FROM ${NS}.action WHERE company_id=$1 AND id=$2`, [row.company_id, row.id]))[0]?.status;
+    if (!out.error && status !== 'applied') continue;
     // A transient failure (rate limit, outage) is retried on the next tick; anything else ends the attempt and is reported once.
     if (out.error && /rate_limited|unavailable|timeout|network|5\d\d/.test(out.error)) continue;
+    // Refused while still approved: nothing ran and a later tick tries again, so it is announced once and stays unsettled.
+    if (out.error && status === 'approved') {
+      await waiting(row, out.error);
+      if (await svc.store.once(row.company_id, `action:${row.id}:pending-notice`, new Date(host.now()).toISOString())) await host.issues.comment(row.company_id, row.issue_id, `The approved Azure DevOps action could not be applied yet: ${out.error}. Nothing ran and it stays pending. ${String(out.content ?? '').slice(0, 300)}`).catch(() => {});
+      continue;
+    }
     const key = `action:${row.id}:settled`;
     if (!(await svc.store.once(row.company_id, key, new Date(host.now()).toISOString()))) continue;
     settled++;

@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- An action a person accepted stays accepted when its apply has to be retried: it no longer waits for an agent approval, and the card is checked again. The background job says it was applied only when it was.
+- An action a person accepted stays accepted when its apply has to be retried: it no longer waits for an agent approval, and the card is checked again. The background job says it was applied only when it was; an apply that is refused but still approved is reported once as pending, and its later success is still announced.
 - A new proposal replaces an `approved` action whose card can no longer be read. An unrecorded result is reported as having run, with advice to check Azure DevOps. Dual-control and escalation cards carry the interrupted-attempt warning, and a failed recovery no longer logs the database error.
 - Clarify the unreadable-issue error for missing, foreign, or private issues without changing access checks; private issues cannot be linked by issueId.
 - Approvals on a task the plugin cannot read. The host hides a private task and its cards from the plugin but still accepts a new card there, so an accepted card could look "gone". A person is now asked only on a task the plugin can read; otherwise the proposal is refused with `task_unreadable` and creates no card and no action. Decisions by approver agents on private tasks work as before. An agent approval that times out, or needs a second decision by a person, on an unreadable task is ended with a comment to propose it again from an open task.

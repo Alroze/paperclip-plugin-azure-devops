@@ -617,3 +617,16 @@ for (const via of ['both', 'escalation'] as const) ok(`the ${via} card warns tha
   else { h!.now.t += 16 * 60_000; await settleApprovedActions(svc, run); }
   assert.match(h!.interactions.get(await personCard(id))!.prompt, /earlier attempt.*unknown/i);
 });
+
+ok('a background apply that is not ready yet is reported once as pending, and the later success is announced once', async () => {
+  const e = await escalated('ENG-750'); const green = fake.evaluations.get(e.prId)!;
+  const pending = () => e.issue.comments.filter((x) => /could not be applied yet: not_ready.*stays pending/s.test(x)).length;
+  fake.evaluations.set(e.prId, [{ status: 'running', configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' } } }]);
+  for (let i = 0; i < 3; i++) assert.equal(await settleApprovedActions(svc, run), 0);
+  assert.equal(pending(), 1, e.issue.comments.join('\n')); assert.equal(applied(e.issue), 0);
+  assert.equal(await effect(`action:${e.id}:settled`), 0); assert.equal((await action(e.id)).status, 'approved');
+  assert.equal((await audits(e.id)).filter((x) => x === 'waiting:not_ready').length, 1);
+  fake.evaluations.set(e.prId, green);
+  assert.equal(await settleApprovedActions(svc, run), 1); assert.equal(await settleApprovedActions(svc, run), 0);
+  await appliedOnce(e); assert.equal(pending(), 1); assert.equal(await effect(`action:${e.id}:settled`), 1);
+});
