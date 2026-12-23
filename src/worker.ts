@@ -73,9 +73,10 @@ export function createHost(ctx: PluginContext, db: Db): Host {
         return r[0] ? this.get(companyId, r[0].id) : null;
       },
       // Parent-scoped: only an issue under the configured notifier parent can satisfy reconciliation; an unrelated same-titled issue cannot.
+      // It proves existence only, private children included (so none is created twice): anything more is read through `get`.
       async findPipelineEventChild(companyId, parentIssueId, originId) {
-        const r = await db.query<{ id: string; identifier: string; status: string; assignee_agent_id: string | null; title: string }>(`SELECT id, identifier, status, assignee_agent_id, title FROM public.issues WHERE company_id=$1 AND parent_id=$2 AND origin_kind=$3 AND origin_id=$4 LIMIT 1`, [companyId, parentIssueId, PIPELINE_EVENT_ORIGIN, originId]);
-        return r[0] ? { id: r[0].id, identifier: r[0].identifier, status: r[0].status, assigneeAgentId: r[0].assignee_agent_id, title: r[0].title } : null;
+        const r = await db.query<{ id: string }>(`SELECT id FROM public.issues WHERE company_id=$1 AND parent_id=$2 AND origin_kind=$3 AND origin_id=$4 LIMIT 1`, [companyId, parentIssueId, PIPELINE_EVENT_ORIGIN, originId]);
+        return r[0] ? { id: r[0].id } : null;
       },
       async findReviewRequest(companyId, parentId, originId) {
         const issues = await ctx.issues.list({ companyId, originKind: REVIEW_REQUEST_ORIGIN, originId, includePluginOperations: true, limit: 2 });

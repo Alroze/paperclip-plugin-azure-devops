@@ -49,7 +49,8 @@ export interface Host {
     /** A new issue under `parentId` for one agent. Needs the issues.create capability; callers fall back to a comment when it throws. */
     createChild(companyId: string, parentId: string, c: { title: string; description: string; assigneeAgentId: string; pipelineEventOriginId?: string; reviewRequestOriginId?: string }): Promise<IssueRef>;
     findReviewRequest(companyId: string, parentId: string, originId: string): Promise<IssueRef | null>;
-    findPipelineEventChild(companyId: string, parentIssueId: string, originId: string): Promise<IssueRef | null>;
+    /** Existence only, read from the database: the child may be hidden from this plugin. Use `get` for anything about it. Throws when the lookup fails. */
+    findPipelineEventChild(companyId: string, parentIssueId: string, originId: string): Promise<{ id: string } | null>;
   };
   metric(name: string, value: number, tags?: Record<string, string>): void;
   /** Test hook / loop override. */
