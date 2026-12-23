@@ -135,6 +135,7 @@ for (const mode of ['dropped', 'failed']) ok(`read-back honestly reports ${mode}
   accept(data(proposal).interactionId);
   const result = await call({ actionId: data(proposal).actionId });
   assert.equal(result.error, undefined, JSON.stringify(result)); assert.equal(puts().length, 1);
+  assert.equal(data(result).ciTrigger, 'add_requested');
   assert.equal(data(result).ciTriggerKept, mode === 'failed' ? null : false);
   assert.match(result.content!, mode === 'failed' ? /could not verify/i : /not kept/i);
 });

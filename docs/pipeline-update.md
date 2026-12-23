@@ -15,7 +15,7 @@ There are no branch/path filter, batching or other override parameters. `false` 
 - Existing YAML-owned CI: leave the trigger exactly as returned, report `ciTrigger: "already_yaml_owned"`; a trigger-only request writes no definition. Other approved changes still apply.
 - Existing CI override (including missing `settingsSourceType`): refuse the **entire** request with `ci_override`, including any other requested changes. Checked before proposing, during the approval recheck, and on the final definition read before writing. Multiple CI entries are refused if any overrides YAML. Remove overrides separately, then propose again.
 - REST string `continuousIntegration` and numeric `2` (also string `"2"`) are recognized; YAML ownership accepts numeric `2` or string `"2"`.
-- A changed revision stops the write. After applying, a GET checks whether a YAML-owned CI entry is present: `ciTriggerKept: true` confirms it; `false` warns it was not kept (or became an override); `null` warns read-back failed and retention is unknown. `ciTrigger: "added"` describes the submitted update, not proof the server kept it. Read-back does not retry the update or roll back other approved changes.
+- A changed revision stops the write. After applying, a GET checks whether a YAML-owned CI entry is present: `ciTriggerKept: true` confirms it; `false` warns it was not kept (or became an override); `null` warns read-back failed and retention is unknown. A new entry is reported as `ciTrigger: "added"` only when read-back confirms it; otherwise it is `"add_requested"`. Read-back does not retry the update or roll back other approved changes.
 
 ## Official contract and verification limits
 

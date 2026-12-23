@@ -745,7 +745,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         catch (error) { if (error instanceof ToolError && error.code === 'ci_override') ciTriggerKept = false; }
       }
       const ciReport = !enableYamlCi ? '' : `${existingCi ? ' The existing YAML-owned CI trigger was left unchanged.' : ''}${ciTriggerKept === true ? ' Read-back confirms the YAML-owned CI trigger is present.' : ciTriggerKept === false ? ' WARNING: the YAML-owned CI trigger was not kept by Azure DevOps.' : ' WARNING: read-back failed; could not verify whether Azure DevOps kept the CI trigger.'}`;
-      return { summary: `Pipeline ${id} ${unchanged ? 'already has a YAML-owned CI trigger; no definition was written' : 'was updated'}.${ciReport}`, data: { pipelineId: id, revision: done.revision ?? null, ...(queueStatus ? { queueStatus } : {}), ...(enableYamlCi ? { ciTrigger: existingCi ? 'already_yaml_owned' : 'added', ciTriggerKept } : {}) } };
+      return { summary: `Pipeline ${id} ${unchanged ? 'already has a YAML-owned CI trigger; no definition was written' : 'was updated'}.${ciReport}`, data: { pipelineId: id, revision: done.revision ?? null, ...(queueStatus ? { queueStatus } : {}), ...(enableYamlCi ? { ciTrigger: existingCi ? 'already_yaml_owned' : ciTriggerKept === true ? 'added' : 'add_requested', ciTriggerKept } : {}) } };
     };
     // Switching a pipeline off or pausing it only reduces what it can do: applied at once and audited. Everything else is confirmed by a person.
     if (!str(a.actionId) && queueStatus && queueStatus !== 'enabled' && !yamlPath && queueId === undefined && !enableYamlCi) {
