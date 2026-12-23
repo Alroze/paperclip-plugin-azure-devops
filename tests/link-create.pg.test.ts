@@ -12,6 +12,8 @@ const COMPANY = '11111111-2222-4333-8444-555555555555';
 const PROJECT = randomUUID();
 const ISSUE = randomUUID();
 const FOREIGN = randomUUID();
+const NAMED = randomUUID();
+const BRANCH_AGENT = randomUUID(); // an author with no issue of its own, so only the branch can name one
 let fake: FakeAdo;
 let database: Harness | null;
 let worker: ReturnType<typeof createTestHarness>;
@@ -28,7 +30,7 @@ test.before(async () => {
   if (!database) return;
   store = new Store(database.host.db);
   worker = createTestHarness({ manifest: manifest as never });
-  const config = baseConfig(fake);
+  const config = baseConfig(fake, { roles: { authorAgentIds: [AUTHOR_AGENT, BRANCH_AGENT], reviewerAgentIds: [REVIEWER_AGENT], operatorAgentIds: [OPERATOR_AGENT] } });
   worker.ctx.config.get = async (companyId) => {
     assert.ok(companyId === COMPANY || companyId === OTHER_COMPANY);
     return config;
@@ -51,7 +53,11 @@ test.before(async () => {
   worker.seed({ issues: [
     { id: ISSUE, companyId: COMPANY, projectId: PROJECT, identifier: 'TEST-15', status: 'in_progress', assigneeAgentId: AUTHOR_AGENT },
     { id: FOREIGN, companyId: OTHER_COMPANY, identifier: 'OTHER-15', status: 'in_progress', assigneeAgentId: AUTHOR_AGENT },
+    { id: NAMED, companyId: COMPANY, identifier: 'TEST-16', status: 'todo', assigneeAgentId: null },
   ] as never });
+  // The database holds the row whether or not the host lets the plugin read the issue.
+  await database.pg.query('ALTER TABLE public.issues ADD COLUMN IF NOT EXISTS title text');
+  await database.pg.query(`INSERT INTO public.issues (id, company_id, identifier, status, title) VALUES ($1,$2,'TEST-16','todo','Hidden title')`, [NAMED, COMPANY]);
   const get = worker.ctx.issues.get.bind(worker.ctx.issues);
   worker.ctx.issues.get = async (issueId, companyId) => {
     reads.push([issueId, companyId]);
@@ -155,4 +161,34 @@ check('operator may link but cannot claim another agent\'s authorship', async ()
   assert.equal(linked.error, undefined, JSON.stringify(linked));
   const claimed = await worker.executeTool('ado_link_create', { ...args, author: true }, run(OPERATOR_AGENT));
   assert.equal(claimed.error, 'role_denied');
+});
+
+check('an issue named by the branch or title is used only when the host lets the plugin read it', async () => {
+  for (const failure of ['hidden', 'forbidden', null] as const) {
+    readFailure = failure; reads.length = 0;
+    const sourceBranch = `alice/test-16-${failure ?? 'open'}`;
+    const result = await worker.executeTool('ado_pr_create', { repository: 'KippiOwl', sourceBranch, title: 'Branch lookup' }, run(BRANCH_AGENT));
+    assert.equal(result.error, undefined, JSON.stringify(result));
+    const data = result.data as { prId: number; linkedIssue: string | null; warning?: string };
+    const pr = fake.prs.get(data.prId)!;
+    const written = `${pr.title}\n${pr.description}`;
+    const linked = (await store.linksForIssue(COMPANY, NAMED)).map((link) => link.externalId);
+    if (failure) {
+      assert.equal(data.linkedIssue, null, failure);
+      assert.equal(data.warning, 'no_issue_link');
+      assert.ok(!JSON.stringify(result).includes(NAMED));
+      assert.ok(!written.includes('TEST-16') && !written.includes(NAMED), 'nothing about the issue reaches Azure DevOps');
+      // Pull request sync looks the branch and the title up again.
+      pr.title = '[TEST-16] Branch lookup';
+      const synced = await worker.executeTool('ado_pr_get', { prId: data.prId, repository: 'KippiOwl' }, run(BRANCH_AGENT));
+      assert.equal(synced.error, undefined, JSON.stringify(synced));
+      assert.deepEqual(await store.linksForIssue(COMPANY, NAMED), []);
+      assert.ok(!(await store.linksForIssue(COMPANY, ISSUE)).some((link) => link.externalId === String(data.prId)), 'no other issue is linked instead');
+    } else {
+      assert.equal(data.linkedIssue, 'TEST-16');
+      assert.ok(written.includes('TEST-16') && written.includes(NAMED));
+      assert.deepEqual(linked, [String(data.prId)]);
+    }
+    assert.ok(reads.length > 0 && reads.every(([id, company]) => id === NAMED && company === COMPANY), 'the host was asked');
+  }
 });
