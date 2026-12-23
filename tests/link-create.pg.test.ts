@@ -114,7 +114,7 @@ check('ALR-168: missing and foreign UUIDs fail before provider calls or writes i
       const calls = fake.calls.length;
       const result = await worker.executeTool(tool, { ...args, issueId, sourceBranch: 'feature/link-create', title: 'Link' }, run());
       assert.equal(result.error, 'issue_not_found');
-      assert.equal(result.content, 'Issue not found in this company');
+      assert.equal(result.content, 'The plugin cannot read this issue. It may be missing, in another company, or private. Private issues cannot be linked, so use an open issue.');
       assert.deepEqual(reads.at(-1), [issueId, COMPANY]);
       assert.equal(fake.calls.length, calls);
       assert.deepEqual(await store.linksForIssue(COMPANY, issueId), []);
@@ -126,6 +126,7 @@ check('ALR-168: input cannot override the runtime company or agent', async () =>
   const calls = fake.calls.length;
   const foreign = await worker.executeTool('ado_link_create', { ...args, companyId: COMPANY }, run(AUTHOR_AGENT, OTHER_COMPANY));
   assert.equal(foreign.error, 'issue_not_found');
+  assert.equal(foreign.content, 'The plugin cannot read this issue. It may be missing, in another company, or private. Private issues cannot be linked, so use an open issue.');
   assert.deepEqual(reads, [[ISSUE, OTHER_COMPANY]]);
   const otherAgent = await worker.executeTool('ado_link_create', { ...args, agentId: AUTHOR_AGENT }, run(REVIEWER_AGENT));
   assert.equal(otherAgent.error, 'not_your_issue');
@@ -140,7 +141,7 @@ check('ALR-168: host-hidden issues and host authorization errors never fall back
     for (const [tool, agentId] of [['ado_link_create', AUTHOR_AGENT], ['ado_pr_create', AUTHOR_AGENT], ['ado_link_create', OPERATOR_AGENT]]) {
       const result = await worker.executeTool(tool, { ...args, sourceBranch: 'feature/alr-15', title: 'Link' }, run(agentId));
       assert.equal(result.error, 'issue_not_found');
-      assert.equal(result.content, 'Issue not found in this company');
+      assert.equal(result.content, 'The plugin cannot read this issue. It may be missing, in another company, or private. Private issues cannot be linked, so use an open issue.');
     }
   }
   assert.deepEqual(reads, Array.from({ length: 6 }, () => [ISSUE, COMPANY]));
