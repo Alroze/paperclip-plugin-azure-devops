@@ -16,6 +16,15 @@ test('readable: a hidden task is false, a failed read throws, while get reports 
   assert.equal(await hostWith({ get: fails }).issues.get(C, T), null);
 });
 
+test('findPipelineEventChild: asks the database for the id only and returns nothing else; a failed lookup throws', async () => {
+  const sql: string[] = [];
+  const query = async (q: string) => { sql.push(q); return [{ id: T, identifier: 'KEY-1', status: 'todo', assignee_agent_id: 'a', title: 'Private title' }]; };
+  assert.deepEqual(await createHost({} as never, { query } as never).issues.findPipelineEventChild(C, 'p', 'o'), { id: T });
+  assert.match(sql[0]!, /^SELECT id FROM public\.issues /);
+  assert.equal(await createHost({} as never, { query: async () => [] } as never).issues.findPipelineEventChild(C, 'p', 'o'), null);
+  await assert.rejects(createHost({} as never, { query: fails } as never).issues.findPipelineEventChild(C, 'p', 'o'), /rpc failed/);
+});
+
 test('readCard: every way the host can answer has its own reason, and a readable card needs no task read', async () => {
   const read = (get: unknown, listInteractions: unknown, id: string | null = 'card') => readCard(hostWith({ get, listInteractions }), C, T, id);
   const open = async () => ({ id: T, status: 'todo' }); const hidden = async () => null; const none = async () => [];
