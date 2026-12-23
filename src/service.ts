@@ -661,7 +661,7 @@ export class Service {
       const row = await this.store.effectOf(companyId, k);
       if (!row) throw new RetryLater('claim was released; retry delivery');
       if (row.outcome === 'created') return false;
-      let child: IssueRef | null;
+      let child: { id: string } | null;
       try { child = await reconcileChild(originId); }
       catch { throw new RetryLater('child lookup failed'); }
       if (child) {
@@ -684,25 +684,29 @@ export class Service {
           throw new RetryLater(`claim ${k} could not be marked create_sent`);
       }
       createMayHaveBeenSent = true;
-      let outcome = 'created';
-      let issue: IssueRef | null;
+      let created: IssueRef | null = null;
+      let childId: string;
       try {
-        issue = await this.host.issues.createChild(companyId, pe.parentIssueId, { title, description, assigneeAgentId, pipelineEventOriginId: originId });
+        created = await this.host.issues.createChild(companyId, pe.parentIssueId, { title, description, assigneeAgentId, pipelineEventOriginId: originId });
+        childId = created.id;
       } catch (e) {
         if (e instanceof ChildCreateNotSent) { createMayHaveBeenSent = false; throw e; }
-        issue = await reconcileChild(originId).catch(() => null);
-        outcome = 'created_reconciled';
-        if (!issue) {
+        const found = await reconcileChild(originId).catch(() => null);
+        if (!found) {
           await this.auditEvent(companyId, defId, runId, result, 'create_unknown', reason).catch(() => {});
           throw new RetryLater('create outcome unknown with no visible child');
         }
+        childId = found.id;
       }
       for (const k of owned) {
-        await this.store.noteEffect(companyId, k, 'created', issue.id, attemptOwner).catch(() => {
+        await this.store.noteEffect(companyId, k, 'created', childId, attemptOwner).catch(() => {
           this.host.log.warn('pipeline event effect note failed', { key: k });
         });
       }
-      await this.auditEvent(companyId, defId, runId, result, outcome, reason, { issueId: issue.id, identifier: issue.identifier ?? '' }).catch(() => this.host.log.warn('pipeline event audit failed', { issueId: issue.id }));
+      // A reconciled child may have been made private since: only what the host lets the plugin read is recorded.
+      const seen = created ?? await this.host.issues.get(companyId, childId);
+      await this.auditEvent(companyId, defId, runId, result, created ? 'created' : 'created_reconciled', reason, seen ? { issueId: seen.id, identifier: seen.identifier ?? '' } : undefined)
+        .catch(() => this.host.log.warn('pipeline event audit failed', { issueId: seen?.id }));
     };
     try {
       if (d.kind === 'alert') {
