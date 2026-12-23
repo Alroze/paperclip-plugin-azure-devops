@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.18.3
+
+- `ado_pipeline_update` accepts `enableYamlCi: true` (ALR-307): adds only a YAML-owned CI trigger, after a person's approval bound to the definition revision, even when combined with disabling or pausing. Pushes on branches whose YAML allows a trigger can start the pipeline, not only main. Existing YAML-owned CI is left unchanged; an existing CI override refuses the entire request. Other definition fields and triggers are preserved, and read-back reports whether Azure DevOps kept the entry (or could not be verified). No filter or batching overrides. See [the tool and REST contract notes](docs/pipeline-update.md).
+
 ## 0.18.2
 - `ado_pipeline_find` with a pipeline id also returns the definition's `repositoryId`, so the deploy repository GUID for `pipelineEvents.deployRepositoryId` can be read through the plugin.
 
