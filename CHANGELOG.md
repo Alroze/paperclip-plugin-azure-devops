@@ -1,7 +1,7 @@
 # Changelog
 
 ## Unreleased
-- Clarify the unreadable-issue error for missing, foreign, or private issues without changing access checks; private issues cannot be linked.
+- Clarify the unreadable-issue error for missing, foreign, or private issues without changing access checks; private issues cannot be linked by issueId.
 
 ## 0.18.2
 - `ado_pipeline_find` with a pipeline id also returns the definition's `repositoryId`, so the deploy repository GUID for `pipelineEvents.deployRepositoryId` can be read through the plugin.
