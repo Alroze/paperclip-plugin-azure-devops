@@ -131,3 +131,15 @@ test('sentinel secrets never reach bundle rows, audit rows or issue comments', a
   const dump = JSON.stringify([await h!.pg.query(`SELECT * FROM ${NS}.release_bundle`), await h!.pg.query(`SELECT * FROM ${NS}.audit`), [...h!.issues.values()].flatMap(i => i.comments), cards]);
   for (const s of Object.values(h!.secrets)) assert.equal(dump.includes(s), false, 'secret value leaked');
 });
+
+test('a release issue that does not resolve is refused by create and get, and no other bundle is returned', async t => {
+  if (skip(t)) return;
+  assert.equal((await create()).error, undefined);
+  const issues = h!.host.issues; const find = issues.findByIdentifier;
+  issues.findByIdentifier = async () => null;
+  try {
+    assert.equal((await create()).error, 'release_not_found');
+    assert.equal((await run('ado_release_bundle_get', { releaseIssue: 'REL-1' }, ctx(PROPOSER))).error, 'not_found');
+  } finally { issues.findByIdentifier = find; }
+  assert.equal((await rows()).length, 1);
+});

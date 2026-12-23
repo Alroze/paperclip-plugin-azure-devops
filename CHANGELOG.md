@@ -2,6 +2,9 @@
 
 ## Unreleased
 - Clarify the unreadable-issue error for missing, foreign, or private issues without changing access checks; private issues cannot be linked by issueId.
+- An issue named by a branch, a pull request title or a `releaseIssue` argument is now read through the host's privacy check. A private or unreadable issue counts as not found: it is not linked, and none of its details are returned or written to Azure DevOps.
+- Private release issues no longer resolve in the release tools: `ado_release_verdict_post` and `ado_release_bundle_create` answer `release_not_found`, `ado_release_bundle_get` answers `not_found` when it looks up by `releaseIssue`, and the environment approval tools report `release_blocked`. Use an open release issue.
+- `ado_environment_approval_post` refuses to approve, as it already did to reject, when its own lookup of the release issue fails.
 
 ## 0.18.3
 

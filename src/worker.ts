@@ -64,9 +64,10 @@ function createHost(ctx: PluginContext, db: Db): Host {
     ...(connections ? { connectionCredential: (companyId: string, connectionId: string) => loadConnectionInfo(connections, companyId, connectionId) } : {}),
     resolveSecret: (companyId, ref, configPath) => ctx.secrets.resolve({ type: 'secret_ref', secretId: ref.secretId, ...(ref.version !== undefined ? { version: ref.version as string | number } : {}) } as never, { companyId, configPath }),
     issues: {
+      // The SQL only finds the id: an agent chooses the key, so the issue itself is read through the host, which hides private issues.
       async findByIdentifier(companyId, key) {
-        const r = await db.query<{ id: string; identifier: string; status: string; assignee_agent_id: string | null; title: string }>(`SELECT id, identifier, status, assignee_agent_id, title FROM public.issues WHERE company_id=$1 AND upper(identifier)=upper($2) LIMIT 1`, [companyId, key]);
-        return r[0] ? { id: r[0].id, identifier: r[0].identifier, status: r[0].status, assigneeAgentId: r[0].assignee_agent_id, title: r[0].title } : null;
+        const r = await db.query<{ id: string }>(`SELECT id FROM public.issues WHERE company_id=$1 AND upper(identifier)=upper($2) LIMIT 1`, [companyId, key]);
+        return r[0] ? this.get(companyId, r[0].id) : null;
       },
       // Parent-scoped: only an issue under the configured notifier parent can satisfy reconciliation; an unrelated same-titled issue cannot.
       async findPipelineEventChild(companyId, parentIssueId, originId) {

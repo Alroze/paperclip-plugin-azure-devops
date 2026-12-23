@@ -274,8 +274,9 @@ export function makeDeployApprovalTools(svc: Service, agentName: (companyId: str
     if (decision === 'reject') {
       const scope = [...e1.missing].find(m => SCOPE_CODES.includes(m.code)) ?? (!e1.facts.environmentName ? { code: 'resource_not_allowed' as const, reason: 'The environment is not proven to be allowlisted' } : null);
       if (scope) return refuse(scope.code, `Not touched: ${scope.reason}`);
-      if (!issue) return refuse('release_blocked', 'The release issue was not found');
     }
+    // The evaluation looks the issue up again, so it can succeed after the lookup above failed.
+    if (!issue) return refuse('release_blocked', 'The release issue was not found');
     const facts1 = e1.facts;
     const summary = { facts: { ...facts1, releaseIssue: undefined }, phase: 'claimed', decision, ...decider };
     const nowI = nowIso();
