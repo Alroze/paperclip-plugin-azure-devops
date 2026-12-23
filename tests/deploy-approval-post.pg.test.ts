@@ -278,3 +278,12 @@ ok('connectionData failure before the claim leaves no ledger row and the call ca
   fake.fail(/connectionData$/, 500, 6); const r = await call(); assert.ok(r.error); assert.equal((await rows()).length, 0); assert.equal(patches().length, 0);
   fake.failures.length = 0; later(); assert.equal((await call()).error, undefined); assert.equal(state(), 'approved');
 });
+ok('a release issue that could not be read at the start refuses approve and reject, even when a later read succeeds', async () => {
+  const issues = h!.host.issues; const find = issues.findByIdentifier;
+  for (const decision of ['approve', 'reject']) {
+    let first = true;
+    issues.findByIdentifier = async (c, key) => { if (first) { first = false; return null; } return find(c, key); };
+    try { await refused('release_blocked', { decision }); } finally { issues.findByIdentifier = find; }
+  }
+  assert.equal((await rows()).length, 0);
+});
