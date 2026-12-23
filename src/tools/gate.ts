@@ -129,11 +129,22 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     const pending = ['awaiting_confirmation', 'escalated', 'approved'];
     if (!pending.includes(row.status)) return false;
     if (!(await host.db.query(`SELECT 1 AS x FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `action:${row.id}:settled`])).length) return false;
-    if (!(await setStatus(run, row.id, 'expired', { from: pending }))) return false;
-    if (row.gate_mode === 'standing_policy') await new StandingStore(host.db).releaseLease(run.companyId, Number(row.args_redacted.pipelineId), row.id);
+    if (!(await setStatus(run, row.id, 'expired', { from: pending, result: { error: 'already_reported' } }))) return false;
+    if (row.gate_mode === 'standing_policy') await new StandingStore(host.db).releaseLease(run.companyId, Number(row.args_redacted.pipelineId), row.id).catch(() => host.log.warn('the lease of an ended action could not be released', { action: row.id }));
     await audit(svc, host, run, row.tool, { actionId: row.id }, 'expired:already_reported', row.issue_id);
-    if (row.issue_id && await svc.store.once(run.companyId, `action:${row.id}:retired`, nowIso())) await host.issues.comment(run.companyId, row.issue_id, `Action \`${row.id}\`: ${REPORTED}`).catch(() => host.log.warn('the notice for an ended action could not be posted', { action: row.id }));
+    await announceRetired(run, row);
     return true;
+  }
+
+  /** The correction for a retired action. The key is taken first so it is posted once, and given back if posting fails, so a later tick posts it. */
+  async function announceRetired(run: RunCtx, row: Pick<ActionRow, 'id' | 'issue_id'>): Promise<void> {
+    const key = `action:${row.id}:retired`;
+    if (!row.issue_id || !(await svc.store.once(run.companyId, key, nowIso()))) return;
+    try { await host.issues.comment(run.companyId, row.issue_id, `Action \`${row.id}\`: ${REPORTED}`); }
+    catch {
+      await svc.store.forget(run.companyId, key);
+      host.log.warn('the notice for an ended action could not be posted; it is tried again', { action: row.id });
+    }
   }
 
   /** After a lost compare-and-set: answer from what the action is now. */
@@ -1166,5 +1177,5 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     finally { await audit(svc, host, run, tool, target, outcome); }
   }
 
-  return { ado_pipeline_run_cancel_apply: pipelineRunCancel, ado_variable_group_update: variableGroupUpdate, ado_pr_policy_queue_apply: policyQueue, ado_environment_check_create: environmentCheckCreate, ado_securefile_pipeline_permission_update: secureFilePermissionUpdate, ado_pipeline_create: pipelineCreate, ado_pipeline_update: pipelineUpdate, ado_repo_create: repoCreate, ado_pr_complete_apply: prComplete, ado_pr_abandon_apply: prAbandon, ado_pipeline_run_create: pipelineRun, ado_pr_approval_get: approvalGet, ado_pr_approval_post: approvalPost, ado_pr_gate_post: gatePost, humanCard, endUnreadable, recoverClaim, retireReported, workProductStep };
+  return { ado_pipeline_run_cancel_apply: pipelineRunCancel, ado_variable_group_update: variableGroupUpdate, ado_pr_policy_queue_apply: policyQueue, ado_environment_check_create: environmentCheckCreate, ado_securefile_pipeline_permission_update: secureFilePermissionUpdate, ado_pipeline_create: pipelineCreate, ado_pipeline_update: pipelineUpdate, ado_repo_create: repoCreate, ado_pr_complete_apply: prComplete, ado_pr_abandon_apply: prAbandon, ado_pipeline_run_create: pipelineRun, ado_pr_approval_get: approvalGet, ado_pr_approval_post: approvalPost, ado_pr_gate_post: gatePost, humanCard, endUnreadable, recoverClaim, retireReported, announceRetired, workProductStep };
 }

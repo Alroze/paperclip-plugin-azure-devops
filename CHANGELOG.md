@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A temporary error that ends an approved action is now reported, with advice to check Azure DevOps before trying again. An unrecorded standing run is reported as having run. The correction for an already reported action is retried until it is posted.
 - A pending action that was already reported on its task never runs after the upgrade: it is ended, with one comment to check Azure DevOps and propose it again. An earlier version could report such an action, also as applied, and still run it later.
 - The interrupted-attempt warning stays on later attempts until one is applied. A background refusal no longer settles an action that another call has since taken.
 - An action a person accepted stays accepted when its apply has to be retried: it no longer waits for an agent approval, and the card is checked again. The background job says it was applied only when it was; an apply that is refused while the action is still pending is reported once as such, and its later success is still announced.

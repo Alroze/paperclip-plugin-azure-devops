@@ -118,6 +118,12 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
     try { await gate.recoverClaim({ agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id }, row); }
     catch (e) { host.log.warn('an interrupted apply could not be settled', { action: row.id, code: 'recovery_failed' }); }
   }
+  // Corrections for retired actions that could not be posted when the action was ended.
+  const unannounced = await host.db.query<Row>(`SELECT id,company_id,issue_id,agent_id FROM ${NS}.action a WHERE status='expired' AND result->>'error'='already_reported' AND issue_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ${NS}.effect e WHERE e.company_id=a.company_id AND e.effect_key='action:' || a.id::text || ':retired') ORDER BY created_at LIMIT 20`);
+  for (const row of unannounced) {
+    try { await gate.announceRetired({ agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id }, row); }
+    catch { host.log.warn('the notice for an ended action could not be posted', { action: row.id }); }
+  }
   // 2. Decided actions: a person resolved the card, or an approver approved (nothing more is needed in approvers mode).
   const rows = await host.db.query<Row>(
     `SELECT id,company_id,issue_id,agent_id,run_id,tool,interaction_id,status,gate_mode,approved_by_agent_id,args_redacted FROM ${NS}.action WHERE expires_at>$1 AND (status IN ('awaiting_confirmation','escalated') OR (status='approved' AND approved_at>$2)) ORDER BY created_at LIMIT 20`, [new Date(host.now()).toISOString(), new Date(host.now() - 24 * 3600_000).toISOString()]);
@@ -143,10 +149,12 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
     if (!out.error && status !== 'applied') continue;
     // Another call took the action after this refusal: its outcome is not this refusal, and a hand-back makes it pending again. The codes excluded report this call's own unrecorded result.
     if (out.error && !/^(outcome|effect|effect_audit)_unrecorded$/.test(out.error) && (status === 'applying' || status === 'applied')) continue;
-    // A transient failure (rate limit, outage) is retried on the next tick; anything else ends the attempt and is reported once.
-    if (out.error && /rate_limited|unavailable|timeout|network|5\d\d/.test(out.error)) continue;
+    // A transient failure (rate limit, outage) is retried on the next tick only while the action is still pending. One that ended it is reported.
+    const pending = ['awaiting_confirmation', 'escalated', 'approved'].includes(status ?? '');
+    const transient = !!out.error && /rate_limited|unavailable|timeout|network|5\d\d/.test(out.error);
+    if (transient && pending) continue;
     // Refused while still pending: nothing ran and a later tick tries again, so it is announced once and stays unsettled.
-    if (out.error && ['awaiting_confirmation', 'escalated', 'approved'].includes(status ?? '')) {
+    if (out.error && pending) {
       await waiting(row, out.error);
       if (await svc.store.once(row.company_id, `action:${row.id}:pending-notice`, new Date(host.now()).toISOString())) await host.issues.comment(row.company_id, row.issue_id, `The approved Azure DevOps action could not be applied yet: ${out.error}. Nothing ran and it stays pending. ${String(out.content ?? '').slice(0, 300)}`).catch(() => {});
       continue;
@@ -154,9 +162,11 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
     const key = `action:${row.id}:settled`;
     if (!(await svc.store.once(row.company_id, key, new Date(host.now()).toISOString()))) continue;
     settled++;
-    const text = out.error === 'outcome_unrecorded'
+    const text = /^(outcome|effect|effect_audit)_unrecorded$/.test(out.error ?? '')
       // The advice stands before the cut: the action ran, so it must not read as a failure to apply.
       ? `The approved Azure DevOps action ran, but its result was not saved. Check Azure DevOps before trying again. ${String(out.content ?? '').slice(0, 300)}`
+      : transient
+      ? `The approved Azure DevOps action failed: ${out.error}. The change may have been made: check Azure DevOps before trying again. ${String(out.content ?? '').slice(0, 300)}`
       : out.error
       ? `The approved Azure DevOps action could not be applied: ${out.error}. ${String(out.content ?? '').slice(0, 300)}`
       : `The approved Azure DevOps action was applied: ${String(out.content ?? '').slice(0, 300)}`;

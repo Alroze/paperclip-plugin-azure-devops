@@ -744,3 +744,54 @@ ok('the interrupted warning ends with an attempt that was applied', async () => 
   const third = data(await run(RUN, a.args, ctx(OPERATOR_AGENT, a.issue.id)));
   assert.doesNotMatch(h!.interactions.get(third.interactionId)!.prompt, /earlier attempt/i);
 });
+
+const failPattern = /may have been made: check Azure DevOps before trying again/i;
+ok('a transient error that ends the action is reported, with advice to check Azure DevOps', async () => {
+  const e = await escalated('ENG-850'); const green = fake.evaluations.get(e.prId)!;
+  fake.evaluations.set(e.prId, [{ status: 'running', configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' } } }]);
+  await settleApprovedActions(svc, run); assert.equal(notices(e, /stays pending/), 1);
+  fake.evaluations.set(e.prId, green); fake.fail(new RegExp(`PATCH .*/pullrequests/${e.prId}$`, 'i'), 503, 100);
+  try { for (let i = 0; i < 3; i++) await settleApprovedActions(svc, run); } finally { fake.failures.length = 0; }
+  assert.equal((await action(e.id)).status, 'failed');
+  assert.equal(notices(e, failPattern), 1, e.issue.comments.join('\n')); assert.equal(applied(e.issue), 0);
+  assert.equal(await effect(`action:${e.id}:settled`), 1);
+});
+
+/** Fails the next n comments the plugin posts. */
+function breakComments(times: number) {
+  const issuesApi = h!.host.issues; const original = issuesApi.comment;
+  issuesApi.comment = async (c, id, body) => { if (times > 0) { times--; throw new Error('injected'); } return original(c, id, body); };
+  return () => { issuesApi.comment = original; };
+}
+for (const via of ['settle', 'apply'] as const) ok(`a correction that could not be posted by ${via} is posted by a later tick, once`, async () => {
+  const e = await stalled(`ENG-86${via === 'settle' ? 0 : 1}`); await reported(e.id);
+  const mend = breakComments(2);
+  try {
+    if (via === 'settle') await settleApprovedActions(svc, run); else assert.equal((await apply(e.id)).error, 'action_expired');
+    assert.equal(retired(e), 0); assert.equal((await action(e.id)).status, 'expired');
+    await settleApprovedActions(svc, run); assert.equal(retired(e), 0);
+  } finally { mend(); }
+  for (let i = 0; i < 3; i++) await settleApprovedActions(svc, run);
+  assert.equal(retired(e), 1, e.issue.comments.join('\n')); assert.equal(merges(e.prId), 0); assert.equal((await action(e.id)).status, 'expired');
+});
+
+ok('a lease that cannot be released neither loses the correction nor stops the tick', async () => {
+  const a = await stalledRun('ENG-862'); await reported(a.id);
+  await h!.pg.execute(`UPDATE ${NS}.action SET gate_mode='standing_policy' WHERE id=$1`, [a.id]);
+  const later = await carded('ENG-863'); decide(later.card, 'accepted');
+  const db = h!.host.db as any; const original = db.execute;
+  db.execute = async (sql: string, p?: unknown[]) => { if (/DELETE FROM .*standing_policy_lease/.test(sql)) throw new Error('injected'); return original.call(db, sql, p); };
+  try { await settleApprovedActions(svc, run); } finally { db.execute = original; }
+  assert.equal(retired(a), 1); assert.equal(merges(later.prId), 1);
+});
+
+for (const [i, [code, status]] of ([['effect_unrecorded', 'applying'], ['effect_audit_unrecorded', 'applied']] as const).entries()) ok(`${code} is reported as a run that happened`, async () => {
+  const c = await carded(`ENG-87${i}`); decide(c.card, 'accepted');
+  const unrecorded: typeof run = async () => {
+    await h!.pg.execute(`UPDATE ${NS}.action SET status=$2 WHERE id=$1`, [c.id, status]);
+    return { error: code, content: 'Pipeline run 7 was queued.' };
+  };
+  await settleApprovedActions(svc, unrecorded);
+  assert.equal(notices(c, /could not be applied/), 0, c.issue.comments.join('\n'));
+  assert.equal(notices(c, /action ran, but its result was not saved\. Check Azure DevOps before trying again\./), 1);
+});
