@@ -25,6 +25,7 @@ import { reconcileStanding } from './standing/engine.ts';
 import { settleAutoComplete } from './autocomplete/engine.ts';
 import { wireOpencodeAgents } from './opencode.ts';
 import { WebhookIngress } from './webhook.ts';
+import { inBackground, withScopeRetry } from './scope-retry.ts';
 import { GitBroker } from './gitbroker.ts';
 import { gitAccessStatus } from './gitaccess.ts';
 import { fileURLToPath } from 'node:url';
@@ -134,7 +135,10 @@ const gitHooks = {
 const plugin = definePlugin({
   multiCompanyConfig: true,
 
-  async setup(ctx: PluginContext) {
+  async setup(hostCtx: PluginContext) {
+    // Jobs and webhook deliveries run outside any host invocation; their host calls retry the host's transient scope refusal (src/scope-retry.ts).
+    const ctx = withScopeRetry(hostCtx);
+    const jobs = { register: (key: string, fn: () => Promise<void>) => ctx.jobs.register(key, () => inBackground(fn)) };
     const db = noArrayParams(ctx.db); // the one guarded db: refuses JS array parameters (see src/pg-array.ts)
     const host = createHost(ctx, db);
     const svc = new Service(host);
@@ -152,7 +156,7 @@ const plugin = definePlugin({
     const connectorServed = registerConnector(ctx as never, svc, runTool);
     if (!connectorServed) ctx.logger.info('this host has no plugin connector support; only the legacy tools are served');
 
-    ctx.jobs.register('inbox-drain', async () => {
+    jobs.register('inbox-drain', async () => {
       await drainInbox(svc, host, 25);
       try {
         for (const companyId of await host.configuredCompanies()) {
@@ -166,7 +170,7 @@ const plugin = definePlugin({
       } catch (e) { ctx.logger.warn('opencode tools wiring failed', { error: String(e).slice(0, 200) }); }
       try { await settleApprovedActions(svc, runTool); } catch (e) { ctx.logger.error('settling approved actions failed', { error: String(e).slice(0, 200) }); }
     });
-    ctx.jobs.register('reconcile', async () => {
+    jobs.register('reconcile', async () => {
       for (const companyId of await host.configuredCompanies()) {
         const cfg = await host.config(companyId);
         if (!cfg) continue;
@@ -175,8 +179,8 @@ const plugin = definePlugin({
       }
     });
     // One company failing never stops another (design F7). Polling needs no lease; queueing and cancelling are guarded by CAS and leases inside the engine.
-    ctx.jobs.register('release-bundle', async () => { await releaseBundleJob(svc); });
-    ctx.jobs.register('housekeeping', async () => { await housekeeping(host); });
+    jobs.register('release-bundle', async () => { await releaseBundleJob(svc); });
+    jobs.register('housekeeping', async () => { await housekeeping(host); });
 
     // ---- data and actions for the UI -------------------------------------------------------------------------------------
     const webhookRecipe = (cfg: Config | null) => {
@@ -535,7 +539,7 @@ const plugin = definePlugin({
     const r = rt;
     if (!r) return;
     try {
-      const outcome = await r.ingress.handle(input);
+      const outcome = await inBackground(() => r.ingress.handle(input));
       if (outcome.result === 'rejected') r.log.warn('webhook rejected', { reason: outcome.reason });
     } catch (e) { r.log.error('webhook handling failed', { error: String(e).slice(0, 200) }); }
   },

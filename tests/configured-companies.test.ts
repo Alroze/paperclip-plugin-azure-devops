@@ -196,24 +196,25 @@ async function workerWithOneScopeRefusal() {
   return { harness, reads };
 }
 
-test('a configured company with one scope refusal is not read in that run, and reconcile runs for it on the next run', async () => {
+// A job runs outside any host invocation, so its config.get is retried after a scope refusal (src/scope-retry.ts): the company is read in the same run.
+test('a configured company with one scope refusal is retried and reconciled in the same run', async () => {
   const { harness, reads } = await workerWithOneScopeRefusal();
   const reconciledA = () => harness.metrics.filter((m) => m.name === 'ado.reconcile.prs' && m.tags?.company === A).length;
 
-  await harness.runJob('reconcile'); // the first read is refused: only the tracker read happens
-  assert.deepEqual(reads, [A]);
-  assert.equal(reconciledA(), 0);
-
-  await harness.runJob('reconcile'); // refused once, still tracked: the company is read and reconciled
+  await harness.runJob('reconcile'); // the tracker read is refused once and retried, then the job's own config read
   assert.deepEqual(reads, [A, A, A]);
   assert.equal(reconciledA(), 1);
+
+  await harness.runJob('reconcile'); // no refusal: the tracker read and the config read
+  assert.deepEqual(reads.length, 5);
+  assert.equal(reconciledA(), 2);
 });
 
-test('a configured company with one scope refusal keeps running inbox-drain on the next run', async () => {
+test('a configured company with one scope refusal still runs inbox-drain for it in the same run', async () => {
   const { harness, reads } = await workerWithOneScopeRefusal();
 
-  await harness.runJob('inbox-drain'); // the first read is refused: only the tracker read happens
-  assert.deepEqual(reads, [A]);
+  await harness.runJob('inbox-drain'); // the refused tracker read is retried, then the job's own config read for the company
+  assert.deepEqual(reads, [A, A, A]);
 
   const before = reads.length;
   await harness.runJob('inbox-drain'); // the tracker read, then the job's own config read for the company
