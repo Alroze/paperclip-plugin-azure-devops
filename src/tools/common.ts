@@ -3,7 +3,7 @@ import { AdoError } from '../ado/client.ts';
 import { toPrSnapshot, type PrSnapshot } from '../ado/model.ts';
 import { isAllowedAdoHost, parseAdoUrl } from '../ado/urls.ts';
 import type { Config, ProjectConfig, Role } from '../config.ts';
-import type { Host, IssueRef } from '../host.ts';
+import type { Host, InteractionState, IssueRef } from '../host.ts';
 import { assertNoSecretShapedKeys, safeResult } from '../sanitize.ts';
 import { ConfigError, ScopeError, Service } from '../service.ts';
 import type { ToolRole } from './catalog.ts';
@@ -11,6 +11,36 @@ import type { ToolRole } from './catalog.ts';
 export interface RunCtx { agentId: string; runId: string; companyId: string; projectId?: string }
 export interface ToolOut { content?: string; data?: unknown; error?: string }
 export class ToolError extends Error { code: string; constructor(code: string, message: string) { super(message); this.code = code; } }
+
+/** Why the card a person answers on could not be read. Fixed texts: nothing from the task, the card or the host error is repeated. */
+export const CARD_PROBLEMS = {
+  task_unreadable: 'The plugin cannot read the task this approval is on (it may be private), so it cannot see the decision. Nothing was applied. Propose the action again from an open task.',
+  task_read_failed: 'The plugin could not check the task this approval is on. Nothing was applied and the approval was not used; try again later.',
+  card_list_failed: 'The plugin could not read the confirmation cards on the task. Nothing was applied and the approval was not used; try again later.',
+  card_list_empty: 'The task is readable but has no confirmation cards. Nothing was applied; propose the action again.',
+  card_not_found: 'The task has confirmation cards, but not the one this action is bound to. Nothing was applied; propose the action again.',
+} as const;
+export type CardProblem = keyof typeof CARD_PROBLEMS;
+export const isCardProblem = (code: string | undefined): code is CardProblem => !!code && Object.hasOwn(CARD_PROBLEMS, code);
+
+/** The bound card, or the reason it cannot be read. The host shows a private task's cards as an empty list, so an empty list is checked against the task. */
+export async function readCard(host: Host, companyId: string, issueId: string | null, interactionId: string | null): Promise<{ card: InteractionState } | { problem: CardProblem }> {
+  if (!issueId || !interactionId) return { problem: 'card_not_found' };
+  const list = await host.issues.interactions(companyId, issueId).catch(() => null);
+  const card = list?.find((i) => i.id === interactionId);
+  if (card) return { card };
+  if (list?.length) return { problem: 'card_not_found' };
+  const readable = await host.issues.readable(companyId, issueId).catch(() => null);
+  if (readable === false) return { problem: 'task_unreadable' };
+  if (!list) return { problem: 'card_list_failed' };
+  return { problem: readable === null ? 'task_read_failed' : 'card_list_empty' };
+}
+
+/** Before a person is asked: the host lets a plugin post a card on a task it cannot read, and the answer would then never be seen. */
+export async function requireReadableTask(host: Host, companyId: string, issueId: string): Promise<void> {
+  const readable = await host.issues.readable(companyId, issueId).catch(() => { throw new ToolError('task_read_failed', 'The plugin could not check that it can read the task, so no person was asked. Try again later.'); });
+  if (!readable) throw new ToolError('task_unreadable', 'The plugin cannot read this task (it may be private), so it could not see a person\'s answer there. No person was asked. Propose the action again from an open task.');
+}
 
 export const MAX_RESULT_BYTES = 64 * 1024;
 const CALLS_PER_RUN = 60;
@@ -49,7 +79,8 @@ export function roleAllowed(cfg: Config, agentId: string, need: ToolRole): boole
 }
 
 /** Shape a handler result for the gateway: stable error codes, no secret-shaped keys, host scanner proof, size capped. */
-export function finish(out: ToolOut): ToolOut {
+export function finish(out: ToolOut | null | undefined): ToolOut {
+  if (!out || (!out.error && out.content == null && out.data == null)) return { error: 'empty_result', content: 'The tool returned no result, so its outcome is unknown. Read the current state before trying again.' };
   if (out.error) {
     // A refused or partly done action still reports what it did (for example the evaluations already requeued): the bounded, sanitized data goes with the code.
     const failed: ToolOut = { error: out.error, content: out.content ? String(out.content).slice(0, 600) : undefined };

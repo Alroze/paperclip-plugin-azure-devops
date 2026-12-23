@@ -86,6 +86,7 @@ test.beforeEach(async () => {
   port.main = { contains: true, behind: 0 }; port.envs = ['kippiowl-staging']; port.defRev = 3; port.envId = 7; port.runs.clear(); port.files.clear(); port.buildOk(500);
   standingHooks.port = () => port;
   issue = addIssue(h, 'ALRAA-3117', { status: 'in_progress', assigneeAgentId: PROPOSER });
+  addIssue(h, 'ALRAA-3112', { id: GRANT_ISSUE, status: 'todo', assigneeAgentId: null });
 });
 
 let n = 0;
@@ -143,6 +144,16 @@ test('activation: the first in-scope proposal posts one human-only card on the g
   assert.deepEqual((await matches()).map((m) => [m.outcome, m.refusal_code]), [['refused', 'activation_requested']]);
   await run140(); // a repeat while pending reuses the card
   assert.equal(activationCards().length, 1, 'no second card for the same configuration');
+});
+
+test('a grant issue the plugin cannot read gets no activation card and no revision; the run takes the ordinary route (ALR-255)', async t => {
+  if (skip(t)) return;
+  h!.issues.get(GRANT_ISSUE)!.isPrivate = true;
+  await run140();
+  assert.equal(activationCards().length, 0); assert.equal((await revisions()).length, 0); assert.equal((await matches()).at(-1)!.refusal_code, 'activation_card_failed');
+  h!.issues.get(GRANT_ISSUE)!.isPrivate = false;
+  await propose({ pipelineId: 140, commit: 'b'.repeat(40) });
+  assert.equal(activationCards().length, 1, 'asked once the issue is readable');
 });
 
 test('an activation accepted by an agent, or by a person who is not listed, never activates', async t => {

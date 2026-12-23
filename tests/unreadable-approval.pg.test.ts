@@ -1,0 +1,217 @@
+// ALR-255: the host hides a private task and its cards from the plugin, but still lets the plugin post a card there. An approval the
+// plugin cannot read must say so, must never be asked for, and must never be spent or ended by a failed read.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { FakeAdo } from './fake-ado.ts';
+import { addIssue, AUTHOR_AGENT, baseConfig, COMPANY, makeHarness, OPERATOR_AGENT, OTHER_COMPANY, REVIEWER_AGENT, type Harness } from './test-host.ts';
+import { Service } from '../src/service.ts';
+import { makeToolRunner, settleApprovedActions } from '../src/tools/index.ts';
+import { finish } from '../src/tools/common.ts';
+import { parseConfig } from '../src/config.ts';
+import { NS } from '../src/namespace.ts';
+
+const CEO = 'a0000000-0000-4000-8000-000000000005';
+const HUMAN = 'gX9MVIvukHQLc5Lz3dvW8go3YSHnrkOE';
+const TOOL = 'ado_pr_complete_apply';
+let fake: FakeAdo; let h: Harness | null; let svc: Service; let run: ReturnType<typeof makeToolRunner>;
+test.before(async () => { fake = await new FakeAdo().start(); h = await makeHarness(fake); if (!h) return; svc = new Service(h.host); run = makeToolRunner(svc, async () => 'Agent'); });
+test.after(async () => { await h?.stop(); await fake.stop(); });
+const ok = (name: string, fn: () => Promise<void>) => test(name, async (t) => {
+  if (!h) return t.skip('embedded Postgres not available');
+  // Each test settles only its own actions.
+  await h.pg.execute(`UPDATE ${NS}.action SET status='expired' WHERE status NOT IN ('applied','rejected','failed')`);
+  h.failReads.task = 0; h.failReads.cards = 0; await fn();
+});
+let n = 0;
+const ctx = (agentId: string, issueId?: string, companyId = COMPANY) => { const c = { agentId, runId: `e1000000-0000-4000-8000-${String(++n).padStart(12, '0')}`, companyId }; if (issueId) h!.checkouts.set(c.runId, issueId); return c; };
+const data = (r: { data?: unknown }) => r.data as Record<string, any>;
+const setMode = (mode: string, over: Record<string, unknown> = {}) => h!.configs.set(COMPANY, parseConfig(baseConfig(fake, { approval: { mode, approverAgentIds: [CEO], verdictFunctions: { qa: [REVIEWER_AGENT] }, requiredVerdictFunctions: ['qa'], approvalTimeoutMinutes: 15, ...over } })));
+const action = async (id: string) => (await h!.pg.query<{ status: string; issue_id: string; interaction_id: string | null }>(`SELECT status,issue_id,interaction_id FROM ${NS}.action WHERE id=$1`, [id]))[0]!;
+const liveActions = async (issueId: string) => (await h!.pg.query(`SELECT id FROM ${NS}.action WHERE issue_id=$1 AND status IN ('proposed','awaiting_approval','awaiting_confirmation','escalated','approved')`, [issueId])).length;
+const effect = async (key: string) => (await h!.pg.query(`SELECT 1 FROM ${NS}.effect WHERE effect_key=$1`, [key])).length;
+const audits = async (id: string) => (await h!.pg.query<{ outcome: string }>(`SELECT outcome FROM ${NS}.audit WHERE target->>'actionId'=$1 ORDER BY at, outcome`, [id])).map((x) => x.outcome);
+const cardsOn = (issueId: string) => [...h!.interactions.values()].filter((i) => i.issueId === issueId);
+const merges = (prId: number) => fake.calls.filter((c) => c.method === 'PATCH' && new RegExp(`/pullrequests/${prId}$`, 'i').test(c.path)).length;
+const decide = (id: string, outcome: string, status = 'resolved') => Object.assign(h!.interactions.get(id)!, { status, outcome, resolvedByUserId: HUMAN });
+
+async function readyPr(key: string) {
+  const issue = addIssue(h!, key);
+  const created = await run('ado_pr_create', { repository: 'widgets', sourceBranch: `alice/${key.toLowerCase()}-x`, title: key, issueId: issue.id }, ctx(AUTHOR_AGENT));
+  assert.equal(created.error, undefined, JSON.stringify(created));
+  const prId = data(created).prId as number;
+  fake.evaluations.set(prId, [{ status: 'approved', configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' } } }]);
+  const rv = await run('ado_pr_review_post', { prId, repository: 'widgets', iteration: 1, vote: 10, summary: 'checked' }, ctx(REVIEWER_AGENT));
+  assert.equal(rv.error, undefined, JSON.stringify(rv));
+  return { issue, prId, pr: fake.prs.get(prId)!, args: { prId, repository: 'widgets', mergeStrategy: 'squash', reason: 'ready' } };
+}
+/** A pull request with a human card already on an open task. */
+async function carded(key: string) {
+  setMode('board');
+  const p = await readyPr(key);
+  const r = await run(TOOL, p.args, ctx(OPERATOR_AGENT));
+  assert.equal(data(r)?.status, 'awaiting_confirmation', JSON.stringify(r));
+  return { ...p, id: data(r).actionId as string, card: data(r).interactionId as string };
+}
+const apply = (id: string, agent = OPERATOR_AGENT, companyId = COMPANY) => run(TOOL, { actionId: id }, ctx(agent, undefined, companyId));
+
+ok('rejected, withdrawn, pending, foreign-company and missing cards never complete the pull request', async () => {
+  const cases: Array<[string, (c: Awaited<ReturnType<typeof carded>>) => void, string | undefined]> = [
+    ['ENG-900', (c) => decide(c.card, 'rejected'), 'action_rejected'],
+    ['ENG-901', (c) => decide(c.card, 'withdrawn', 'cancelled'), 'action_expired'],
+    ['ENG-902', () => {}, undefined],
+    ['ENG-903', (c) => { decide(c.card, 'accepted'); c.issue.companyId = OTHER_COMPANY; }, 'task_unreadable'],
+    ['ENG-904', (c) => { h!.interactions.delete(c.card); }, 'card_list_empty'],
+  ];
+  for (const [key, change, code] of cases) {
+    const c = await carded(key); change(c);
+    const r = await apply(c.id);
+    assert.equal(r.error, code, `${key}: ${JSON.stringify(r)}`);
+    if (!code) assert.match(String(r.content), /waiting for a person/);
+    await settleApprovedActions(svc, run);
+    assert.equal(c.pr.status, 'active', key); assert.equal(merges(c.prId), 0, key);
+  }
+  // The caller's own company is checked too: another company cannot name the action at all.
+  const c = await carded('ENG-905'); decide(c.card, 'accepted');
+  h!.configs.set(OTHER_COMPANY, h!.configs.get(COMPANY)!);
+  assert.equal((await apply(c.id, OPERATOR_AGENT, OTHER_COMPANY)).error, 'action_not_found');
+  h!.configs.delete(OTHER_COMPANY);
+  assert.equal(merges(c.prId), 0);
+});
+
+ok('the error names why the approval cannot be used: unreadable task, failed read, empty list, wrong card, expired', async () => {
+  const c = await carded('ENG-910'); decide(c.card, 'accepted');
+  const secret = 'Private title'; c.issue.title = secret;
+  const seen: string[] = [];
+  const expect = async (code: string, text: RegExp) => { const r = await apply(c.id); assert.equal(r.error, code, JSON.stringify(r)); assert.match(String(r.content), text); assert.doesNotMatch(String(r.content), /gone|private-host-detail|Private title/); assert.equal((await action(c.id)).status, 'awaiting_confirmation', 'nothing is spent'); seen.push(r.error!); };
+  c.issue.isPrivate = true; await expect('task_unreadable', /cannot read the task.*[Pp]ropose .*again from an open task/s); c.issue.isPrivate = false;
+  h!.failReads.cards = 1; await expect('card_list_failed', /could not read the confirmation cards/);
+  const card = h!.interactions.get(c.card)!; h!.interactions.delete(c.card);
+  h!.failReads.task = 1; await expect('task_read_failed', /could not check/);
+  await expect('card_list_empty', /no confirmation cards.*propose the action again/s);
+  h!.interactions.set('other', { ...card, id: 'other' }); await expect('card_not_found', /not the one.*propose the action again/s);
+  h!.interactions.delete('other'); h!.interactions.set(c.card, card);
+  h!.now.t += 25 * 3600_000;
+  const r = await apply(c.id); assert.equal(r.error, 'action_expired');
+  assert.equal(new Set([...seen, 'action_expired']).size, 6, 'every reason has its own code');
+  assert.equal(merges(c.prId), 0);
+});
+
+for (const mode of ['board', 'both']) ok(`${mode} mode: a person is never asked on a task the plugin cannot read; no card and no live action`, async () => {
+  const { args, issue } = await readyPr(`ENG-92${mode === 'board' ? 0 : 1}`);
+  setMode(mode); issue.isPrivate = true;
+  const own = addIssue(h!, `ENG-92${mode === 'board' ? 2 : 3}`, { assigneeAgentId: OPERATOR_AGENT, isPrivate: true });
+  const r = await run(TOOL, args, ctx(OPERATOR_AGENT, own.id));
+  assert.equal(r.error, 'task_unreadable', JSON.stringify(r)); assert.match(String(r.content), /again from an open task/);
+  assert.equal(cardsOn(own.id).length + cardsOn(issue.id).length, 0); assert.equal(await liveActions(own.id), 0);
+  // The same check failing in transit asks nobody either, and does not call the task private.
+  own.isPrivate = false; h!.failReads.task = 99;
+  const t = await run(TOOL, args, ctx(OPERATOR_AGENT, own.id)); h!.failReads.task = 0;
+  assert.equal(t.error, 'task_read_failed', JSON.stringify(t)); assert.equal(cardsOn(own.id).length, 0); assert.equal(await liveActions(own.id), 0);
+});
+
+ok('no eligible approver: the board card is not posted on an unreadable task either', async () => {
+  const { args } = await readyPr('ENG-925'); setMode('approvers', { approverAgentIds: [OPERATOR_AGENT] });
+  const own = addIssue(h!, 'ENG-926', { assigneeAgentId: OPERATOR_AGENT, isPrivate: true });
+  [...h!.issues.values()].find((i) => i.identifier === 'ENG-925')!.isPrivate = true;
+  assert.equal((await run(TOOL, args, ctx(OPERATOR_AGENT, own.id))).error, 'task_unreadable');
+  assert.equal(cardsOn(own.id).length, 0); assert.equal(await liveActions(own.id), 0);
+});
+
+async function agentProposal(key: string, mode = 'approvers') {
+  const p = await readyPr(key); setMode(mode);
+  const own = addIssue(h!, `${key}0`, { assigneeAgentId: OPERATOR_AGENT });
+  p.issue.isPrivate = true; own.isPrivate = mode === 'approvers';
+  const r = await run(TOOL, p.args, ctx(OPERATOR_AGENT, own.id));
+  assert.equal(data(r)?.status, 'awaiting_approval', JSON.stringify(r));
+  return { ...p, own, id: data(r).actionId as string };
+}
+
+ok('agent-approved actions keep working on a private task', async () => {
+  const p = await agentProposal('ENG-930');
+  const head = p.pr.lastMergeSourceCommit!.commitId;
+  assert.equal((await run('ado_pr_approval_post', { actionId: p.id, decision: 'approve', headCommit: head }, ctx(CEO))).error, undefined);
+  assert.equal(await settleApprovedActions(svc, run), 1);
+  assert.equal(p.pr.status, 'completed'); assert.equal((await action(p.id)).status, 'applied'); assert.equal(cardsOn(p.own.id).length, 0);
+});
+
+ok('a late approval on a private task is ended with a safe notice, not escalated to an unreadable card', async () => {
+  const p = await agentProposal('ENG-931'); p.own.title = 'Private title';
+  h!.now.t += 16 * 60_000; h!.failReads.task = 1;
+  await settleApprovedActions(svc, run);
+  assert.equal((await action(p.id)).status, 'awaiting_approval', 'a failed check decides nothing');
+  for (let i = 0; i < 3; i++) await settleApprovedActions(svc, run);
+  assert.equal(cardsOn(p.own.id).length, 0); assert.equal((await action(p.id)).status, 'expired');
+  const notes = p.own.comments.filter((c) => /open task/.test(c)); assert.equal(notes.length, 1); assert.doesNotMatch(notes[0]!, /Private title|escalated/);
+  assert.equal((await apply(p.id)).error, 'action_expired');
+  assert.equal(merges(p.prId), 0);
+});
+
+ok('dual control: an approver cannot hand an action to a person on a task that became private', async () => {
+  const p = await agentProposal('ENG-932', 'both'); p.own.isPrivate = true;
+  const r = await run('ado_pr_approval_post', { actionId: p.id, decision: 'approve', headCommit: p.pr.lastMergeSourceCommit!.commitId }, ctx(CEO));
+  assert.equal(r.error, 'task_unreadable', JSON.stringify(r));
+  assert.equal(cardsOn(p.own.id).length, 0); assert.equal((await action(p.id)).status, 'expired');
+  assert.equal(p.own.comments.filter((c) => /open task/.test(c)).length, 1);
+});
+
+ok('an accepted card on an open task is applied in the background exactly once', async () => {
+  const c = await carded('ENG-940'); decide(c.card, 'accepted');
+  const counts = [await settleApprovedActions(svc, run), await settleApprovedActions(svc, run)];
+  assert.deepEqual(counts, [1, 0]); assert.equal(c.pr.status, 'completed'); assert.equal(merges(c.prId), 1);
+  assert.equal(c.issue.comments.filter((x) => /was applied/.test(x)).length, 1);
+});
+
+for (const kind of ['private', 'cards', 'cards-in-apply', 'task'] as const) ok(`a failed background read (${kind}) spends nothing, is recorded once per reason, and a later read applies once`, async () => {
+  const c = await carded(`ENG-95${['private', 'cards', 'cards-in-apply', 'task'].indexOf(kind)}`); const card = decide(c.card, 'accepted');
+  const reason = { private: 'task_unreadable', cards: 'card_list_failed', 'cards-in-apply': 'card_list_failed', task: 'task_read_failed' }[kind];
+  const original = h!.host.issues.interactions; const legacy = h!.host.issues.interaction;
+  const breakIt = () => {
+    if (kind === 'private') c.issue.isPrivate = true;
+    if (kind === 'cards') h!.failReads.cards = 1;
+    if (kind === 'task') { h!.interactions.delete(c.card); h!.failReads.task = 1; }
+    if (kind === 'cards-in-apply') {
+      // The first read of the tick works and the read inside the apply fails.
+      let k = 0; const second = <T>(f: () => Promise<T>) => { if (++k === 2) throw new Error('private-host-detail'); return f(); };
+      h!.host.issues.interactions = async (a, b) => second(() => original(a, b)); h!.host.issues.interaction = async (a, b, d) => second(() => legacy(a, b, d));
+    }
+  };
+  const mend = () => { c.issue.isPrivate = false; h!.interactions.set(c.card, card); h!.host.issues.interactions = original; h!.host.issues.interaction = legacy; };
+  for (let i = 0; i < 3; i++) {
+    breakIt(); assert.equal(await settleApprovedActions(svc, run), 0); mend();
+    assert.equal(await effect(`action:${c.id}:settled`), 0, 'no settled key'); assert.equal(await effect(`apply:${c.id}`), 0, 'the approval is not consumed');
+    assert.equal((await action(c.id)).status, 'awaiting_confirmation');
+  }
+  assert.deepEqual(await audits(c.id), [`waiting:${reason}`], 'one record per action and reason');
+  assert.equal(h!.logs.filter((l) => l.includes(c.id) && l.includes(reason)).length, 1);
+  assert.ok(!h!.logs.some((l) => l.includes('private-host-detail') && l.includes(c.id)));
+  if (kind === 'private') { h!.failReads.cards = 1; await settleApprovedActions(svc, run); assert.equal((await audits(c.id)).length, 2, 'a new reason is recorded'); }
+  assert.equal(await settleApprovedActions(svc, run), 1); assert.equal(await settleApprovedActions(svc, run), 0);
+  assert.equal(c.pr.status, 'completed'); assert.equal(merges(c.prId), 1); assert.equal(await effect(`action:${c.id}:settled`), 1);
+});
+
+ok('proposing again from an open task replaces an approval whose card cannot be read; the old card can never apply', async () => {
+  const c = await carded('ENG-960'); c.issue.isPrivate = true;
+  const open = addIssue(h!, 'ENG-961', { assigneeAgentId: OPERATOR_AGENT });
+  const privateTask = addIssue(h!, 'ENG-962', { assigneeAgentId: OPERATOR_AGENT, isPrivate: true });
+  assert.equal((await run(TOOL, c.args, ctx(OPERATOR_AGENT, privateTask.id))).error, 'task_unreadable');
+  assert.equal((await action(c.id)).status, 'awaiting_confirmation', 'a refused proposal leaves the old action alone');
+  c.issue.isPrivate = false; h!.failReads.cards = 1;
+  assert.equal(data(await run(TOOL, c.args, ctx(OPERATOR_AGENT, open.id))).actionId, c.id, 'a failed read is not a reason to replace it');
+  assert.equal((await action(c.id)).status, 'awaiting_confirmation'); c.issue.isPrivate = true;
+  const r = await run(TOOL, c.args, ctx(OPERATOR_AGENT, open.id));
+  assert.equal(data(r)?.status, 'awaiting_confirmation', JSON.stringify(r)); assert.notEqual(data(r).actionId, c.id);
+  assert.equal((await action(c.id)).status, 'expired'); assert.equal(cardsOn(open.id).length, 1);
+  c.issue.isPrivate = false; decide(c.card, 'accepted');
+  assert.equal(await settleApprovedActions(svc, run), 0); assert.equal(merges(c.prId), 0);
+  decide(data(r).interactionId, 'accepted');
+  assert.equal(await settleApprovedActions(svc, run), 1); assert.equal(merges(c.prId), 1);
+});
+
+test('a tool step that returns nothing leaves the boundary as a clear error, never null or an empty object', () => {
+  for (const out of [undefined, null, {}, { data: null }]) {
+    const r = finish(out as never);
+    assert.equal(r?.error, 'empty_result'); assert.match(String(r.content), /outcome is unknown/);
+  }
+  assert.deepEqual(finish({ content: 'done' }), { content: 'done' });
+  assert.deepEqual(finish({ data: { a: 1 } }), { data: { a: 1 } });
+});

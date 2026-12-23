@@ -1,6 +1,6 @@
 import type { Service } from '../service.ts';
 import { TOOLS } from './catalog.ts';
-import { audit, checkRunQuota, fail, finish, requireRepo, roleAllowed, ToolError, type RunCtx, type ToolOut } from './common.ts';
+import { audit, checkRunQuota, fail, finish, isCardProblem, readCard, requireRepo, roleAllowed, ToolError, type RunCtx, type ToolOut } from './common.ts';
 import { makeGatedTools, policyQueueAction } from './gate.ts';
 import { makeExploreTools } from './explore.ts';
 import { makeTriggerTools } from './trigger.ts';
@@ -77,6 +77,12 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
   const host = svc.host;
   const gate = makeGatedTools(svc);
   type Row = { id: string; company_id: string; issue_id: string | null; agent_id: string; run_id: string | null; tool: string; interaction_id: string | null; status: string; gate_mode: string; approved_by_agent_id: string | null; args_redacted: Record<string, unknown> };
+  /** A read that failed leaves the action pending. It is recorded once per action and reason, not on every tick. */
+  const waiting = async (row: Row, reason: string): Promise<void> => {
+    if (!(await svc.store.once(row.company_id, `action:${row.id}:waiting:${reason}`, new Date(host.now()).toISOString()))) return;
+    host.log.warn('the approval could not be read; the action stays pending', { action: row.id, reason });
+    await audit(svc, host, { agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id }, row.tool, { actionId: row.id }, `waiting:${reason}`, row.issue_id);
+  };
   // 1. Approvers who did not decide in time: hand the decision to a person (a human-only card) or let the request lapse.
   const late = await host.db.query<Row>(`SELECT id,company_id,issue_id,agent_id,run_id,tool,interaction_id,status,gate_mode,approved_by_agent_id,args_redacted FROM ${NS}.action WHERE status='awaiting_approval' AND approval_deadline_at<$1 AND expires_at>$1 ORDER BY created_at LIMIT 20`, [new Date(host.now()).toISOString()]);
   for (const row of late) {
@@ -100,7 +106,11 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
       const card = await gate.humanCard(row.company_id, row.issue_id, row.id, row.tool === 'ado_pr_policy_queue_apply' ? `Decide: ${policyQueueAction(row.args_redacted)}? (no approver decided in time)` : row.tool === 'ado_pipeline_run_create' ? `Run pipeline ${String(row.args_redacted.pipelineId ?? '')} on ${String(row.args_redacted.branch ?? '')}? (no approver decided in time)` : `Approve ${String(row.args_redacted.repository ?? '')} !${String(row.args_redacted.prId ?? '')}? (no approver decided in time)`, 'The approvers did not decide in time, so the decision comes to the board. Check the details on this issue before approving.', 'Escalated to the board.');
       const r = await host.db.execute(`UPDATE ${NS}.action SET status='escalated', escalated_at=$3::timestamptz, interaction_id=$4::uuid WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`, [row.company_id, row.id, new Date(host.now()).toISOString(), card]);
       if (r.rowCount) await host.issues.comment(row.company_id, row.issue_id, 'No approver decided in time. The decision was escalated to the board on this issue.').catch(() => {});
-    } catch (e) { host.log.warn('escalation failed', { action: row.id, error: String((e as Error)?.message ?? e).slice(0, 200) }); }
+    } catch (e) {
+      if (e instanceof ToolError && e.code === 'task_unreadable' && row.issue_id) { await gate.endUnreadable({ agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id }, row.tool, row.id, row.issue_id); continue; }
+      if (e instanceof ToolError && isCardProblem(e.code)) { await waiting(row, e.code); continue; }
+      host.log.warn('escalation failed', { action: row.id, error: String((e as Error)?.message ?? e).slice(0, 200) });
+    }
   }
   // 2. Decided actions: a person resolved the card, or an approver approved (nothing more is needed in approvers mode).
   const rows = await host.db.query<Row>(
@@ -112,13 +122,15 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
     // A standing action (ALRAA-3117) was approved by its revision, not by a card: the engine checks it again before it queues anything.
     const standing = row.gate_mode === 'standing_policy' && row.status === 'approved';
     if (!agentOnly && !standing) {
-      if (!row.interaction_id) continue;
-      const inter = await host.issues.interaction(row.company_id, row.issue_id, row.interaction_id).catch(() => null);
+      const read = await readCard(host, row.company_id, row.issue_id, row.interaction_id);
+      if ('problem' in read) { await waiting(row, read.problem); continue; }
       // Only resolved cards are worth a call; a pending card costs nothing here.
-      if (!inter || (inter.status === 'pending' && !inter.outcome)) continue;
+      if (read.card.status === 'pending' && !read.card.outcome) continue;
     }
     // A fresh run id per attempt: the proposer's own run may be long over and its call quota used up.
     const out = await run(row.tool, { actionId: row.id }, { agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id });
+    // The card is read again inside the apply. Nothing was decided there, so the action stays pending and unsettled.
+    if (isCardProblem(out.error)) { await waiting(row, out.error); continue; }
     // A transient failure (rate limit, outage) is retried on the next tick; anything else ends the attempt and is reported once.
     if (out.error && /rate_limited|unavailable|timeout|network|5\d\d/.test(out.error)) continue;
     const key = `action:${row.id}:settled`;

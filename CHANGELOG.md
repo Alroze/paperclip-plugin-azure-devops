@@ -1,7 +1,11 @@
 # Changelog
 
 ## Unreleased
+
 - Clarify the unreadable-issue error for missing, foreign, or private issues without changing access checks; private issues cannot be linked by issueId.
+- Approvals on a task the plugin cannot read (ALR-255). The host hides a private task and its cards from the plugin but still accepts a new card there, so an accepted card could look "gone". A person is now asked only on a task the plugin can read; otherwise the proposal is refused with `task_unreadable` and creates no card and no action. Decisions by approver agents on private tasks work as before. An agent approval that times out, or needs a second decision by a person, on an unreadable task is ended with a comment to propose it again from an open task.
+- `confirmation_missing` is replaced by `task_unreadable`, `task_read_failed`, `card_list_failed`, `card_list_empty` and `card_not_found`. The background apply keeps such an action pending until it expires and records each reason once per action. Proposing the same action again replaces one whose card can never be read.
+- A tool step that returns nothing is reported as `empty_result`.
 
 ## 0.18.3
 

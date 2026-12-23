@@ -11,7 +11,7 @@ import { AUTOCOMPLETE_FIXED, VARIABLE_NAME, autoCompleteOf, stagingLightGateOf, 
 import { NS } from '../namespace.ts';
 import { neutralize } from '../sanitize.ts';
 import type { Service } from '../service.ts';
-import { audit, identityId, requireRepo, roleAllowed, toRef, ToolError, workProductStep, type RunCtx, type ToolOut } from './common.ts';
+import { audit, CARD_PROBLEMS, identityId, readCard, requireReadableTask, requireRepo, roleAllowed, toRef, ToolError, workProductStep, type RunCtx, type ToolOut } from './common.ts';
 import { evaluateApproval, type ApprovalFacts } from './approval.ts';
 import { prView } from './read.ts';
 import { armAutoComplete } from '../autocomplete/engine.ts';
@@ -95,7 +95,17 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
   }
 
   async function humanCard(companyId: string, issueId: string, actionId: string, prompt: string, details: string, why: string): Promise<string> {
+    await requireReadableTask(host, companyId, issueId);
     return (await host.issues.requestConfirmation(companyId, issueId, { prompt, detailsMarkdown: `${why}\n\n${details}`, acceptLabel: 'Approve', rejectLabel: 'Reject', idempotencyKey: `ado:human:${actionId}`.slice(0, 250) })).id;
+  }
+
+  /** An agent approval that now needs a person, on a task the plugin cannot read: end it and say how to go on. The host still accepts the comment. */
+  async function endUnreadable(run: RunCtx, tool: string, actionId: string, issueId: string): Promise<void> {
+    const r = await host.db.execute(`UPDATE ${NS}.action SET status='expired' WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`, [run.companyId, actionId]);
+    if (!r.rowCount) return;
+    await audit(svc, host, run, tool, { actionId }, 'expired:task_unreadable', issueId);
+    await host.issues.comment(run.companyId, issueId, `Action \`${actionId}\` needs a decision by a person, but the plugin cannot read this task and would not see the answer. The action was ended and nothing was applied. Propose it again from an open task.`)
+      .catch(() => host.log.warn('the notice for an ended action could not be posted', { action: actionId }));
   }
 
   /** A run that was started is spent: asking again is a new attempt with its own approval. */
@@ -154,7 +164,8 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       const queue = row.tool === 'ado_pr_policy_queue_apply' ? policyQueueAction(row.args_redacted) : null;
       const prompt = row.tool === 'ado_pipeline_run_create' ? `Confirm: run pipeline ${String(row.args_redacted.pipelineId ?? '')} on ${String(row.args_redacted.branch ?? '')}` : queue ? `Confirm: ${queue}` : `Confirm: ${String(row.args_redacted.repository ?? '')} !${String(row.args_redacted.prId ?? '')}`;
       const details = row.tool === 'ado_pipeline_run_create' ? 'An approver agent already approved. Confirm to run it.' : queue ? `An approver agent already approved the facts. Confirm to ${queue}.` : 'An approver agent already approved the facts. Confirm to merge.';
-      interactionId = await humanCard(run.companyId, issueId, actionId, prompt, details, `Approved by ${await agentName(run.companyId, run.agentId)}.`);
+      try { interactionId = await humanCard(run.companyId, issueId, actionId, prompt, details, `Approved by ${await agentName(run.companyId, run.agentId)}.`); }
+      catch (e) { if (e instanceof ToolError && e.code === 'task_unreadable') await endUnreadable(run, row.tool, actionId, issueId); throw e; }
     }
     const r = await host.db.execute(`UPDATE ${NS}.action SET status=$3, approved_by_agent_id=$4, approved_commit=$5, approved_at=$6::timestamptz, interaction_id=COALESCE($7::uuid,interaction_id), precondition_snapshot=$8::jsonb WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`,
       [run.companyId, actionId, both ? 'awaiting_confirmation' : 'approved', run.agentId, commitNow || null, nowIso(), interactionId, JSON.stringify(facts ?? {})]);
@@ -234,7 +245,10 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       // On equal timestamps an applied row sorts last, so it never masks a pending attempt created in the same instant.
       const latest = (await host.db.query<ActionRow & { created_at: Date }>(`SELECT ${ACTION_COLS},created_at FROM ${NS}.action WHERE company_id=$1 AND tool=$2 AND args_hash=$3 ORDER BY created_at DESC, (status='applied') ASC LIMIT 1`, [run.companyId, tool, d.hash]))[0];
       const live = latest && new Date(latest.expires_at).getTime() > host.now();
-      if (latest && live && ['proposed', 'awaiting_confirmation', 'awaiting_approval', 'escalated', 'approved'].includes(latest.status)) {
+      // A card that can never be read must not block a new proposal: it is replaced below. A read that merely failed proves nothing, so the action stays.
+      const card = latest && live && ['awaiting_confirmation', 'escalated'].includes(latest.status) ? await readCard(host, run.companyId, latest.issue_id, latest.interaction_id) : null;
+      const replaced = card && 'problem' in card && !['task_read_failed', 'card_list_failed'].includes(card.problem);
+      if (latest && live && !replaced && ['proposed', 'awaiting_confirmation', 'awaiting_approval', 'escalated', 'approved'].includes(latest.status)) {
         return { content: `Already ${latest.status.replace('_', ' ')}.`, data: { actionId: latest.id, status: latest.status, interactionId: latest.interaction_id } };
       }
       if (latest && live && latest.status === 'applied' && !SPENT_WHEN_APPLIED.has(tool)) {
@@ -251,10 +265,17 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       const facts = mode !== 'board' && plan.facts ? await plan.facts() : null;
       const eligible = facts ? facts.eligibleApprovers : cfg.approval.approverAgentIds.filter((x) => lc(x) !== lc(run.agentId));
       if (facts && !facts.ready) throw new ToolError('not_ready', `Not ready for approval: ${facts.missing.join('; ')}.`);
+      const boardDecides = mode !== 'board' && cfg.approval.boardWhenNoApprover && eligible.length === 0;
+      // Agents may decide on a private task; a person may not be asked on one.
+      if (mode !== 'approvers' || boardDecides) await requireReadableTask(host, run.companyId, d.issueId);
+      if (replaced) {
+        const r = await host.db.execute(`UPDATE ${NS}.action SET status='expired' WHERE company_id=$1 AND id=$2 AND status IN ('awaiting_confirmation','escalated')`, [run.companyId, latest!.id]);
+        if (!r.rowCount) throw new ToolError('wrong_state', 'The earlier request for this action changed while you were proposing; try again');
+      }
       // Ledger row first: a card or task can never exist without the row that gives it meaning.
       await host.db.execute(`INSERT INTO ${NS}.action (id,company_id,issue_id,agent_id,run_id,tool,args_hash,args_redacted,risk_class,status,created_at,expires_at,idempotency_key,gate_mode) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,'G','proposed',$9,$10,$11,$12)`,
         [id, run.companyId, d.issueId, run.agentId, run.runId, tool, d.hash, JSON.stringify(d.args), nowIso(), new Date(host.now() + TTL_MS).toISOString(), key, mode]);
-      if (mode !== 'board' && cfg.approval.boardWhenNoApprover && eligible.length === 0) {
+      if (boardDecides) {
         // Nobody independent can approve (for example the approver is the author): the board decides, on the issue, and the plugin applies it.
         let card: string;
         try { card = await humanCard(run.companyId, d.issueId, id, d.prompt, d.details, 'No approver agent may decide this pull request (each one authored it, proposed it or gave a verdict), so the decision comes to the board. ' + (facts ? 'The plugin has verified the QA and Security verdicts, the build policy and the staging gate on this exact commit. Approving here merges it.' : 'Approving here runs it.')); } catch (e) { await setStatus(run, id, 'failed', { result: { error: 'confirmation_failed' } }); throw e; }
@@ -288,8 +309,9 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (needsAgent) return { content: 'Still waiting for an approver. They decide with ado_pr_approval_post; the plugin applies the action once approved.', data: { actionId: row.id, status: row.status } };
     const needsHuman = row.gate_mode === 'board' || row.gate_mode === 'both' || row.status === 'escalated';
     if (needsHuman) {
-      const inter = row.interaction_id && row.issue_id ? await host.issues.interaction(run.companyId, row.issue_id, row.interaction_id) : null;
-      if (!inter) throw new ToolError('confirmation_missing', 'The confirmation card is gone; propose the action again');
+      const read = await readCard(host, run.companyId, row.issue_id, row.interaction_id);
+      if ('problem' in read) throw new ToolError(read.problem, CARD_PROBLEMS[read.problem]);
+      const inter = read.card;
       if (inter.outcome === 'rejected') { await setStatus(run, row.id, 'rejected'); throw new ToolError('action_rejected', 'A person rejected this action'); }
       if (inter.outcome !== 'accepted') {
         if (inter.status !== 'pending' && inter.outcome) { await setStatus(run, row.id, 'expired'); throw new ToolError('action_expired', `The confirmation ended (${inter.outcome}); propose the action again`); }
@@ -1025,5 +1047,5 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     finally { await audit(svc, host, run, tool, target, outcome); }
   }
 
-  return { ado_pipeline_run_cancel_apply: pipelineRunCancel, ado_variable_group_update: variableGroupUpdate, ado_pr_policy_queue_apply: policyQueue, ado_environment_check_create: environmentCheckCreate, ado_securefile_pipeline_permission_update: secureFilePermissionUpdate, ado_pipeline_create: pipelineCreate, ado_pipeline_update: pipelineUpdate, ado_repo_create: repoCreate, ado_pr_complete_apply: prComplete, ado_pr_abandon_apply: prAbandon, ado_pipeline_run_create: pipelineRun, ado_pr_approval_get: approvalGet, ado_pr_approval_post: approvalPost, ado_pr_gate_post: gatePost, humanCard, workProductStep };
+  return { ado_pipeline_run_cancel_apply: pipelineRunCancel, ado_variable_group_update: variableGroupUpdate, ado_pr_policy_queue_apply: policyQueue, ado_environment_check_create: environmentCheckCreate, ado_securefile_pipeline_permission_update: secureFilePermissionUpdate, ado_pipeline_create: pipelineCreate, ado_pipeline_update: pipelineUpdate, ado_repo_create: repoCreate, ado_pr_complete_apply: prComplete, ado_pr_abandon_apply: prAbandon, ado_pipeline_run_create: pipelineRun, ado_pr_approval_get: approvalGet, ado_pr_approval_post: approvalPost, ado_pr_gate_post: gatePost, humanCard, endUnreadable, workProductStep };
 }

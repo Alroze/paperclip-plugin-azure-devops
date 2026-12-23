@@ -6,7 +6,7 @@ import { parseAdoUrl } from './ado/urls.ts';
 import { detectOrg, parseOrgInput } from './orgdetect.ts';
 import { probeGitAuth, probePush } from './spike.ts';
 import { parseConfig, validateConfig, type Config } from './config.ts';
-import { ChildCreateNotSent, type Db, type Host } from './host.ts';
+import { ChildCreateNotSent, type Db, type Host, type InteractionState } from './host.ts';
 
 const REVIEW_REQUEST_ORIGIN = 'plugin:mzaferyahsi.azure-devops:staging-review';
 const PIPELINE_EVENT_ORIGIN = 'plugin:mzaferyahsi.azure-devops:pipeline-event';
@@ -43,10 +43,13 @@ const requireBoard = (a: Actor | null | undefined, what: string): string => { if
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const requireCompany = (v: unknown): string => { if (typeof v !== 'string' || !UUID.test(v)) throw new BadRequest('companyId is required'); return v; };
 
-function createHost(ctx: PluginContext, db: Db): Host {
+export function createHost(ctx: PluginContext, db: Db): Host {
   const toRef = (i: { id: string; identifier?: string | null; status: string; assigneeAgentId?: string | null; title?: string; description?: string | null; parentId?: string | null }) =>
     ({ id: i.id, identifier: i.identifier ?? '', status: i.status, assigneeAgentId: i.assigneeAgentId ?? null, title: i.title, description: i.description ?? undefined, parentId: i.parentId });
   const connections = (ctx as never as { connections?: ConnectionsApi }).connections;
+  const interactions = async (companyId: string, issueId: string): Promise<InteractionState[]> =>
+    ((await ctx.issues.listInteractions(issueId, companyId)) as unknown as Array<{ id: string; status: string; result?: { outcome?: string } | null; resolvedByUserId?: string | null; resolvedByAgentId?: string | null }>)
+      .map((i) => ({ id: i.id, status: i.status, outcome: i.result?.outcome ?? null, resolvedByUserId: i.resolvedByUserId ?? null, resolvedByAgentId: i.resolvedByAgentId ?? null }));
   return {
     db, now: () => Date.now(), uuid: () => randomUUID(),
     log: { info: (m, x) => ctx.logger.info(m, x), warn: (m, x) => ctx.logger.warn(m, x), error: (m, x) => ctx.logger.error(m, x) },
@@ -80,6 +83,7 @@ function createHost(ctx: PluginContext, db: Db): Host {
       },
       // A private or unreadable issue is reported as missing: the plugin must not fail a whole sync because one issue is off limits.
       async get(companyId, issueId) { try { const i = await ctx.issues.get(issueId, companyId); return i ? toRef(i as never) : null; } catch { return null; } },
+      async readable(companyId, issueId) { return !!(await ctx.issues.get(issueId, companyId)); },
       async blockers(companyId, issueId) { const r = await ctx.issues.relations.get(issueId, companyId); return r.blockedBy.map((b) => ({ id: b.id, identifier: b.identifier ?? '', status: b.status })); },
       async checkedOutBy(companyId, agentId, runId) {
         try {
@@ -109,11 +113,8 @@ function createHost(ctx: PluginContext, db: Db): Host {
           });
         return toRef(r as never);
       },
-      async interaction(companyId, issueId, interactionId) {
-        const list = await ctx.issues.listInteractions(issueId, companyId);
-        const i = list.find((x) => x.id === interactionId) as ({ status: string; result?: { outcome?: string } | null; resolvedByUserId?: string | null; resolvedByAgentId?: string | null; id: string } | undefined);
-        return i ? { id: i.id, status: i.status, outcome: i.result?.outcome ?? null, resolvedByUserId: i.resolvedByUserId ?? null, resolvedByAgentId: i.resolvedByAgentId ?? null } : null;
-      },
+      async interaction(companyId, issueId, interactionId) { return (await interactions(companyId, issueId)).find((i) => i.id === interactionId) ?? null; },
+      interactions,
     },
     metric: (name, value, tags) => { ctx.metrics.write(name, value, tags).catch(() => {}); },
   };

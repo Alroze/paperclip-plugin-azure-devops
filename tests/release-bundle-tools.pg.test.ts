@@ -39,6 +39,12 @@ test('create: human-only card with live facts, one row awaiting, audited; a repe
   assert.ok((await h!.pg.query(`SELECT 1 FROM ${NS}.audit WHERE action='bundle_proposed'`)).length === 1);
   const again = await create(); assert.equal(again.error, undefined); assert.equal(cards.length, 1, 'no second card'); assert.equal((await rows()).length, 1);
 });
+test('create on a task the plugin cannot read asks nobody and opens no bundle (ALR-255)', async t => {
+  if (skip(t)) return;
+  issue.isPrivate = true;
+  assert.equal((await create()).error, 'task_unreadable'); assert.equal(cards.length, 0); assert.equal((await rows()).length, 0);
+  issue.isPrivate = false; assert.equal((await create()).error, undefined); assert.equal((await rows()).length, 1);
+});
 test('create refusals: off, role, issue, commit shape, not in main, not tip without a PR, too old, rollback, completed commit, other open bundle', async t => {
   if (skip(t)) return;
   const code = async (r: Promise<{ error?: string }>) => (await r).error;

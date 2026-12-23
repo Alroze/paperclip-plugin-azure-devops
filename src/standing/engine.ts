@@ -197,6 +197,8 @@ async function activeRevision(svc: Service, host: Host, run: RunCtx, cfg: Config
     `- Grant ${neutralize(scope.grantRef)} on issue ${scope.grantIssueId}. Scope hash ${hash.slice(0, 12)}.`, '',
     'If you accept, matching runs are queued without an approver card until the window ends or the policy is switched off. If you reject, nothing changes and each run still needs an approver.',
   ].join('\n');
+  // The host would accept a card on a grant issue the plugin cannot read, and its answer would never be seen.
+  if (!(await host.issues.readable(run.companyId, sa.grantIssueId).catch(() => false))) return { refusal: 'activation_card_failed', revision: next };
   const card = await host.issues.requestConfirmation(run.companyId, sa.grantIssueId, {
     prompt: `Activate standing approval ${neutralize(scope.policyId)}? Only a listed person can accept.`, detailsMarkdown: details, acceptLabel: 'Activate', rejectLabel: 'Reject',
     idempotencyKey: `standing:${scope.policyId}:${hash}:${gen}:${next}`.slice(0, 250), humanOnly: true,
