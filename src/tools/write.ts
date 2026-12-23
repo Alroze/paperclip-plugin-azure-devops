@@ -25,7 +25,7 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
     if (issueId) {
       if (!UUID.test(issueId)) throw new ToolError('bad_request', 'issueId must be a UUID');
       const i = await host.issues.get(run.companyId, issueId);
-      if (!i) throw new ToolError('issue_not_found', 'Issue not found in this company');
+      if (!i) throw new ToolError('issue_not_found', 'The plugin cannot read this issue. It may be missing, in another company, or private. Private issues cannot be linked by issueId, so use an open issue.');
       return i;
     }
     const mine = await svc.issueForRun(run.companyId, run.agentId, undefined, run.runId);

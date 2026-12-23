@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- Clarify the unreadable-issue error for missing, foreign, or private issues without changing access checks; private issues cannot be linked by issueId.
+
 ## 0.18.3
 
 - `ado_pipeline_update` accepts `enableYamlCi: true` (ALR-307): adds only a YAML-owned CI trigger, after a person's approval bound to the definition revision, even when combined with disabling or pausing. Pushes on branches whose YAML allows a trigger can start the pipeline, not only main. Existing YAML-owned CI is left unchanged; an existing CI override refuses the entire request. Other definition fields and triggers are preserved, and read-back reports whether Azure DevOps kept the entry (or could not be verified). No filter or batching overrides. See [the tool and REST contract notes](docs/pipeline-update.md).
