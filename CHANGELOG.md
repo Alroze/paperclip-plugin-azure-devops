@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A standing run that is interrupted after its claim is reported once as possibly started. A posted correction is recorded on the action, so it is not posted again after housekeeping, and ones that cannot be posted no longer hold back newer ones.
 - A temporary error that ends an approved action is now reported, with advice to check Azure DevOps before trying again. An unrecorded standing run is reported as having run. The correction for an already reported action is retried until it is posted.
 - A pending action that was already reported on its task never runs after the upgrade: it is ended, with one comment to check Azure DevOps and propose it again. An earlier version could report such an action, also as applied, and still run it later.
 - The interrupted-attempt warning stays on later attempts until one is applied. A background refusal no longer settles an action that another call has since taken.

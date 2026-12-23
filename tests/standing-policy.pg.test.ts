@@ -919,3 +919,45 @@ test('a stop between the applied match row and the closing of the action: the re
   assert.equal((again.data as { runId?: unknown }).runId, (first.data as { runId?: unknown }).runId, 'against the run that was recorded');
   assert.equal((await actions())[0]!.status, 'applying', 'the replay closes nothing');
 });
+
+const interrupted = () => issue.comments.filter((c) => /may have started.*check Azure DevOps before trying again/is.test(c)).length;
+const failedNotices = () => issue.comments.filter((c) => /could not be applied|failed:/i.test(c)).length;
+/** Fails one statement once; `land` runs it first, so the write lands and only its reply is lost. */
+function failOnce(match: (sql: string, p?: unknown[]) => boolean, land = false) {
+  const real = h!.host.db.execute; let armed = true;
+  h!.host.db.execute = async (sql: string, p?: unknown[]) => { if (armed && match(sql, p)) { armed = false; if (land) await real(sql, p); throw new Error('injected'); } return real(sql, p); };
+  return () => { h!.host.db.execute = real; };
+}
+const uncertainInsert = (sql: string, p?: unknown[]) => /INSERT INTO .*standing_policy_match/.test(sql) && p?.[12] === 'uncertain';
+const claimWrite = (sql: string) => /UPDATE .*\.action SET status='applying'/.test(sql);
+
+for (const [name, match, land, sent] of [['after the queue call', uncertainInsert, false, 1], ['on the claim reply', claimWrite, true, 0]] as const) test(`a standing apply interrupted ${name} is reported once as possibly started`, async t => {
+  if (skip(t)) return;
+  await activate(); await run140();
+  if (sent) fake.fail(/POST .*\/pipelines\/140\/runs$/, 503, 100);
+  const mend = failOnce(match, land);
+  try { for (let i = 0; i < 3; i++) await settle(); } finally { mend(); }
+  assert.equal(queued(), sent); assert.equal((await actions())[0]!.status, 'applying');
+  assert.equal(interrupted(), 1, issue.comments.join('\n')); assert.equal(failedNotices(), 0);
+});
+
+test('a standing apply that fails before its claim while another call is applying posts nothing', async t => {
+  if (skip(t)) return;
+  await activate(); await run140();
+  const id = (await actions())[0]!.id;
+  const realQuery = h!.host.db.query; const realExecute = h!.host.db.execute;
+  let release!: () => void; const blocked = new Promise<void>((r) => { release = r; });
+  let claimed = false; let other: Promise<ToolOut> | undefined; let armed = true;
+  h!.host.db.execute = async (sql: string, p?: unknown[]) => { const out = await realExecute(sql, p); if (claimWrite(sql) && !claimed) { claimed = true; await blocked; } return out; };
+  // The job's own apply is stopped at its approval read: the other call claims the action first, then the job's read fails.
+  h!.host.db.query = (async (sql: string, p?: unknown[]) => {
+    if (armed && /standing_policy_match .*outcome='approved'/.test(sql)) { armed = false; other = applyStandingAction(svc, h!.host, ctx(PROPOSER), id); await waitFor(() => claimed); throw new Error('injected'); }
+    return realQuery(sql, p);
+  }) as typeof realQuery;
+  try {
+    await settle();
+    assert.equal(issue.comments.filter((c) => /could not be applied|may have started/i.test(c)).length, 0, issue.comments.join('\n'));
+    release(); assert.equal((await other!).error, undefined);
+  } finally { release(); h!.host.db.query = realQuery; h!.host.db.execute = realExecute; }
+  assert.equal(queued(), 1); assert.equal((await actions())[0]!.status, 'applied');
+});

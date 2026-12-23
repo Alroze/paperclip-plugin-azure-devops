@@ -6,6 +6,7 @@ import { FakeAdo } from './fake-ado.ts';
 import { addIssue, AUTHOR_AGENT, baseConfig, COMPANY, makeHarness, OPERATOR_AGENT, OTHER_COMPANY, REVIEWER_AGENT, type Harness } from './test-host.ts';
 import { Service } from '../src/service.ts';
 import { makeToolRunner, settleApprovedActions } from '../src/tools/index.ts';
+import { housekeeping } from '../src/reconcile.ts';
 import { finish } from '../src/tools/common.ts';
 import { makeGatedTools } from '../src/tools/gate.ts';
 import { parseConfig } from '../src/config.ts';
@@ -794,4 +795,27 @@ for (const [i, [code, status]] of ([['effect_unrecorded', 'applying'], ['effect_
   await settleApprovedActions(svc, unrecorded);
   assert.equal(notices(c, /could not be applied/), 0, c.issue.comments.join('\n'));
   assert.equal(notices(c, /action ran, but its result was not saved\. Check Azure DevOps before trying again\./), 1);
+});
+
+ok('a posted correction is not posted again after housekeeping removed the old keys', async () => {
+  const e = await stalled('ENG-880'); await reported(e.id); const t0 = h!.now.t;
+  await settleApprovedActions(svc, run); assert.equal(retired(e), 1);
+  h!.now.t += 181 * 86400_000;
+  try { await housekeeping(h!.host); await settleApprovedActions(svc, run); } finally { h!.now.t = t0; }
+  assert.equal(retired(e), 1, e.issue.comments.join('\n'));
+});
+
+ok('corrections that can never be posted do not block newer ones', async () => {
+  const e = await stalled('ENG-881'); await reported(e.id);
+  const broken = addIssue(h!, 'ENG-882');
+  // Twenty older retired actions whose comment always fails.
+  await h!.pg.execute(`INSERT INTO ${NS}.action (id,company_id,issue_id,agent_id,run_id,tool,args_hash,args_redacted,risk_class,status,created_at,expires_at,idempotency_key,gate_mode,result)
+    SELECT gen_random_uuid(),company_id,$2,agent_id,run_id,tool,args_hash,args_redacted,risk_class,'expired',created_at - interval '1 day',expires_at,idempotency_key || ':broken' || g,gate_mode,'{"error":"already_reported"}'::jsonb
+    FROM ${NS}.action, generate_series(1,20) g WHERE id=$1`, [e.id, broken.id]);
+  const issuesApi = h!.host.issues; const original = issuesApi.comment;
+  // The newer correction fails once too, so it has to come through the retry.
+  let first = true;
+  issuesApi.comment = async (c, id, body) => { if (id === broken.id || (id === e.issue.id && first && !(first = false))) throw new Error('injected'); return original(c, id, body); };
+  try { for (let i = 0; i < 3; i++) { h!.now.t += 60_000; await settleApprovedActions(svc, run); } } finally { issuesApi.comment = original; await h!.pg.execute(`DELETE FROM ${NS}.action WHERE issue_id=$1`, [broken.id]); }
+  assert.equal(retired(e), 1, e.issue.comments.join('\n'));
 });

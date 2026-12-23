@@ -119,7 +119,7 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
     catch (e) { host.log.warn('an interrupted apply could not be settled', { action: row.id, code: 'recovery_failed' }); }
   }
   // Corrections for retired actions that could not be posted when the action was ended.
-  const unannounced = await host.db.query<Row>(`SELECT id,company_id,issue_id,agent_id FROM ${NS}.action a WHERE status='expired' AND result->>'error'='already_reported' AND issue_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ${NS}.effect e WHERE e.company_id=a.company_id AND e.effect_key='action:' || a.id::text || ':retired') ORDER BY created_at LIMIT 20`);
+  const unannounced = await host.db.query<Row>(`SELECT id,company_id,issue_id,agent_id FROM ${NS}.action WHERE status='expired' AND result->>'error'='already_reported' AND result->>'announcedAt' IS NULL AND issue_id IS NOT NULL ORDER BY result->>'triedAt' NULLS FIRST, created_at LIMIT 20`);
   for (const row of unannounced) {
     try { await gate.announceRetired({ agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id }, row); }
     catch { host.log.warn('the notice for an ended action could not be posted', { action: row.id }); }
@@ -147,8 +147,8 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
     // Without an error it may still be waiting or running: only the ledger says whether it was applied.
     const status = (await host.db.query<{ status: string }>(`SELECT status FROM ${NS}.action WHERE company_id=$1 AND id=$2`, [row.company_id, row.id]))[0]?.status;
     if (!out.error && status !== 'applied') continue;
-    // Another call took the action after this refusal: its outcome is not this refusal, and a hand-back makes it pending again. The codes excluded report this call's own unrecorded result.
-    if (out.error && !/^(outcome|effect|effect_audit)_unrecorded$/.test(out.error) && (status === 'applying' || status === 'applied')) continue;
+    // Another call took the action after this refusal: its outcome is not this refusal, and a hand-back makes it pending again. The codes excluded report this call's own unrecorded result or interrupted run.
+    if (out.error && !/^((outcome|effect|effect_audit)_unrecorded|standing_interrupted)$/.test(out.error) && (status === 'applying' || status === 'applied')) continue;
     // A transient failure (rate limit, outage) is retried on the next tick only while the action is still pending. One that ended it is reported.
     const pending = ['awaiting_confirmation', 'escalated', 'approved'].includes(status ?? '');
     const transient = !!out.error && /rate_limited|unavailable|timeout|network|5\d\d/.test(out.error);
@@ -165,6 +165,8 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
     const text = /^(outcome|effect|effect_audit)_unrecorded$/.test(out.error ?? '')
       // The advice stands before the cut: the action ran, so it must not read as a failure to apply.
       ? `The approved Azure DevOps action ran, but its result was not saved. Check Azure DevOps before trying again. ${String(out.content ?? '').slice(0, 300)}`
+      : out.error === 'standing_interrupted'
+      ? String(out.content ?? '').slice(0, 300)
       : transient
       ? `The approved Azure DevOps action failed: ${out.error}. The change may have been made: check Azure DevOps before trying again. ${String(out.content ?? '').slice(0, 300)}`
       : out.error

@@ -136,13 +136,19 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     return true;
   }
 
-  /** The correction for a retired action. The key is taken first so it is posted once, and given back if posting fails, so a later tick posts it. */
+  /**
+   * The correction for a retired action. The row records it, as effect keys are removed by housekeeping: it is marked first so it is posted once, and unmarked
+   * if posting fails, so a later tick tries again, after the ones tried longer ago.
+   */
   async function announceRetired(run: RunCtx, row: Pick<ActionRow, 'id' | 'issue_id'>): Promise<void> {
-    const key = `action:${row.id}:retired`;
-    if (!row.issue_id || !(await svc.store.once(run.companyId, key, nowIso()))) return;
+    if (!row.issue_id) return;
+    const note = async (result: Record<string, string>, from: string) => (await host.db.execute(`UPDATE ${NS}.action SET result=$3::jsonb WHERE company_id=$1 AND id=$2 AND status='expired' AND result->>'error'='already_reported' AND COALESCE(result->>'announcedAt','')=$4`,
+      [run.companyId, row.id, JSON.stringify({ error: 'already_reported', ...result }), from])).rowCount > 0;
+    const at = nowIso();
+    if (!(await note({ announcedAt: at }, ''))) return;
     try { await host.issues.comment(run.companyId, row.issue_id, `Action \`${row.id}\`: ${REPORTED}`); }
     catch {
-      await svc.store.forget(run.companyId, key);
+      await note({ triedAt: at }, at);
       host.log.warn('the notice for an ended action could not be posted; it is tried again', { action: row.id });
     }
   }
