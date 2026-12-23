@@ -7,6 +7,7 @@ import { addIssue, AUTHOR_AGENT, baseConfig, COMPANY, makeHarness, OPERATOR_AGEN
 import { Service } from '../src/service.ts';
 import { makeToolRunner, settleApprovedActions } from '../src/tools/index.ts';
 import { finish } from '../src/tools/common.ts';
+import { makeGatedTools } from '../src/tools/gate.ts';
 import { parseConfig } from '../src/config.ts';
 import { NS } from '../src/namespace.ts';
 
@@ -327,6 +328,32 @@ ok('a claim write that lands only after the approval was handed back is still kn
   await late!(); assert.equal((await action(a.id)).status, 'applying');
   assert.equal(await settleApprovedActions(svc, run), 1);
   assert.equal((await action(a.id)).status, 'applied'); assert.equal(queuedRuns(a.branch), 1);
+});
+
+ok('recovery that read an older claim never ends the newer claim that is running now, so one run is queued', async () => {
+  const a = await acceptedRun('ENG-1990'); const t0 = h!.now.t; const gate = makeGatedTools(svc);
+  const claimed = async () => (await h!.pg.query<any>(`SELECT id,issue_id,tool,status,result FROM ${NS}.action WHERE id=$1`, [a.id]))[0]!;
+  // The claim landed but its reply was lost, and so was the hand-back: the row keeps a claim that sent nothing.
+  const mend = breakClaim(a.id, 'after', true);
+  try { assert.equal((await run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT))).error, 'apply_not_started'); } finally { mend(); }
+  h!.now.t = t0 + 16 * 60_000;
+  const stale = await claimed(); assert.equal(stale.status, 'applying');
+  await gate.recoverClaim(ctx(OPERATOR_AGENT), stale); assert.equal((await action(a.id)).status, 'approved');
+  const held = holdFirst((sql: string, p?: unknown[]) => /UPDATE .*action SET status/.test(sql) && p?.[1] === a.id && p?.[2] === 'applying', h!.host.db as never, 'execute');
+  try {
+    const first = run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT)); await held.seen;
+    const current = await claimed(); assert.notEqual(current.result.claim, stale.result.claim);
+    // A second recovery acts on the row it read before the hand-back.
+    await gate.recoverClaim(ctx(OPERATOR_AGENT), stale);
+    // Whatever a new proposal returns is approved and applied, as a person and the plugin would do it.
+    const next = await run(RUN, a.args, ctx(OPERATOR_AGENT, a.issue.id));
+    if (data(next).actionId !== a.id) { decide(data(next).interactionId, 'accepted'); await run(RUN, { actionId: data(next).actionId }, ctx(OPERATOR_AGENT)); }
+    held.release(); const done = await first;
+    assert.equal(queuedRuns(a.branch), 1, 'the operation runs once');
+    assert.equal(data(next).actionId, a.id, 'the running action is reused'); assert.equal(done.error, undefined, JSON.stringify(done));
+    assert.equal((await action(a.id)).status, 'applied');
+    assert.equal(a.issue.comments.filter((x) => /outcome is unknown/.test(x)).length, 0);
+  } finally { held.restore(); h!.now.t = t0; }
 });
 
 ok('an approval that expires during its own apply is reused by a new proposal, however long the apply takes', async () => {

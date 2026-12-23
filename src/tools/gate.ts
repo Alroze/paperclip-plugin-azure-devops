@@ -80,10 +80,10 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
   }
   /** States a decision may still change. `applying` belongs to the one call that claimed it, and applied, failed, rejected and expired are final. */
   const UNDECIDED = ['proposed', 'awaiting_confirmation', 'awaiting_approval', 'escalated', 'approved'];
-  /** One compare-and-set: moves the action only from one of `from`. False means another call moved it first, and this one must not act on what it read before. */
-  const setStatus = async (run: RunCtx, id: string, status: string, extra: { result?: unknown; approvedBy?: string | null; from?: string[] } = {}): Promise<boolean> =>
-    (await host.db.execute(`UPDATE ${NS}.action SET status=$3, result=COALESCE($4::jsonb,result), approved_by_user_id=COALESCE($5::text,approved_by_user_id), approved_at=CASE WHEN $3 IN ('approved','applied') THEN COALESCE(approved_at,$6::timestamptz) ELSE approved_at END, applied_at=CASE WHEN $3='applied' THEN $6::timestamptz ELSE applied_at END WHERE company_id=$1 AND id=$2 AND status=ANY($7::text[])`,
-      [run.companyId, id, status, extra.result === undefined ? null : JSON.stringify(extra.result), extra.approvedBy ?? null, nowIso(), pgTextArray(extra.from ?? UNDECIDED)])).rowCount > 0;
+  /** One compare-and-set: moves the action only from one of `from`, and out of `applying` only while it carries this `claim`. False means another call moved it first, and this one must not act on what it read before. */
+  const setStatus = async (run: RunCtx, id: string, status: string, extra: { result?: unknown; approvedBy?: string | null; from?: string[]; claim?: string } = {}): Promise<boolean> =>
+    (await host.db.execute(`UPDATE ${NS}.action SET status=$3, result=COALESCE($4::jsonb,result), approved_by_user_id=COALESCE($5::text,approved_by_user_id), approved_at=CASE WHEN $3 IN ('approved','applied') THEN COALESCE(approved_at,$6::timestamptz) ELSE approved_at END, applied_at=CASE WHEN $3='applied' THEN $6::timestamptz ELSE applied_at END WHERE company_id=$1 AND id=$2 AND status=ANY($7::text[]) AND ($8::text IS NULL OR result->>'claim'=$8::text)`,
+      [run.companyId, id, status, extra.result === undefined ? null : JSON.stringify(extra.result), extra.approvedBy ?? null, nowIso(), pgTextArray(extra.from ?? UNDECIDED), extra.claim ?? null])).rowCount > 0;
   /** The answer for an action that is no longer open to a decision or an apply; null while it still is. */
   function closed(row: ActionRow): ToolOut | null {
     if (row.status === 'applied') return { content: 'Already applied.', data: { actionId: row.id, status: 'applied', result: row.result } };
@@ -99,8 +99,8 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (r.rowCount) unsent.delete(claim);
   }
   /** Ends an apply nobody owns any more. It may have reached Azure DevOps, so it is never run again and the issue says to look first. */
-  async function endUnknown(run: RunCtx, row: Pick<ActionRow, 'id' | 'issue_id' | 'tool'>, from: 'approved' | 'applying'): Promise<void> {
-    if (!(await setStatus(run, row.id, 'failed', { from: [from], result: { error: 'outcome_unknown' } }))) return;
+  async function endUnknown(run: RunCtx, row: Pick<ActionRow, 'id' | 'issue_id' | 'tool'>, from: { from: ['approved'] } | { from: ['applying']; claim: string }): Promise<void> {
+    if (!(await setStatus(run, row.id, 'failed', { ...from, result: { error: 'outcome_unknown' } }))) return;
     await audit(svc, host, run, row.tool, { actionId: row.id }, 'failed:outcome_unknown', row.issue_id);
     if (row.issue_id) await host.issues.comment(run.companyId, row.issue_id, `Action \`${row.id}\`: ${UNKNOWN_OUTCOME}`).catch(() => host.log.warn('the notice for an interrupted apply could not be posted', { action: row.id }));
   }
@@ -109,7 +109,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     const { claim, claimedAt } = claimOf(row);
     if (row.status !== 'applying' || !claim || !claimedAt || running.has(claim)) return false;
     if (unsent.has(claim)) await handBack(run, row.id, claim);
-    else if (host.now() - Date.parse(claimedAt) >= ABANDONED_MS) await endUnknown(run, row, 'applying');
+    else if (host.now() - Date.parse(claimedAt) >= ABANDONED_MS) await endUnknown(run, row, { from: ['applying'], claim });
     else return false;
     return true;
   }
@@ -388,10 +388,10 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     const old = (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0];
     if (old) {
       if (host.now() - new Date(old.at).getTime() < ABANDONED_MS) return { content: 'This action is already being applied.', data: { actionId: row.id, status: 'applying' } };
-      await endUnknown(run, row, 'approved'); return overtaken(run, row.id);
+      await endUnknown(run, row, { from: ['approved'] }); return overtaken(run, row.id);
     }
     // One apply per action. The claim is one write on the row: from here nothing else can expire or replace the action, and only this call records the outcome.
-    const claim = host.uuid(); const mine = { from: ['applying'] };
+    const claim = host.uuid(); const mine = { from: ['applying'], claim };
     running.add(claim);
     try {
       let claimed: boolean;
