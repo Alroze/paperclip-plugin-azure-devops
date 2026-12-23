@@ -434,3 +434,186 @@ test('a tool step that returns nothing leaves the boundary as a clear error, nev
   assert.deepEqual(finish({ content: 'done' }), { content: 'done' });
   assert.deepEqual(finish({ data: { a: 1 } }), { data: { a: 1 } });
 });
+
+// A person's approval that could not be applied at once is retried from the same approval.
+const applied = (issue: { comments: string[] }) => issue.comments.filter((x) => /was applied/.test(x)).length;
+const personCard = async (id: string) => (await action(id)).interaction_id!;
+/** An agent approval that timed out, went to a person and was accepted. */
+async function escalated(key: string, mode = 'approvers') {
+  setMode(mode);
+  const p = await readyPr(key);
+  const r = await run(TOOL, p.args, ctx(OPERATOR_AGENT));
+  assert.equal(data(r)?.status, 'awaiting_approval', JSON.stringify(r));
+  const id = data(r).actionId as string;
+  h!.now.t += 16 * 60_000; await settleApprovedActions(svc, run);
+  assert.equal((await action(id)).status, 'escalated');
+  const card = await personCard(id); decide(card, 'accepted');
+  return { ...p, id, card };
+}
+/** Accepted by a person, then left `approved` because the claim could not be written. */
+async function stalled(key: string, mode = 'approvers') {
+  const e = await escalated(key, mode); const mend = breakClaim(e.id, 'before');
+  try { assert.equal((await apply(e.id)).error, 'apply_not_started'); } finally { mend(); }
+  assert.equal((await action(e.id)).status, 'approved');
+  return e;
+}
+const appliedOnce = async (e: { id: string; prId: number; issue: { comments: string[] } }, comments = 1) => {
+  await settleApprovedActions(svc, run);
+  assert.equal((await action(e.id)).status, 'applied'); assert.equal(merges(e.prId), 1); assert.equal(applied(e.issue), comments);
+};
+
+for (const mode of ['approvers', 'both']) ok(`${mode} mode: after a person accepted, a claim that could not be written is retried and applied once`, async () => {
+  const e = await escalated(`ENG-70${mode === 'both' ? 1 : 0}`, mode);
+  const mend = breakClaim(e.id, 'before');
+  try { assert.equal(await settleApprovedActions(svc, run), 0); } finally { mend(); }
+  assert.equal(applied(e.issue), 0);
+  assert.equal(await settleApprovedActions(svc, run), 1);
+  await appliedOnce(e);
+});
+
+ok('after a person accepted, a recheck that answers not_ready is retried without an agent approval and applied once', async () => {
+  const e = await escalated('ENG-702'); const green = fake.evaluations.get(e.prId)!;
+  fake.evaluations.set(e.prId, [{ status: 'running', configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' } } }]);
+  for (let i = 0; i < 2; i++) { const r = await apply(e.id); assert.equal(r.error, 'not_ready', JSON.stringify(r)); }
+  await settleApprovedActions(svc, run); await settleApprovedActions(svc, run);
+  assert.equal(applied(e.issue), 0, 'nothing ran'); assert.equal(merges(e.prId), 0);
+  fake.evaluations.set(e.prId, green);
+  assert.equal((await apply(e.id)).error, undefined);
+  await appliedOnce(e, 0);
+});
+
+ok('after a person accepted, a temporary Azure DevOps error in the recheck is retried by the background job and applied once', async () => {
+  const e = await escalated('ENG-703');
+  fake.fail(new RegExp(`GET .*/pullrequests/${e.prId}$`, 'i'), 503, 100);
+  try { assert.equal(await settleApprovedActions(svc, run), 0); } finally { fake.failures.length = 0; }
+  assert.equal(applied(e.issue), 0); assert.equal((await action(e.id)).status, 'approved');
+  assert.equal(await settleApprovedActions(svc, run), 1);
+  await appliedOnce(e);
+});
+
+ok('a retry after a person accepted refuses a card that is pending, rejected, withdrawn, missing, unreadable or accepted by an agent', async () => {
+  const cases: Array<[string, (e: Awaited<ReturnType<typeof stalled>>) => void, string | undefined]> = [
+    ['ENG-710', (e) => Object.assign(h!.interactions.get(e.card)!, { status: 'pending', outcome: null }), undefined],
+    ['ENG-711', (e) => decide(e.card, 'rejected'), 'action_rejected'],
+    ['ENG-712', (e) => decide(e.card, 'withdrawn', 'cancelled'), 'action_expired'],
+    ['ENG-713', (e) => { h!.interactions.delete(e.card); }, 'card_list_empty'],
+    ['ENG-714', (e) => { e.issue.isPrivate = true; }, 'task_unreadable'],
+    ['ENG-715', (e) => { Object.assign(h!.interactions.get(e.card)!, { resolvedByAgentId: CEO }); }, 'action_resolved_by_agent'],
+  ];
+  for (const [key, change, code] of cases) {
+    const e = await stalled(key); change(e);
+    const post = await run('ado_pr_approval_post', { actionId: e.id, decision: 'approve', headCommit: e.pr.lastMergeSourceCommit!.commitId }, ctx(CEO));
+    assert.equal(post.error, 'wrong_state', `${key}: an agent cannot decide a person's card ${JSON.stringify(post)}`);
+    const r = await apply(e.id);
+    assert.equal(r.error, code, `${key}: ${JSON.stringify(r)}`);
+    if (!code) assert.match(String(r.content), /waiting for a person/);
+    await settleApprovedActions(svc, run);
+    assert.equal(merges(e.prId), 0, key); assert.equal(applied(e.issue), 0, key);
+  }
+});
+
+ok('both mode still needs the agent and then the person, also on a retry', async () => {
+  setMode('both'); const p = await readyPr('ENG-716');
+  const id = data(await run(TOOL, p.args, ctx(OPERATOR_AGENT))).actionId as string;
+  assert.match(String((await apply(id)).content), /waiting for an approver/);
+  assert.equal((await run('ado_pr_approval_post', { actionId: id, decision: 'approve', headCommit: p.pr.lastMergeSourceCommit!.commitId }, ctx(CEO))).error, undefined);
+  assert.match(String((await apply(id)).content), /waiting for a person/); assert.equal(merges(p.prId), 0);
+  decide(await personCard(id), 'accepted');
+  const mend = breakClaim(id, 'before');
+  try { assert.equal((await apply(id)).error, 'apply_not_started'); } finally { mend(); }
+  Object.assign(h!.interactions.get(await personCard(id))!, { status: 'pending', outcome: null });
+  assert.match(String((await apply(id)).content), /waiting for a person/); assert.equal(merges(p.prId), 0);
+});
+
+ok('the background job says an action was applied only when its status is applied', async () => {
+  const c = await carded('ENG-717'); decide(c.card, 'accepted');
+  const original = h!.host.issues.interactions; let k = 0;
+  // The first read of the tick finds the card accepted; the read inside the apply finds it pending.
+  h!.host.issues.interactions = async (a, b) => { const list = await original(a, b); return ++k === 2 ? list.map((x) => ({ ...x, status: 'pending', outcome: null })) : list; };
+  try { assert.equal(await settleApprovedActions(svc, run), 0); } finally { h!.host.issues.interactions = original; }
+  assert.equal(applied(c.issue), 0); assert.equal(await effect(`action:${c.id}:settled`), 0);
+  assert.equal(await settleApprovedActions(svc, run), 1); assert.equal(applied(c.issue), 1);
+});
+
+/** A protected run accepted by a person and left `approved` by a failed claim write. */
+async function stalledRun(key: string) {
+  const a = await acceptedRun(key); const mend = breakClaim(a.id, 'before');
+  try { assert.equal((await run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT))).error, 'apply_not_started'); } finally { mend(); }
+  return { ...a, card: await personCard(a.id) };
+}
+
+for (const lost of ['card', 'task'] as const) ok(`a new proposal replaces an approved action whose ${lost} can no longer be read; only the new one runs`, async () => {
+  const a = await stalledRun(`ENG-72${lost === 'card' ? 0 : 1}`);
+  const open = addIssue(h!, `${a.issue.identifier}9`, { assigneeAgentId: OPERATOR_AGENT });
+  h!.failReads.cards = 1;
+  assert.equal(data(await run(RUN, a.args, ctx(OPERATOR_AGENT, open.id))).actionId, a.id, 'a failed read is not a reason to replace it');
+  assert.equal((await action(a.id)).status, 'approved');
+  const card = h!.interactions.get(a.card)!;
+  if (lost === 'card') h!.interactions.delete(a.card); else a.issue.isPrivate = true;
+  const next = await run(RUN, a.args, ctx(OPERATOR_AGENT, open.id));
+  assert.notEqual(data(next)?.actionId, a.id, JSON.stringify(next)); assert.equal((await action(a.id)).status, 'expired');
+  h!.interactions.set(a.card, card); a.issue.isPrivate = false;
+  assert.equal((await run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT))).error, 'action_expired'); assert.equal(queuedRuns(a.branch), 0);
+  decide(data(next).interactionId, 'accepted');
+  await settleApprovedActions(svc, run); assert.equal(queuedRuns(a.branch), 1);
+});
+
+ok('an apply that already read the card cannot run an action that a new proposal replaced', async () => {
+  const a = await stalledRun('ENG-722');
+  const open = addIssue(h!, 'ENG-723', { assigneeAgentId: OPERATOR_AGENT });
+  const held = holdFirst((sql: string, p?: unknown[]) => /UPDATE .*action SET status/.test(sql) && p?.[1] === a.id && p?.[2] === 'approved', h!.host.db as never, 'execute');
+  try {
+    const old = run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT)); await held.seen; a.issue.isPrivate = true;
+    const next = await run(RUN, a.args, ctx(OPERATOR_AGENT, open.id)); assert.notEqual(data(next)?.actionId, a.id, JSON.stringify(next));
+    held.release(); assert.equal((await old).error, 'action_expired'); assert.equal(queuedRuns(a.branch), 0);
+    decide(data(next).interactionId, 'accepted');
+    await settleApprovedActions(svc, run); assert.equal(queuedRuns(a.branch), 1);
+  } finally { held.restore(); }
+});
+
+ok('an agent approval is not replaced, and still applies on a private task', async () => {
+  setMode('approvers'); const p = await agentProposal('ENG-724');
+  assert.equal((await run('ado_pr_approval_post', { actionId: p.id, decision: 'approve', headCommit: p.pr.lastMergeSourceCommit!.commitId }, ctx(CEO))).error, undefined);
+  const again = await run(TOOL, p.args, ctx(OPERATOR_AGENT, p.own.id));
+  assert.equal(data(again)?.actionId, p.id, JSON.stringify(again));
+  assert.equal(await settleApprovedActions(svc, run), 1); assert.equal(merges(p.prId), 1);
+});
+
+ok('an approved action marked as being applied by an earlier version is not replaced', async () => {
+  const a = await stalledRun('ENG-725');
+  await svc.store.once(COMPANY, `apply:${a.id}`, new Date(h!.now.t).toISOString());
+  h!.interactions.delete(a.card);
+  assert.equal(data(await run(RUN, a.args, ctx(OPERATOR_AGENT, a.issue.id))).actionId, a.id);
+  assert.equal((await action(a.id)).status, 'approved');
+});
+
+ok('a failed recovery logs a fixed code and none of the database error', async () => {
+  const a = await acceptedRun('ENG-730'); const t0 = h!.now.t; await abandon(a.id);
+  const db = h!.host.db as any; const original = db.execute;
+  db.execute = async (sql: string, p?: unknown[]) => { if (/UPDATE .*action SET status/.test(sql) && p?.[1] === a.id) throw new Error('private-host-detail: database'); return original.call(db, sql, p); };
+  try { h!.now.t = t0 + 16 * 60_000; await settleApprovedActions(svc, run); } finally { db.execute = original; h!.now.t = t0; }
+  const lines = h!.logs.filter((l) => l.includes(a.id) && /could not be settled/.test(l));
+  assert.equal(lines.length, 1); assert.match(lines[0]!, /recovery_failed/); assert.doesNotMatch(lines[0]!, /private-host-detail/);
+});
+
+ok('the background job says that an unrecorded action ran and Azure DevOps must be checked', async () => {
+  const a = await acceptedRun('ENG-731'); const db = h!.host.db as any; const original = db.execute;
+  db.execute = async (sql: string, p?: unknown[]) => { if (/UPDATE .*action SET status/.test(sql) && p?.[1] === a.id && p?.[2] === 'applied') throw new Error('injected'); return original.call(db, sql, p); };
+  try { await settleApprovedActions(svc, run); } finally { db.execute = original; }
+  assert.equal(queuedRuns(a.branch), 1);
+  const note = a.issue.comments.join('\n');
+  assert.doesNotMatch(note, /could not be applied/);
+  assert.match(note.slice(0, 300), /action ran, but its result was not saved\. Check Azure DevOps before trying again\./);
+});
+
+for (const via of ['both', 'escalation'] as const) ok(`the ${via} card warns that an earlier attempt was interrupted`, async () => {
+  setMode(via === 'both' ? 'both' : 'approvers'); const p = await readyPr(`ENG-74${via === 'both' ? 0 : 1}`);
+  const first = data(await run(TOOL, p.args, ctx(OPERATOR_AGENT))).actionId as string;
+  await abandon(first); h!.now.t += 16 * 60_000; await settleApprovedActions(svc, run);
+  assert.equal((await action(first)).status, 'failed');
+  const id = data(await run(TOOL, p.args, ctx(OPERATOR_AGENT))).actionId as string;
+  assert.notEqual(id, first);
+  if (via === 'both') assert.equal((await run('ado_pr_approval_post', { actionId: id, decision: 'approve', headCommit: p.pr.lastMergeSourceCommit!.commitId }, ctx(CEO))).error, undefined);
+  else { h!.now.t += 16 * 60_000; await settleApprovedActions(svc, run); }
+  assert.match(h!.interactions.get(await personCard(id))!.prompt, /earlier attempt.*unknown/i);
+});
