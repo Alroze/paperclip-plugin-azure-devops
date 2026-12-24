@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 // A Host backed by a real throwaway Postgres (real SQL, real migration) and in-memory issues, for service-level scenario tests.
+import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { startPg, type TestPg } from './pg-helper.ts';
@@ -8,6 +9,8 @@ import { ChildCreateNotSent, type Host, type IssueRef, type InteractionState } f
 import { parseConfig, type Config } from '../src/config.ts';
 import type { FakeAdo } from './fake-ado.ts';
 import { SendRefused } from '../src/ado/client.ts';
+import type { ToolOut } from '../src/tools/common.ts';
+import { UnknownWriteOutcome } from '../src/write-outcome.ts';
 
 // Every statement the plugin sends is also checked by the REAL host guard (plugin-database.js) when the host install is present.
 const HOST_DB = process.env.PC_HOST_PLUGIN_DB ?? `${process.env.PC_HOST_NODE_MODULES ?? `${homedir()}/.paperclip/cli/current/node_modules`}/@paperclipai/server/dist/services/plugin-database.js`;
@@ -124,3 +127,11 @@ export function addIssue(h: Harness, identifier: string, over: Partial<TestIssue
   h.issues.set(i.id, i);
   return i;
 }
+
+/** A write tool whose outcome is unknown or partial throws to the host; this asserts the throw and returns the handler's own result. */
+export async function unknownOutcome(call: Promise<ToolOut>): Promise<ToolOut> {
+  let out: ToolOut | undefined;
+  await assert.rejects(call, (e) => { assert.ok(e instanceof UnknownWriteOutcome, String(e)); out = e.out; return true; });
+  return out!;
+}
+

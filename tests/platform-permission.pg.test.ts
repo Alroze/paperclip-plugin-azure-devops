@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FakeAdo } from './fake-ado.ts';
-import { addIssue, baseConfig, COMPANY, makeHarness, OPERATOR_AGENT, REVIEWER_AGENT, type Harness } from './test-host.ts';
+import { addIssue, baseConfig, COMPANY, makeHarness, OPERATOR_AGENT, REVIEWER_AGENT, type Harness, unknownOutcome } from './test-host.ts';
 import { parseConfig } from '../src/config.ts';
 import { Service } from '../src/service.ts';
 import { makeToolRunner } from '../src/tools/index.ts';
@@ -112,7 +112,7 @@ ok('invariants 2, 9: unsafe all-pipelines or missing requested authorization fai
     fake.secureFilePermissions = { allPipelines: { authorized: false }, pipelines: [] };
     const p = await call(args); accept(p);
     fake.permissionPatchResult = permissions;
-    const r = await call({ actionId: data(p).actionId }); assert.equal(r.error, 'postcondition_failed', JSON.stringify(r));
+    const r = await unknownOutcome(call({ actionId: data(p).actionId })); assert.equal(r.error, 'postcondition_failed', JSON.stringify(r));
     const rows = await h!.pg.query<{ status: string }>(`SELECT status FROM ${NS}.action`); assert.equal(rows[0]!.status, 'failed');
   }
   fake.permissionPatchResult = undefined;
