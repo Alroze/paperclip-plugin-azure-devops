@@ -19,6 +19,7 @@ import { armAutoComplete } from '../autocomplete/engine.ts';
 import { argsMatchFixedScope, scopeOf } from '../autocomplete/scope.ts';
 import { inStagingLightScope, lightGateCandidate } from '../gate/staging-observation.ts';
 import { applyStandingAction, proposeStanding } from '../standing/engine.ts';
+import { StandingStore } from '../standing/store.ts';
 
 type A = Record<string, unknown>;
 const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? Math.trunc(v) : undefined);
@@ -30,8 +31,8 @@ const STRATEGIES = ['noFastForward', 'squash', 'rebase', 'rebaseMerge'];
 const canonical = (v: unknown): string => (v === null || typeof v !== 'object' ? JSON.stringify(v) : Array.isArray(v) ? `[${v.map(canonical).join(',')}]` : `{${Object.keys(v as object).sort().map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`).join(',')}}`);
 export const hashArgs = (v: unknown): string => createHash('sha256').update(canonical(v)).digest('hex');
 
-interface ActionRow { id: string; issue_id: string | null; agent_id: string; tool: string; args_hash: string; args_redacted: Record<string, unknown>; status: string; interaction_id: string | null; expires_at: Date; result: unknown; gate_mode: string; approved_by_agent_id: string | null; approval_deadline_at: Date | null; approval_issue_id: string | null }
-const ACTION_COLS = 'id,issue_id,agent_id,tool,args_hash,args_redacted,status,interaction_id,expires_at,result,gate_mode,approved_by_agent_id,approval_deadline_at,approval_issue_id';
+interface ActionRow { id: string; issue_id: string | null; agent_id: string; tool: string; args_hash: string; args_redacted: Record<string, unknown>; status: string; interaction_id: string | null; expires_at: Date; result: unknown; gate_mode: string; approved_by_agent_id: string | null; approval_deadline_at: Date | null; approval_issue_id: string | null; escalated_at: Date | null }
+const ACTION_COLS = 'id,issue_id,agent_id,tool,args_hash,args_redacted,status,interaction_id,expires_at,result,gate_mode,approved_by_agent_id,approval_deadline_at,approval_issue_id,escalated_at';
 
 /** A claim is trusted this long when its owner is not in this process: far longer than an apply takes, so another worker cannot still be running it. */
 const ABANDONED_MS = 15 * 60_000;
@@ -41,6 +42,12 @@ const running = new Set<string>();
 const unsent = new Set<string>();
 const CHECK_FIRST = 'Check Azure DevOps before proposing it again.';
 const UNKNOWN_OUTCOME = `The apply of this action was interrupted, so its outcome is unknown: it may or may not have run. The plugin will not run it again. ${CHECK_FIRST}`;
+/** The decision went to a person alone (escalated, or no approver could decide). That stays true after they accepted and the action is `approved`. */
+const toPerson = (row: { status: string; escalated_at: Date | null }): boolean => row.status === 'escalated' || !!row.escalated_at;
+const INTERRUPTED = ' An earlier attempt was interrupted and its outcome is unknown: check Azure DevOps first.';
+/** For cards posted after the proposal (dual control, escalation), from what the proposal recorded. */
+export const interruptedWarning = (args: Record<string, unknown>): string => (args.earlierAttemptInterrupted ? INTERRUPTED : '');
+const REPORTED = 'An earlier notice about this action did not reflect its real state: if it said the action was applied, that may be wrong. This approval will not be used. Check Azure DevOps first, then propose the action again if it is still needed.';
 const claimOf = (row: { result: unknown }): { claim?: string; claimedAt?: string; error?: string } => (row.result ?? {}) as never;
 
 /**
@@ -112,6 +119,38 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     else if (host.now() - Date.parse(claimedAt) >= ABANDONED_MS) await endUnknown(run, row, { from: ['applying'], claim });
     else return false;
     return true;
+  }
+
+  /**
+   * The background job takes the `settled` key only for an action it can never apply again. A pending action that has it was left by an earlier version, which
+   * had already reported it on the task: it is ended, not run. The compare-and-set leaves a running apply alone.
+   */
+  async function retireReported(run: RunCtx, row: Pick<ActionRow, 'id' | 'issue_id' | 'tool' | 'status' | 'args_redacted' | 'gate_mode'>): Promise<boolean> {
+    const pending = ['awaiting_confirmation', 'escalated', 'approved'];
+    if (!pending.includes(row.status)) return false;
+    if (!(await host.db.query(`SELECT 1 AS x FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `action:${row.id}:settled`])).length) return false;
+    if (!(await setStatus(run, row.id, 'expired', { from: pending, result: { error: 'already_reported' } }))) return false;
+    if (row.gate_mode === 'standing_policy') await new StandingStore(host.db).releaseLease(run.companyId, Number(row.args_redacted.pipelineId), row.id).catch(() => host.log.warn('the lease of an ended action could not be released', { action: row.id }));
+    await audit(svc, host, run, row.tool, { actionId: row.id }, 'expired:already_reported', row.issue_id);
+    await announceRetired(run, row);
+    return true;
+  }
+
+  /**
+   * The correction for a retired action. The row records it, as effect keys are removed by housekeeping: it is marked first so it is posted once, and unmarked
+   * if posting fails, so a later tick tries again, after the ones tried longer ago.
+   */
+  async function announceRetired(run: RunCtx, row: Pick<ActionRow, 'id' | 'issue_id'>): Promise<void> {
+    if (!row.issue_id) return;
+    const note = async (result: Record<string, string>, from: string) => (await host.db.execute(`UPDATE ${NS}.action SET result=$3::jsonb WHERE company_id=$1 AND id=$2 AND status='expired' AND result->>'error'='already_reported' AND COALESCE(result->>'announcedAt','')=$4`,
+      [run.companyId, row.id, JSON.stringify({ error: 'already_reported', ...result }), from])).rowCount > 0;
+    const at = nowIso();
+    if (!(await note({ announcedAt: at }, ''))) return;
+    try { await host.issues.comment(run.companyId, row.issue_id, `Action \`${row.id}\`: ${REPORTED}`); }
+    catch {
+      await note({ triedAt: at }, at);
+      host.log.warn('the notice for an ended action could not be posted; it is tried again', { action: row.id });
+    }
   }
 
   /** After a lost compare-and-set: answer from what the action is now. */
@@ -212,7 +251,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       if (!issueId) throw new ToolError('no_issue_for_confirmation', 'No issue to ask the person on');
       // A queued policy names the operation it performs (build queue or reviewer refresh), never a merge.
       const queue = row.tool === 'ado_pr_policy_queue_apply' ? policyQueueAction(row.args_redacted) : null;
-      const prompt = row.tool === 'ado_pipeline_run_create' ? `Confirm: run pipeline ${String(row.args_redacted.pipelineId ?? '')} on ${String(row.args_redacted.branch ?? '')}` : queue ? `Confirm: ${queue}` : `Confirm: ${String(row.args_redacted.repository ?? '')} !${String(row.args_redacted.prId ?? '')}`;
+      const prompt = (row.tool === 'ado_pipeline_run_create' ? `Confirm: run pipeline ${String(row.args_redacted.pipelineId ?? '')} on ${String(row.args_redacted.branch ?? '')}` : queue ? `Confirm: ${queue}` : `Confirm: ${String(row.args_redacted.repository ?? '')} !${String(row.args_redacted.prId ?? '')}`) + interruptedWarning(row.args_redacted);
       const details = row.tool === 'ado_pipeline_run_create' ? 'An approver agent already approved. Confirm to run it.' : queue ? `An approver agent already approved the facts. Confirm to ${queue}.` : 'An approver agent already approved the facts. Confirm to merge.';
       try { interactionId = await humanCard(run.companyId, issueId, actionId, prompt, details, `Approved by ${await agentName(run.companyId, run.agentId)}.`); }
       catch (e) { if (e instanceof ToolError && e.code === 'task_unreadable') await endUnreadable(run, row.tool, actionId, issueId); throw e; }
@@ -297,9 +336,13 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       let latest = await newest();
       // Ending an interrupted apply answers this call: the caller has to look at Azure DevOps before a new attempt is asked for.
       if (latest && await recoverClaim(run, latest)) { latest = await newest(); if (latest?.status === 'failed') closed(latest); }
+      if (latest && await retireReported(run, latest)) latest = await newest();
       const live = latest && new Date(latest.expires_at).getTime() > host.now();
       // A card that can never be read must not block a new proposal: it is replaced below. A read that merely failed proves nothing, so the action stays.
-      const card = latest && live && ['awaiting_confirmation', 'escalated'].includes(latest.status) ? await readCard(host, run.companyId, latest.issue_id, latest.interaction_id) : null;
+      // An accepted card is still needed by an `approved` action, so it is checked too. An agent's approval has no card, and the apply key of an earlier version may mean it is running.
+      const onCard = !!latest && (['awaiting_confirmation', 'escalated'].includes(latest.status) || (latest.status === 'approved' && (latest.gate_mode === 'board' || latest.gate_mode === 'both' || toPerson(latest))
+        && !(await host.db.query(`SELECT 1 AS x FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${latest.id}`])).length));
+      const card = latest && live && onCard ? await readCard(host, run.companyId, latest.issue_id, latest.interaction_id) : null;
       const standing = latest?.gate_mode === 'standing_policy';
       // An action whose approval ran out is replaced the same way: ended first, so an apply that is about to claim it cannot run beside the new one.
       const lapsed = !!latest && !live && !standing && UNDECIDED.includes(latest.status);
@@ -315,7 +358,9 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       if (latest?.status === 'rejected' && host.now() - new Date(latest.created_at).getTime() < COOLDOWN_MS) {
         throw new ToolError('recently_rejected', 'A person rejected this exact action a moment ago. Do not propose it again unless something changed; ask on the issue first.');
       }
-      if (latest?.status === 'failed' && claimOf(latest).error === 'outcome_unknown') d.prompt += ' An earlier attempt was interrupted and its outcome is unknown: check Azure DevOps first.';
+      // Kept across later attempts until one is applied: a lapse, a rejection or a replacement answers nothing about the interrupted one.
+      const interrupted = !!latest && latest.status !== 'applied' && ((latest.status === 'failed' && claimOf(latest).error === 'outcome_unknown') || !!latest.args_redacted.earlierAttemptInterrupted);
+      if (interrupted) d.prompt += INTERRUPTED;
       const id = host.uuid();
       const key = latest ? `${tool}:${d.hash}:${id}` : `${tool}:${d.hash}`;
       const cfg = await svc.cfg(run.companyId);
@@ -333,7 +378,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       }
       // Ledger row first: a card or task can never exist without the row that gives it meaning.
       await host.db.execute(`INSERT INTO ${NS}.action (id,company_id,issue_id,agent_id,run_id,tool,args_hash,args_redacted,risk_class,status,created_at,expires_at,idempotency_key,gate_mode) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,'G','proposed',$9,$10,$11,$12)`,
-        [id, run.companyId, d.issueId, run.agentId, run.runId, tool, d.hash, JSON.stringify(d.args), nowIso(), new Date(host.now() + TTL_MS).toISOString(), key, mode]);
+        [id, run.companyId, d.issueId, run.agentId, run.runId, tool, d.hash, JSON.stringify(interrupted ? { ...d.args, earlierAttemptInterrupted: true } : d.args), nowIso(), new Date(host.now() + TTL_MS).toISOString(), key, mode]);
       if (boardDecides) {
         // Nobody independent can approve (for example the approver is the author): the board decides, on the issue, and the plugin applies it.
         let card: string;
@@ -361,12 +406,13 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (row && row.tool === tool && lc(row.agent_id) === lc(run.agentId) && await recoverClaim(run, row)) row = await load(run, actionId);
     if (!row || row.tool !== tool) throw new ToolError('action_not_found', 'Unknown action');
     if (row.agent_id.toLowerCase() !== run.agentId.toLowerCase()) throw new ToolError('action_not_yours', 'This action was proposed by another agent');
+    if (await retireReported(run, row)) throw new ToolError('action_expired', REPORTED);
     const over = closed(row); if (over) return over;
     if (new Date(row.expires_at).getTime() < host.now()) { await setStatus(run, row.id, 'expired'); throw new ToolError('action_expired', 'The confirmation expired; propose the action again'); }
     // Who still has to decide? Approvers (agents) first when the mode asks for them; a person when the mode is board or both, or after escalation.
-    const needsAgent = row.gate_mode !== 'board' && !row.approved_by_agent_id && row.status !== 'escalated';
+    const needsAgent = row.gate_mode !== 'board' && !row.approved_by_agent_id && !toPerson(row);
     if (needsAgent) return { content: 'Still waiting for an approver. They decide with ado_pr_approval_post; the plugin applies the action once approved.', data: { actionId: row.id, status: row.status } };
-    const needsHuman = row.gate_mode === 'board' || row.gate_mode === 'both' || row.status === 'escalated';
+    const needsHuman = row.gate_mode === 'board' || row.gate_mode === 'both' || toPerson(row);
     if (needsHuman) {
       const read = await readCard(host, run.companyId, row.issue_id, row.interaction_id);
       if ('problem' in read) throw new ToolError(read.problem, CARD_PROBLEMS[read.problem]);
@@ -557,7 +603,11 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     const { stored, a } = await storedArgs(run, a0);
     // A standing action (ALRAA-3117) is applied by the engine: its own checks, its own lease, and the outcome recorded on the ledger.
     const standingId = str(a.actionId);
-    if (standingId && (await load(run, standingId))?.gate_mode === 'standing_policy') return applyStandingAction(svc, host, run, standingId);
+    const standingRow = standingId ? await load(run, standingId) : null;
+    if (standingId && standingRow?.gate_mode === 'standing_policy') {
+      if (lc(standingRow.agent_id) === lc(run.agentId) && await retireReported(run, standingRow)) throw new ToolError('action_expired', REPORTED);
+      return applyStandingAction(svc, host, run, standingId);
+    }
     const cfg = await svc.cfg(run.companyId);
     // Phase 2 takes project, pipeline, branch and parameters from the approved proposal only.
     const project = svc.projectOf(cfg, str(stored?.projectId ?? a.project));
@@ -1133,5 +1183,5 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     finally { await audit(svc, host, run, tool, target, outcome); }
   }
 
-  return { ado_pipeline_run_cancel_apply: pipelineRunCancel, ado_variable_group_update: variableGroupUpdate, ado_pr_policy_queue_apply: policyQueue, ado_environment_check_create: environmentCheckCreate, ado_securefile_pipeline_permission_update: secureFilePermissionUpdate, ado_pipeline_create: pipelineCreate, ado_pipeline_update: pipelineUpdate, ado_repo_create: repoCreate, ado_pr_complete_apply: prComplete, ado_pr_abandon_apply: prAbandon, ado_pipeline_run_create: pipelineRun, ado_pr_approval_get: approvalGet, ado_pr_approval_post: approvalPost, ado_pr_gate_post: gatePost, humanCard, endUnreadable, recoverClaim, workProductStep };
+  return { ado_pipeline_run_cancel_apply: pipelineRunCancel, ado_variable_group_update: variableGroupUpdate, ado_pr_policy_queue_apply: policyQueue, ado_environment_check_create: environmentCheckCreate, ado_securefile_pipeline_permission_update: secureFilePermissionUpdate, ado_pipeline_create: pipelineCreate, ado_pipeline_update: pipelineUpdate, ado_repo_create: repoCreate, ado_pr_complete_apply: prComplete, ado_pr_abandon_apply: prAbandon, ado_pipeline_run_create: pipelineRun, ado_pr_approval_get: approvalGet, ado_pr_approval_post: approvalPost, ado_pr_gate_post: gatePost, humanCard, endUnreadable, recoverClaim, retireReported, announceRetired, workProductStep };
 }

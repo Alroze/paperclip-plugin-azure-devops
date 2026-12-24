@@ -1,7 +1,7 @@
 import type { Service } from '../service.ts';
 import { TOOLS } from './catalog.ts';
 import { audit, checkRunQuota, fail, finish, isCardProblem, readCard, requireRepo, roleAllowed, ToolError, type RunCtx, type ToolOut } from './common.ts';
-import { makeGatedTools, policyQueueAction } from './gate.ts';
+import { interruptedWarning, makeGatedTools, policyQueueAction } from './gate.ts';
 import { makeExploreTools } from './explore.ts';
 import { makeTriggerTools } from './trigger.ts';
 import { makePlatformTools } from './platform.ts';
@@ -103,7 +103,7 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
         if (row.issue_id) await host.issues.comment(row.company_id, row.issue_id, `The merge approval request expired: no approver decided in ${cfg.approval.approvalTimeoutMinutes} minutes. Propose it again when an approver is available.`).catch(() => {});
         continue;
       }
-      const card = await gate.humanCard(row.company_id, row.issue_id, row.id, row.tool === 'ado_pr_policy_queue_apply' ? `Decide: ${policyQueueAction(row.args_redacted)}? (no approver decided in time)` : row.tool === 'ado_pipeline_run_create' ? `Run pipeline ${String(row.args_redacted.pipelineId ?? '')} on ${String(row.args_redacted.branch ?? '')}? (no approver decided in time)` : `Approve ${String(row.args_redacted.repository ?? '')} !${String(row.args_redacted.prId ?? '')}? (no approver decided in time)`, 'The approvers did not decide in time, so the decision comes to the board. Check the details on this issue before approving.', 'Escalated to the board.');
+      const card = await gate.humanCard(row.company_id, row.issue_id, row.id, (row.tool === 'ado_pr_policy_queue_apply' ? `Decide: ${policyQueueAction(row.args_redacted)}? (no approver decided in time)` : row.tool === 'ado_pipeline_run_create' ? `Run pipeline ${String(row.args_redacted.pipelineId ?? '')} on ${String(row.args_redacted.branch ?? '')}? (no approver decided in time)` : `Approve ${String(row.args_redacted.repository ?? '')} !${String(row.args_redacted.prId ?? '')}? (no approver decided in time)`) + interruptedWarning(row.args_redacted), 'The approvers did not decide in time, so the decision comes to the board. Check the details on this issue before approving.', 'Escalated to the board.');
       const r = await host.db.execute(`UPDATE ${NS}.action SET status='escalated', escalated_at=$3::timestamptz, interaction_id=$4::uuid WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`, [row.company_id, row.id, new Date(host.now()).toISOString(), card]);
       if (r.rowCount) await host.issues.comment(row.company_id, row.issue_id, 'No approver decided in time. The decision was escalated to the board on this issue.').catch(() => {});
     } catch (e) {
@@ -116,7 +116,13 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
   const claimed = await host.db.query<Row & { result: unknown }>(`SELECT id,company_id,issue_id,agent_id,tool,status,result FROM ${NS}.action WHERE status='applying' AND result->>'claim' IS NOT NULL ORDER BY created_at LIMIT 20`);
   for (const row of claimed) {
     try { await gate.recoverClaim({ agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id }, row); }
-    catch (e) { host.log.warn('an interrupted apply could not be settled', { action: row.id, error: String((e as Error)?.message ?? e).slice(0, 200) }); }
+    catch (e) { host.log.warn('an interrupted apply could not be settled', { action: row.id, code: 'recovery_failed' }); }
+  }
+  // Corrections for retired actions that could not be posted when the action was ended.
+  const unannounced = await host.db.query<Row>(`SELECT id,company_id,issue_id,agent_id FROM ${NS}.action WHERE status='expired' AND result->>'error'='already_reported' AND result->>'announcedAt' IS NULL AND issue_id IS NOT NULL ORDER BY result->>'triedAt' NULLS FIRST, created_at LIMIT 20`);
+  for (const row of unannounced) {
+    try { await gate.announceRetired({ agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id }, row); }
+    catch { host.log.warn('the notice for an ended action could not be posted', { action: row.id }); }
   }
   // 2. Decided actions: a person resolved the card, or an approver approved (nothing more is needed in approvers mode).
   const rows = await host.db.query<Row>(
@@ -124,6 +130,7 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
   let settled = 0;
   for (const row of rows) {
     if (!row.issue_id) continue;
+    if (await gate.retireReported({ agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id }, row)) continue;
     const agentOnly = row.gate_mode === 'approvers' && row.status === 'approved' && !!row.approved_by_agent_id;
     // A standing action (ALRAA-3117) was approved by its revision, not by a card: the engine checks it again before it queues anything.
     const standing = row.gate_mode === 'standing_policy' && row.status === 'approved';
@@ -137,14 +144,32 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
     const out = await run(row.tool, { actionId: row.id }, { agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id });
     // The card is read again inside the apply. Nothing was decided or sent there, so the action stays pending and unsettled.
     if (isCardProblem(out.error) || out.error === 'apply_not_started') { await waiting(row, out.error); continue; }
-    // Another call is executing it now and will record the outcome: there is nothing to announce yet.
-    if (!out.error && (out.data as { status?: string } | undefined)?.status === 'applying') continue;
-    // A transient failure (rate limit, outage) is retried on the next tick; anything else ends the attempt and is reported once.
-    if (out.error && /rate_limited|unavailable|timeout|network|5\d\d/.test(out.error)) continue;
+    // Without an error it may still be waiting or running: only the ledger says whether it was applied.
+    const status = (await host.db.query<{ status: string }>(`SELECT status FROM ${NS}.action WHERE company_id=$1 AND id=$2`, [row.company_id, row.id]))[0]?.status;
+    if (!out.error && status !== 'applied') continue;
+    // Another call took the action after this refusal: its outcome is not this refusal, and a hand-back makes it pending again. The codes excluded report this call's own unrecorded result or interrupted run.
+    if (out.error && !/^((outcome|effect|effect_audit)_unrecorded|standing_interrupted)$/.test(out.error) && (status === 'applying' || status === 'applied')) continue;
+    // A transient failure (rate limit, outage) is retried on the next tick only while the action is still pending. One that ended it is reported.
+    const pending = ['awaiting_confirmation', 'escalated', 'approved'].includes(status ?? '');
+    const transient = !!out.error && /rate_limited|unavailable|timeout|network|5\d\d/.test(out.error);
+    if (transient && pending) continue;
+    // Refused while still pending: nothing ran and a later tick tries again, so it is announced once and stays unsettled.
+    if (out.error && pending) {
+      await waiting(row, out.error);
+      if (await svc.store.once(row.company_id, `action:${row.id}:pending-notice`, new Date(host.now()).toISOString())) await host.issues.comment(row.company_id, row.issue_id, `The approved Azure DevOps action could not be applied yet: ${out.error}. Nothing ran and it stays pending. ${String(out.content ?? '').slice(0, 300)}`).catch(() => {});
+      continue;
+    }
     const key = `action:${row.id}:settled`;
     if (!(await svc.store.once(row.company_id, key, new Date(host.now()).toISOString()))) continue;
     settled++;
-    const text = out.error
+    const text = /^(outcome|effect|effect_audit)_unrecorded$/.test(out.error ?? '')
+      // The advice stands before the cut: the action ran, so it must not read as a failure to apply.
+      ? `The approved Azure DevOps action ran, but its result was not saved. Check Azure DevOps before trying again. ${String(out.content ?? '').slice(0, 300)}`
+      : out.error === 'standing_interrupted'
+      ? String(out.content ?? '').slice(0, 300)
+      : transient
+      ? `The approved Azure DevOps action failed: ${out.error}. The change may have been made: check Azure DevOps before trying again. ${String(out.content ?? '').slice(0, 300)}`
+      : out.error
       ? `The approved Azure DevOps action could not be applied: ${out.error}. ${String(out.content ?? '').slice(0, 300)}`
       : `The approved Azure DevOps action was applied: ${String(out.content ?? '').slice(0, 300)}`;
     await host.issues.comment(row.company_id, row.issue_id, text).catch(() => {});

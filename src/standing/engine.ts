@@ -354,6 +354,19 @@ export async function proposeStanding(svc: Service, host: Host, run: RunCtx, raw
  * it. The outcome of the queue call itself is Azure DevOps's: a request already sent is never recalled.
  */
 export async function applyStandingAction(svc: Service, host: Host, run: RunCtx, id: string): Promise<ToolOut> {
+  // Set around the claim, so that only the call that holds the action reports an interruption: another call's failure says nothing about the run.
+  const own: { claim?: string; confirmed?: boolean } = {};
+  try { return await applyStanding(svc, host, run, id, own); }
+  catch (e) {
+    if (!own.claim) throw e;
+    // A claim whose reply was lost is ours only if the row carries it.
+    if (!own.confirmed && !(await host.db.query(`SELECT 1 AS x FROM ${NS}.action WHERE company_id=$1 AND id=$2 AND result->>'standingClaim'=$3`, [run.companyId, id, own.claim])).length) throw e;
+    host.log.error('standing apply interrupted after its claim', { error: String((e as Error)?.message ?? e).slice(0, 200), actionId: id });
+    return { content: `The standing run was interrupted and may have started (action ${id}). Nothing is retried; check Azure DevOps before trying again.`, error: 'standing_interrupted', data: { actionId: id } };
+  }
+}
+
+async function applyStanding(svc: Service, host: Host, run: RunCtx, id: string, own: { claim?: string; confirmed?: boolean }): Promise<ToolOut> {
   const companyId = run.companyId;
   const store = new StandingStore(host.db);
   const row = (await host.db.query<StandingRow>(`SELECT id,issue_id,agent_id,status,expires_at,args_redacted,result FROM ${NS}.action WHERE company_id=$1 AND id=$2 AND gate_mode='standing_policy'`, [companyId, id]))[0];
@@ -406,8 +419,10 @@ export async function applyStandingAction(svc: Service, host: Host, run: RunCtx,
   const verdict = await evaluateStandingRun(rev, request, host.now(), { enabled: sa0.enabled, hash: scopeHashOf(scopeOf(cfg0)), generation: gen0 }, () => loadFacts(port, request, rev.scope, a.definitionRevision));
   if (!verdict.ok) return refuseApply(verdict.code, rev.revision, rev.scope, false);
   // The claim: exactly one call moves the action from approved to applying.
-  const claimed = await host.db.execute(`UPDATE ${NS}.action SET status='applying' WHERE company_id=$1 AND id=$2 AND status='approved'`, [companyId, id]);
-  if (claimed.rowCount !== 1) return lostClaim();
+  own.claim = host.uuid();
+  const claimed = await host.db.execute(`UPDATE ${NS}.action SET status='applying', result=$3::jsonb WHERE company_id=$1 AND id=$2 AND status='approved'`, [companyId, id, JSON.stringify({ standingClaim: own.claim })]);
+  if (claimed.rowCount !== 1) { own.claim = undefined; return lostClaim(); }
+  own.confirmed = true;
   // The lease moves from this action's approval to applying. A lease that is not this action's, or not in approved state, refuses.
   if (!(await store.markLease(companyId, a.pipelineId, id, 'approved', 'applying'))) return refuseApply('open_action', rev.revision, rev.scope, true);
   // Awaited preparation after the claim: the configuration is observed now (a change retires the grant here), and the bound issue is read again.
