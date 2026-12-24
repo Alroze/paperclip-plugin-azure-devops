@@ -1,7 +1,7 @@
 import type { Service } from '../service.ts';
 import { TOOLS } from './catalog.ts';
 import { audit, checkRunQuota, fail, finish, requireRepo, roleAllowed, ToolError, type RunCtx, type ToolOut } from './common.ts';
-import { makeGatedTools, policyQueueAction, withApprovalLock } from './gate.ts';
+import { isLegacyPrApproval, makeGatedTools, policyQueueAction, withApprovalLock } from './gate.ts';
 import { makeExploreTools } from './explore.ts';
 import { makeTriggerTools } from './trigger.ts';
 import { makePlatformTools } from './platform.ts';
@@ -80,6 +80,7 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
   // 1. Approvers who did not decide in time: hand the decision to a person (a human-only card) or let the request lapse.
   const late = await host.db.query<Row>(`SELECT id,company_id,issue_id,agent_id,run_id,tool,interaction_id,status,gate_mode,approved_by_agent_id,args_redacted FROM ${NS}.action WHERE status='awaiting_approval' AND approval_deadline_at<$1 AND expires_at>$1 ORDER BY created_at LIMIT 20`, [new Date(host.now()).toISOString()]);
   for (const row of late) {
+    if (isLegacyPrApproval(row)) continue;
     try {
       await withApprovalLock(svc, row.company_id, typeof row.args_redacted.approvalScope === 'string' ? row.args_redacted.approvalScope : undefined, async () => {
         if (!(await host.db.query(`SELECT id FROM ${NS}.action WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`, [row.company_id, row.id])).length) return;
@@ -99,13 +100,19 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
           if (row.issue_id) await host.issues.comment(row.company_id, row.issue_id, `The merge approval request expired: no approver decided in ${cfg.approval.approvalTimeoutMinutes} minutes. Propose it again when an approver is available.`).catch(() => {});
           return;
         }
-        const claimed = await host.db.execute(`UPDATE ${NS}.action SET status='proposed' WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`, [row.company_id, row.id]);
-        if (!claimed.rowCount) return;
+        // The row stays awaiting_approval until the card is known: a failed attempt is simply repeated on the next tick, under the same card key.
         const card = await gate.humanCard(row.company_id, row.issue_id, row.id, row.tool === 'ado_pr_policy_queue_apply' ? `Decide: ${policyQueueAction(row.args_redacted)}? (no approver decided in time)` : row.tool === 'ado_pipeline_run_create' ? `Run pipeline ${String(row.args_redacted.pipelineId ?? '')} on ${String(row.args_redacted.branch ?? '')}? (no approver decided in time)` : `Approve ${String(row.args_redacted.repository ?? '')} !${String(row.args_redacted.prId ?? '')}? (no approver decided in time)`, 'The approvers did not decide in time, so the decision comes to the board. Check the details on this issue before approving.', 'Escalated to the board.');
-        const r = await host.db.execute(`UPDATE ${NS}.action SET status='escalated', escalated_at=$3::timestamptz, interaction_id=$4::uuid WHERE company_id=$1 AND id=$2 AND status='proposed'`, [row.company_id, row.id, new Date(host.now()).toISOString(), card]);
+        const r = await host.db.execute(`UPDATE ${NS}.action SET status='escalated', escalated_at=$3::timestamptz, interaction_id=$4::uuid WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`, [row.company_id, row.id, new Date(host.now()).toISOString(), card]);
         if (r.rowCount) await host.issues.comment(row.company_id, row.issue_id, 'No approver decided in time. The decision was escalated to the board on this issue.').catch(() => {});
       });
     } catch (e) { host.log.warn('escalation failed', { action: row.id, error: String((e as Error)?.message ?? e).slice(0, 200) }); }
+  }
+  // A pull request proposal whose card reply was lost: attach the card it already has, so a decision on it counts. Nothing is created here.
+  const unbound = await host.db.query<Row & { args_hash: string }>(`SELECT id,company_id,issue_id,tool,args_hash,args_redacted FROM ${NS}.action WHERE status='proposed' AND args_redacted->>'approvalScope' IS NOT NULL AND expires_at>$1 ORDER BY created_at LIMIT 20`, [new Date(host.now()).toISOString()]);
+  for (const row of unbound) {
+    if (isLegacyPrApproval(row)) continue;
+    try { await withApprovalLock(svc, row.company_id, String(row.args_redacted.approvalScope), () => gate.bindCard(row.company_id, row)); }
+    catch (e) { if (!(e instanceof ToolError && e.code === 'approval_busy')) host.log.warn('approval card could not be attached', { action: row.id, error: String((e as Error)?.message ?? e).slice(0, 200) }); }
   }
   // 2. Decided actions: a person resolved the card, or an approver approved (nothing more is needed in approvers mode).
   const rows = await host.db.query<Row>(

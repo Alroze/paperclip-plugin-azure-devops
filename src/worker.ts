@@ -9,6 +9,7 @@ import { parseConfig, validateConfig, type Config } from './config.ts';
 import { ChildCreateNotSent, type Db, type Host } from './host.ts';
 
 const REVIEW_REQUEST_ORIGIN = 'plugin:mzaferyahsi.azure-devops:staging-review';
+const APPROVAL_ORIGIN = 'plugin:mzaferyahsi.azure-devops:approval';
 const PIPELINE_EVENT_ORIGIN = 'plugin:mzaferyahsi.azure-devops:pipeline-event';
 import { NS } from './namespace.ts';
 import { noArrayParams } from './pg-array.ts';
@@ -18,6 +19,8 @@ import { ConfigError, Service } from './service.ts';
 import { ConfiguredCompanies } from './configured.ts';
 import { TOOLS } from './tools/catalog.ts';
 import { makeToolRunner, settleApprovedActions } from './tools/index.ts';
+import { ToolError } from './tools/common.ts';
+import { listApprovalLocks, recoverApprovalLock } from './tools/gate.ts';
 import { registerConnector } from './connector/register.ts';
 import { findPullRequests, resolveGitCredential, resolvePullRequest } from './connector/git.ts';
 import { loadConnectionInfo, type ConnectionsApi } from './connector/background.ts';
@@ -42,9 +45,18 @@ const requireBoard = (a: Actor | null | undefined, what: string): string => { if
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const requireCompany = (v: unknown): string => { if (typeof v !== 'string' || !UUID.test(v)) throw new BadRequest('companyId is required'); return v; };
 
-function createHost(ctx: PluginContext, db: Db): Host {
+export function createHost(ctx: PluginContext, db: Db): Host {
   const toRef = (i: { id: string; identifier?: string | null; status: string; assigneeAgentId?: string | null; title?: string; description?: string | null; parentId?: string | null }) =>
     ({ id: i.id, identifier: i.identifier ?? '', status: i.status, assigneeAgentId: i.assigneeAgentId ?? null, title: i.title, description: i.description ?? undefined, parentId: i.parentId });
+  const childByOrigin = async (companyId: string, parentId: string, originKind: string, originId: string) => {
+    const issues = await ctx.issues.list({ companyId, originKind: originKind as never, originId, includePluginOperations: true, limit: 2 });
+    const issue = issues.find((i) => i.parentId === parentId);
+    return issue ? toRef(issue) : null;
+  };
+  const toInteraction = (x: unknown) => {
+    const i = x as { status: string; result?: { outcome?: string } | null; resolvedByUserId?: string | null; resolvedByAgentId?: string | null; id: string } | undefined;
+    return i ? { id: i.id, status: i.status, outcome: i.result?.outcome ?? null, resolvedByUserId: i.resolvedByUserId ?? null, resolvedByAgentId: i.resolvedByAgentId ?? null } : null;
+  };
   const connections = (ctx as never as { connections?: ConnectionsApi }).connections;
   return {
     db, now: () => Date.now(), uuid: () => randomUUID(),
@@ -72,11 +84,8 @@ function createHost(ctx: PluginContext, db: Db): Host {
         const r = await db.query<{ id: string; identifier: string; status: string; assignee_agent_id: string | null; title: string }>(`SELECT id, identifier, status, assignee_agent_id, title FROM public.issues WHERE company_id=$1 AND parent_id=$2 AND origin_kind=$3 AND origin_id=$4 LIMIT 1`, [companyId, parentIssueId, PIPELINE_EVENT_ORIGIN, originId]);
         return r[0] ? { id: r[0].id, identifier: r[0].identifier, status: r[0].status, assigneeAgentId: r[0].assignee_agent_id, title: r[0].title } : null;
       },
-      async findReviewRequest(companyId, parentId, originId) {
-        const issues = await ctx.issues.list({ companyId, originKind: REVIEW_REQUEST_ORIGIN, originId, includePluginOperations: true, limit: 2 });
-        const issue = issues.find((i) => i.parentId === parentId);
-        return issue ? toRef(issue) : null;
-      },
+      findReviewRequest: (companyId, parentId, originId) => childByOrigin(companyId, parentId, REVIEW_REQUEST_ORIGIN, originId),
+      findApprovalTask: (companyId, parentId, actionId) => childByOrigin(companyId, parentId, APPROVAL_ORIGIN, actionId),
       // A private or unreadable issue is reported as missing: the plugin must not fail a whole sync because one issue is off limits.
       async get(companyId, issueId) { try { const i = await ctx.issues.get(issueId, companyId); return i ? toRef(i as never) : null; } catch { return null; } },
       async blockers(companyId, issueId) { const r = await ctx.issues.relations.get(issueId, companyId); return r.blockedBy.map((b) => ({ id: b.id, identifier: b.identifier ?? '', status: b.status })); },
@@ -91,7 +100,7 @@ function createHost(ctx: PluginContext, db: Db): Host {
       async setStatus(companyId, issueId, status) { await ctx.issues.update(issueId, { status: status as never }, companyId); },
       async wake(companyId, issueId, reason, idempotencyKey) { await ctx.issues.requestWakeup(issueId, companyId, { reason, contextSource: 'azure-devops', idempotencyKey }); },
       async requestConfirmation(companyId, issueId, c) {
-        const r = await ctx.issues.requestConfirmation(issueId, { idempotencyKey: c.idempotencyKey.slice(0, 250), title: 'Azure DevOps action', continuationPolicy: 'wake_assignee', ...(c.humanOnly === false ? {} : { resolverPolicy: 'human_only' }), payload: { version: 1, prompt: c.prompt.slice(0, 990), acceptLabel: c.acceptLabel, rejectLabel: c.rejectLabel, detailsMarkdown: c.detailsMarkdown.slice(0, 19000), supersedeOnUserComment: false } } as never, companyId);
+        const r = await ctx.issues.requestConfirmation(issueId, { idempotencyKey: c.idempotencyKey.slice(0, 250), title: 'Azure DevOps action', continuationPolicy: 'wake_assignee', ...(c.humanOnly === false ? {} : { resolverPolicy: 'human_only' }), payload: { version: 1, prompt: c.prompt.slice(0, 990), acceptLabel: c.acceptLabel, rejectLabel: c.rejectLabel, detailsMarkdown: c.detailsMarkdown.slice(0, 19000), supersedeOnUserComment: false } } as never, companyId, c.authorAgentId ? { authorAgentId: c.authorAgentId } : undefined);
         return { id: r.id };
       },
       async createChild(companyId, parentId, c) {
@@ -99,7 +108,7 @@ function createHost(ctx: PluginContext, db: Db): Host {
         if (!parent && (c.pipelineEventOriginId || c.reviewRequestOriginId)) throw new ChildCreateNotSent('parent unavailable before create');
         const r = await ctx.issues.create({ companyId, parentId, ...(parent?.projectId ? { projectId: parent.projectId } : {}), title: c.title.slice(0, 200), description: c.description.slice(0, 19000), assigneeAgentId: c.assigneeAgentId, status: 'todo', ...(c.pipelineEventOriginId ? { originKind: PIPELINE_EVENT_ORIGIN, originId: c.pipelineEventOriginId }
           : c.reviewRequestOriginId ? { originKind: REVIEW_REQUEST_ORIGIN, originId: c.reviewRequestOriginId }
-          : { originKind: 'plugin:mzaferyahsi.azure-devops:approval' }) } as never)
+          : { originKind: APPROVAL_ORIGIN, ...(c.approvalOriginId ? { originId: c.approvalOriginId } : {}) }) } as never)
           .catch((e: unknown) => {
             // A capability denial is a definite refusal: the create was never attempted, so the claims may be released.
             // Any other error keeps the unknown-outcome path (reconcile, never recreate).
@@ -109,9 +118,15 @@ function createHost(ctx: PluginContext, db: Db): Host {
         return toRef(r as never);
       },
       async interaction(companyId, issueId, interactionId) {
-        const list = await ctx.issues.listInteractions(issueId, companyId);
-        const i = list.find((x) => x.id === interactionId) as ({ status: string; result?: { outcome?: string } | null; resolvedByUserId?: string | null; resolvedByAgentId?: string | null; id: string } | undefined);
-        return i ? { id: i.id, status: i.status, outcome: i.result?.outcome ?? null, resolvedByUserId: i.resolvedByUserId ?? null, resolvedByAgentId: i.resolvedByAgentId ?? null } : null;
+        return toInteraction((await ctx.issues.listInteractions(issueId, companyId)).find((x) => x.id === interactionId));
+      },
+      async interactionByKey(companyId, issueId, idempotencyKey) {
+        return toInteraction((await ctx.issues.listInteractions(issueId, companyId)).find((x) => x.idempotencyKey === idempotencyKey.slice(0, 250)));
+      },
+      async withdrawInteraction(companyId, issueId, interactionId, reason) {
+        const issues = ctx.issues as typeof ctx.issues & { withdrawInteraction?: (issueId: string, interactionId: string, input: { reason: string }, companyId: string) => Promise<unknown> };
+        if (!issues.withdrawInteraction) throw new ToolError('withdrawal_unavailable', 'Host SDK withdrawal bridge required');
+        await issues.withdrawInteraction(issueId, interactionId, { reason }, companyId);
       },
     },
     metric: (name, value, tags) => { ctx.metrics.write(name, value, tags).catch(() => {}); },
@@ -479,6 +494,25 @@ const plugin = definePlugin({
       const d = bundleDeps(svc, companyId, cfg); const b = await d.bundles.get(companyId, id);
       if (!b) throw new BadRequest('No such release bundle');
       return revokeBundle(d, b, `user:${by}`, reason);
+    });
+    // A worker that dies inside an approval change leaves its lock behind. A person lists such locks, then releases one by its exact timestamp and owner.
+    ctx.actions.register('approval-locks', async (p, a) => {
+      requireBoard(a.actor, 'list approval locks');
+      return { locks: await listApprovalLocks(svc, requireCompany(a.companyId ?? p.companyId)) };
+    });
+    ctx.actions.register('recover-approval-lock', async (p, a) => {
+      const by = requireBoard(a.actor, 'recover an approval lock');
+      const companyId = requireCompany(a.companyId ?? p.companyId);
+      const reason = typeof p.reason === 'string' ? p.reason.trim().slice(0, 300) : '';
+      const { scope, at, owner } = p as { scope?: unknown; at?: unknown; owner?: unknown };
+      if (typeof scope !== 'string' || !/^[0-9a-f]{64}$/.test(scope) || typeof owner !== 'string' || !UUID.test(owner) || typeof at !== 'string' || Number.isNaN(Date.parse(at)) || !reason) throw new BadRequest('scope, at, owner (as listed by approval-locks) and reason are required');
+      const record = (outcome: string) => svc.store.audit({ id: host.uuid(), companyId, at: new Date(host.now()).toISOString(), action: 'recover-approval-lock', target: { scope, at, owner }, outcome, detail: { by: `user:${by}`, reason } });
+      await record('requested'); // no record, no recovery
+      try {
+        const released = await recoverApprovalLock(svc, companyId, scope, at, owner);
+        await record(released ? 'released' : 'refused:not_the_holder').catch(() => {});
+        return { released };
+      } catch (e) { await record(`refused:${e instanceof ToolError ? e.code : 'error'}`).catch(() => {}); throw e; }
     });
     ctx.data.register('release-bundles', async (p) => {
       const companyId = requireCompany(p.companyId);

@@ -7,7 +7,10 @@ import { Service } from '../src/service.ts';
 import { makeToolRunner, settleApprovedActions } from '../src/tools/index.ts';
 import { parseConfig, validateConfig } from '../src/config.ts';
 import { NS } from '../src/namespace.ts';
-import { hashArgs, withApprovalLock } from '../src/tools/gate.ts';
+import { hashArgs, listApprovalLocks, recoverApprovalLock, withApprovalLock } from '../src/tools/gate.ts';
+import { createTestHarness } from '@paperclipai/plugin-sdk/testing';
+import plugin from '../src/worker.ts';
+import manifest from '../manifest.json' with { type: 'json' };
 
 const SECURITY = 'a0000000-0000-4000-8000-000000000004';
 const CEO = 'a0000000-0000-4000-8000-000000000005';
@@ -979,10 +982,21 @@ ok("policy 'reviewers' refresh: the head evaluations' pusher is read again befor
   assert.equal(fake.calls.filter((c) => c.method === 'PATCH' && c.path.includes(`ev-${prId}-b`)).length, 0, 'the second evaluation was not requeued');
 });
 
+const actionRow = async (id: string) => (await h!.pg.query<{ status: string; interaction_id: string | null; approval_issue_id: string | null; args_redacted: Record<string, any>; result: any }>(`SELECT status,interaction_id,approval_issue_id,args_redacted,result FROM ${NS}.action WHERE id=$1`, [id]))[0]!;
+const actionsOf = (prId: number) => h!.pg.query<{ id: string; status: string }>(`SELECT id,status FROM ${NS}.action WHERE args_redacted->>'prId'=$1 ORDER BY created_at`, [String(prId)]);
+const cardsOf = (issueId: string) => [...h!.interactions.values()].filter((c) => c.issueId === issueId);
+const withdrawable = () => { h!.host.issues.withdrawInteraction = async (_c, _i, id) => { const c = h!.interactions.get(id)!; c.status = 'cancelled'; c.outcome = 'withdrawn'; }; return () => { delete h!.host.issues.withdrawInteraction; }; };
+/** Fail one host call `times` times; `after`: the call commits first and only its reply is lost. */
+function failing(name: 'requestConfirmation' | 'createChild' | 'interactionByKey' | 'findApprovalTask' | 'comment', times: number, after = false): () => void {
+  const issues = h!.host.issues as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>; const original = issues[name]!;
+  issues[name] = async (...a) => { if (times-- <= 0) return original(...a); if (after) await original(...a); throw new Error(`${name} failed`); };
+  return () => { issues[name] = original; };
+}
+
 ok('ALR-173: identical pending requests reuse their action, card and task without changing approval-bound parameters', async () => {
   for (const mode of ['board', 'approvers']) {
     setMode(approval({ mode }));
-    const { prId } = await readyPr(`ENG-173-${mode}`, `alice/eng-173-${mode}`);
+    const { issue, prId } = await readyPr(`ENG-173-${mode}`, `alice/eng-173-${mode}`);
     await review(prId, REVIEWER_AGENT); await review(prId, SECURITY);
     const args = { prId, repository: 'widgets', reason: 'ready', mergeStrategy: 'squash' };
     const first = await run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT));
@@ -994,23 +1008,30 @@ ok('ALR-173: identical pending requests reuse their action, card and task withou
     assert.equal(data(again).interactionId, data(first).interactionId ?? null);
     const stored = (await h!.pg.query<{ args_redacted: Record<string, unknown> }>(`SELECT args_redacted FROM ${NS}.action WHERE id=$1`, [data(first).actionId]))[0]!;
     assert.equal(stored.args_redacted.strategy, 'squash'); assert.equal(stored.args_redacted.reason, 'ready');
+    // Same head, anything else different: refused by name, nothing dropped or merged, and still one visible request.
     for (const change of [{ mergeStrategy: 'rebase' }, { deleteSourceBranch: false }, { transitionWorkItems: true }, { reason: 'different' }]) {
       const changed = await run('ado_pr_complete_apply', { ...args, ...change }, ctx(OPERATOR_AGENT));
-      assert.equal(changed.error, undefined, JSON.stringify(changed));
-      assert.notEqual(data(changed).actionId, data(first).actionId);
+      assert.equal(changed.error, 'approval_conflict', JSON.stringify(changed));
+      assert.ok(String(changed.content).includes(data(first).actionId)); assert.match(String(changed.content), /from you/);
     }
     const otherActor = await run('ado_pr_complete_apply', args, ctx(AUTHOR_AGENT));
     if (mode === 'board') assert.equal(otherActor.error, 'role_denied');
-    else {
-      assert.equal(otherActor.error, undefined, JSON.stringify(otherActor));
-      assert.notEqual(data(otherActor).actionId, data(first).actionId);
-    }
+    else { assert.equal(otherActor.error, 'approval_conflict'); assert.match(String(otherActor.content), /from another agent/); }
+    assert.equal(h!.interactions.size, cards); assert.equal(h!.issues.size, issues);
+    assert.equal((await actionRow(data(first).actionId)).status, mode === 'board' ? 'awaiting_confirmation' : 'awaiting_approval', 'a refused variant leaves the open request alone');
+    // Another configuration makes the open request undecidable, so it is retired before the new one is shown.
     setMode(approval({ mode, approverAgentIds: [TECH_LEAD] }));
-    const policy = await run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT));
-    assert.equal(policy.error, undefined, JSON.stringify(policy));
-    assert.notEqual(data(policy).actionId, data(first).actionId);
+    const undo = withdrawable();
+    try {
+      const policy = await run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT));
+      assert.equal(policy.error, undefined, JSON.stringify(policy));
+      assert.notEqual(data(policy).actionId, data(first).actionId);
+    } finally { undo(); }
+    const visible = [...cardsOf(issue.id).filter((c) => c.status === 'pending'), ...[...h!.issues.values()].filter((x) => x.parentId === issue.id && x.status === 'todo')];
+    assert.equal(visible.length, 1, 'exactly one open request is visible');
     assert.equal((await run('ado_pr_approval_post', { actionId: data(first).actionId, decision: 'approve' }, ctx(TECH_LEAD))).error, 'state_changed');
     assert.equal((await run('ado_pr_complete_apply', { actionId: data(first).actionId }, ctx(OPERATOR_AGENT))).error, 'state_changed');
+    assert.equal((await actionRow(data(first).actionId)).status, 'expired');
   }
 });
 
@@ -1101,19 +1122,98 @@ ok('ALR-173: task withdrawal failure revokes the stale action and blocks a repla
   assert.equal(h!.issues.size, issues + 1); assert.equal(pr.status, 'active');
 });
 
-ok('ALR-173: unknown task creation outcomes never become executable or create duplicate tasks on retry', async () => {
+ok('ALR-173: a task whose creation reply is lost is found by its action id: one task, one decidable action', async () => {
   setMode(approval());
   const { prId, pr } = await readyPr('ENG-173-lost', 'alice/eng-173-lost');
   await review(prId, REVIEWER_AGENT); await review(prId, SECURITY);
   const args = { prId, repository: 'widgets' }; const issues = h!.issues.size;
   h!.childIssues.lostReplies = 1;
-  assert.equal((await run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT))).error, 'tool_failed');
-  assert.equal(h!.issues.size, issues + 1);
-  assert.equal((await run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT))).error, 'approval_incomplete');
-  const row = (await h!.pg.query<{ id: string }>(`SELECT id FROM ${NS}.action WHERE args_redacted->>'prId'=$1 AND status='proposed'`, [String(prId)]))[0]!;
-  assert.equal((await run('ado_pr_complete_apply', { actionId: row.id }, ctx(OPERATOR_AGENT))).error, 'approval_incomplete');
-  assert.equal((await run('ado_pr_approval_post', { actionId: row.id, decision: 'approve' }, ctx(CEO))).error, 'wrong_state');
+  const first = await run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT));
+  assert.equal(first.error, undefined, JSON.stringify(first)); assert.equal(h!.issues.size, issues + 1);
+  const row = await actionRow(data(first).actionId);
+  assert.equal(row.status, 'awaiting_approval'); assert.equal(h!.issues.get(row.approval_issue_id!)!.approvalOriginId, data(first).actionId);
+  assert.equal(data(await run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT))).actionId, data(first).actionId);
   assert.equal(h!.issues.size, issues + 1); assert.equal(pr.status, 'active');
+});
+
+ok('ALR-173: when neither task nor comment can be created, a retry asks again under the same action, and the deadline still escalates', async () => {
+  setMode(approval({ approvalTimeoutMinutes: 15 }));
+  const { issue, prId } = await readyPr('ENG-173-ask', 'alice/eng-173-ask');
+  await review(prId, REVIEWER_AGENT); await review(prId, SECURITY);
+  const args = { prId, repository: 'widgets' }; const issues = h!.issues.size;
+  // The task was created, but its reply, the lookup and the comment all failed.
+  const undo = [failing('createChild', 1, true), failing('findApprovalTask', 1), failing('comment', 1)];
+  try { assert.equal((await run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT))).error, 'tool_failed'); } finally { undo.forEach((f) => f()); }
+  const [row] = await actionsOf(prId); assert.equal(row!.status, 'awaiting_approval');
+  const retry = await run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT));
+  assert.equal(retry.error, undefined, JSON.stringify(retry)); assert.equal(data(retry).actionId, row!.id);
+  assert.equal(h!.issues.size, issues + 1, 'the lost task is reused'); assert.ok((await actionRow(row!.id)).approval_issue_id);
+  assert.match(String((await run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT))).content), /Already awaiting/);
+  h!.now.t += 16 * 60_000; await settleApprovedActions(svc, run);
+  assert.equal((await actionRow(row!.id)).status, 'escalated'); assert.equal(cardsOf(issue.id).length, 1);
+});
+
+ok('ALR-173: a failed first card is retried under the same action and key; a card that did land is attached, never doubled', async () => {
+  setMode(approval());
+  for (const landed of [false, true]) {
+    const { issue, prId, pr } = await readyPr(`ENG-173-card-${landed}`, `alice/eng-173-card-${landed}`);
+    const args = { prId, repository: 'widgets', reason: 'dup' };
+    const undo = [failing('requestConfirmation', 1, landed), failing('interactionByKey', 1)];
+    try { assert.equal((await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT))).error, 'tool_failed'); } finally { undo.forEach((f) => f()); }
+    const [row] = await actionsOf(prId); assert.equal(row!.status, 'proposed'); assert.equal(cardsOf(issue.id).length, landed ? 1 : 0);
+    assert.equal((await run('ado_pr_abandon_apply', { actionId: row!.id }, ctx(OPERATOR_AGENT))).error, 'approval_incomplete', 'not executable while unconfirmed');
+    assert.equal((await run('ado_pr_abandon_apply', { ...args, reason: 'other' }, ctx(OPERATOR_AGENT))).error, 'approval_conflict');
+    if (landed) await settleApprovedActions(svc, run); // the job attaches it even if the proposer never returns
+    const retry = await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT));
+    assert.equal(retry.error, undefined, JSON.stringify(retry)); assert.equal(data(retry).actionId, row!.id);
+    assert.equal(cardsOf(issue.id).length, 1); assert.equal((await actionsOf(prId)).length, 1);
+    const card = cardsOf(issue.id)[0]!; assert.equal((await actionRow(row!.id)).interaction_id, card.id);
+    card.status = 'accepted'; card.outcome = 'accepted'; card.resolvedByUserId = 'board-user';
+    await settleApprovedActions(svc, run); assert.equal(pr.status, 'abandoned');
+  }
+});
+
+ok('ALR-173: a card that landed without being recorded is withdrawn when the head moves', async () => {
+  setMode(approval());
+  const { issue, prId, pr } = await readyPr('ENG-173-orphan', 'alice/eng-173-orphan');
+  const args = { prId, repository: 'widgets' };
+  const undo = [failing('requestConfirmation', 1, true), failing('interactionByKey', 1)];
+  try { assert.equal((await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT))).error, 'tool_failed'); } finally { undo.forEach((f) => f()); }
+  pr.lastMergeSourceCommit = { commitId: 'e'.repeat(40) };
+  assert.equal((await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT))).error, 'withdrawal_unavailable');
+  const restore = withdrawable();
+  try { assert.equal((await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT))).error, undefined); } finally { restore(); }
+  assert.deepEqual(cardsOf(issue.id).map((c) => c.status), ['cancelled', 'pending']);
+});
+
+ok('ALR-173: escalation survives failed card calls, for pull requests and pipeline runs alike', async () => {
+  setMode(approval({ approvalTimeoutMinutes: 15, pipelineRunsByApprovers: true }));
+  const { issue, prId } = await readyPr('ENG-173-esc', 'alice/eng-173-esc');
+  await review(prId, REVIEWER_AGENT); await review(prId, SECURITY);
+  const first = await run('ado_pr_complete_apply', { prId, repository: 'widgets' }, ctx(OPERATOR_AGENT));
+  // The same ledger state for a run of a protected pipeline, which has no pull request scope and no lock.
+  const pipeline = h!.host.uuid();
+  await h!.pg.execute(`INSERT INTO ${NS}.action (id,company_id,issue_id,agent_id,tool,args_hash,args_redacted,risk_class,status,created_at,expires_at,idempotency_key,gate_mode,approval_deadline_at)
+    SELECT $2::uuid,company_id,issue_id,agent_id,'ado_pipeline_run_create','x','{"pipelineId":77,"branch":"main"}'::jsonb,risk_class,status,created_at,expires_at,$2::text,gate_mode,approval_deadline_at FROM ${NS}.action WHERE id=$1`, [data(first).actionId, pipeline]);
+  h!.now.t += 16 * 60_000;
+  const undo = [failing('requestConfirmation', 2), failing('interactionByKey', 2)];
+  try { await settleApprovedActions(svc, run); } finally { undo.forEach((f) => f()); }
+  for (const id of [data(first).actionId, pipeline]) assert.equal((await actionRow(id)).status, 'awaiting_approval', 'nothing is stranded');
+  await settleApprovedActions(svc, run);
+  for (const id of [data(first).actionId, pipeline]) assert.equal((await actionRow(id)).status, 'escalated');
+  assert.equal(cardsOf(issue.id).length, 2);
+  await h!.pg.execute(`DELETE FROM ${NS}.action WHERE id=$1`, [pipeline]);
+});
+
+ok('ALR-173: rewording the reason does not get around the cooldown after a rejection', async () => {
+  setMode(approval());
+  const { issue, prId } = await readyPr('ENG-173-cooldown', 'alice/eng-173-cooldown');
+  const args = { prId, repository: 'widgets', reason: 'one' };
+  await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT));
+  const card = cardsOf(issue.id)[0]!; card.status = 'rejected'; card.outcome = 'rejected'; card.resolvedByUserId = 'board-user';
+  await settleApprovedActions(svc, run);
+  assert.equal((await run('ado_pr_abandon_apply', { ...args, reason: 'two' }, ctx(OPERATOR_AGENT))).error, 'recently_rejected');
+  assert.equal(cardsOf(issue.id).length, 1);
 });
 
 ok('ALR-173: concurrent callers across service instances share a durable lock, then reuse the winner', async () => {
@@ -1174,7 +1274,7 @@ ok('ALR-173: abandonment checks the exact head again immediately before dispatch
   assert.equal(fake.calls.slice(calls).filter((call) => call.method === 'PATCH' && (call.body as { status?: string })?.status === 'abandoned').length, 0);
 });
 
-ok('ALR-173: legacy pending approvals are not guessed into a scope or duplicated', async () => {
+ok('ALR-173: corrupted new-format scope metadata is not mistaken for a valid base-format approval', async () => {
   setMode(approval());
   const { prId } = await readyPr('ENG-173-legacy', 'alice/eng-173-legacy');
   const args = { prId, repository: 'widgets' };
@@ -1186,26 +1286,225 @@ ok('ALR-173: legacy pending approvals are not guessed into a scope or duplicated
   assert.equal(h!.interactions.size, cards);
   const row = (await h!.pg.query<{ status: string }>(`SELECT status FROM ${NS}.action WHERE id=$1`, [data(first).actionId]))[0]!;
   assert.equal(row.status, 'awaiting_confirmation');
+  const card = h!.interactions.get(data(first).interactionId)!; card.status = 'cancelled'; card.outcome = 'withdrawn';
+  await h!.pg.execute(`UPDATE ${NS}.action SET status='expired', result='{"withdrawalPending":false,"reconciliationReason":"card withdrawn; no execution occurred"}'::jsonb WHERE id=$1`, [data(first).actionId]);
+  const retry = await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT));
+  assert.equal(retry.error, undefined, JSON.stringify(retry)); assert.equal(h!.interactions.size, cards + 1);
 });
 
-ok('ALR-173: a lost dual-control card reply blocks approval, replay and replacement instead of leaking an executable action', async () => {
+ok('ALR-173: a lost dual-control card reply is recovered at once; a failed card leaves the request open for the next approver call', async () => {
   setMode(approval({ mode: 'both' }));
-  const { prId, pr } = await readyPr('ENG-173-card-lost', 'alice/eng-173-card-lost');
+  for (const landed of [true, false]) {
+    const { issue, prId, pr } = await readyPr(`ENG-173-both-${landed}`, `alice/eng-173-both-${landed}`);
+    await review(prId, REVIEWER_AGENT); await review(prId, SECURITY);
+    const first = await run('ado_pr_complete_apply', { prId, repository: 'widgets' }, ctx(OPERATOR_AGENT));
+    const actionId = data(first).actionId; const decide = { actionId, decision: 'approve', headCommit: pr.lastMergeSourceCommit.commitId };
+    const undo = failing('requestConfirmation', 1, landed);
+    try { assert.equal((await run('ado_pr_approval_post', decide, ctx(CEO))).error, landed ? undefined : 'tool_failed'); } finally { undo(); }
+    if (!landed) {
+      assert.equal((await actionRow(actionId)).status, 'awaiting_approval');
+      assert.equal((await run('ado_pr_approval_post', decide, ctx(TECH_LEAD))).error, undefined);
+    }
+    const row = await actionRow(actionId);
+    assert.equal(row.status, 'awaiting_confirmation'); assert.deepEqual(cardsOf(issue.id).map((c) => c.id), [row.interaction_id]);
+    assert.equal(pr.status, 'active', 'a person still decides');
+  }
+});
+
+ok('ALR-173: failed withdrawal survives head rollback, then supported withdrawal retires the card before replacement', async () => {
+  setMode(approval());
+  const { prId, pr } = await readyPr('ENG-173-rollback', 'alice/eng-173-rollback');
+  const args = { prId, repository: 'widgets' };
+  const first = await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT));
+  const card = h!.interactions.get(data(first).interactionId)!;
+  const head = pr.lastMergeSourceCommit.commitId; const cards = h!.interactions.size;
+  pr.lastMergeSourceCommit = { commitId: '7'.repeat(40) };
+  assert.equal((await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT))).error, 'withdrawal_unavailable');
+  pr.lastMergeSourceCommit = { commitId: head };
+  assert.equal((await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT))).error, 'withdrawal_unavailable');
+  assert.equal(h!.interactions.size, cards); assert.equal(card.status, 'pending');
+  let replacement = '';
+  h!.host.issues.withdrawInteraction = async (_companyId, issueId, interactionId, reason) => {
+    assert.equal(card.issueId, issueId); assert.equal(card.id, interactionId);
+    replacement = /replacement action ([\w-]+)/.exec(reason)![1]!;
+    card.status = 'cancelled'; card.outcome = 'withdrawn';
+  };
+  try {
+    const retry = await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT));
+    assert.equal(retry.error, undefined, JSON.stringify(retry));
+    assert.equal(data(retry).actionId, replacement); assert.equal(h!.interactions.size, cards + 1);
+    assert.equal(data(await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT))).actionId, replacement);
+    card.status = 'accepted'; card.outcome = 'accepted'; card.resolvedByUserId = 'board-user';
+    assert.equal((await run('ado_pr_abandon_apply', { actionId: data(first).actionId }, ctx(OPERATOR_AGENT))).error, 'action_expired');
+    assert.equal((await run('ado_pr_approval_post', { actionId: data(first).actionId, decision: 'approve' }, ctx(CEO))).error, 'not_an_approver_action');
+    assert.equal(pr.status, 'active');
+  } finally { delete h!.host.issues.withdrawInteraction; }
+});
+
+ok('ALR-173: ordinary expiry cannot orphan a pending card, even at the same head', async () => {
+  setMode(approval());
+  const { prId } = await readyPr('ENG-173-expired-card', 'alice/eng-173-expired-card');
+  const args = { prId, repository: 'widgets' };
+  const first = await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT));
+  const cards = h!.interactions.size;
+  await h!.pg.execute(`UPDATE ${NS}.action SET expires_at=$2 WHERE id=$1`, [data(first).actionId, new Date(h!.host.now() - 1).toISOString()]);
+  assert.equal((await run('ado_pr_abandon_apply', { actionId: data(first).actionId }, ctx(OPERATOR_AGENT))).error, 'action_expired');
+  assert.equal((await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT))).error, 'withdrawal_unavailable');
+  h!.host.issues.withdrawInteraction = async () => { throw new Error('withdrawal failed'); };
+  try {
+    assert.equal((await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT))).error, 'tool_failed');
+    assert.equal(h!.interactions.size, cards);
+    h!.host.issues.withdrawInteraction = async (_c, _i, interactionId) => {
+      const card = h!.interactions.get(interactionId)!; card.status = 'cancelled'; card.outcome = 'withdrawn';
+    };
+    const retry = await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT));
+    assert.equal(retry.error, undefined, JSON.stringify(retry)); assert.equal(h!.interactions.size, cards + 1);
+  } finally { delete h!.host.issues.withdrawInteraction; }
+});
+
+ok('ALR-173: successful dual-control card withdrawal precedes replacement and refuses the stale approver decision and application', async () => {
+  setMode(approval({ mode: 'both' }));
+  const { prId, pr } = await readyPr('ENG-173-both-withdraw', 'alice/eng-173-both-withdraw');
   await review(prId, REVIEWER_AGENT); await review(prId, SECURITY);
   const args = { prId, repository: 'widgets' };
   const first = await run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT));
-  const actionId = data(first).actionId; const cards = h!.interactions.size;
-  const original = h!.host.issues.requestConfirmation;
-  h!.host.issues.requestConfirmation = async (...params) => { await original(...params); throw new Error('lost card reply'); };
-  try {
-    assert.equal((await run('ado_pr_approval_post', { actionId, decision: 'approve', headCommit: pr.lastMergeSourceCommit.commitId }, ctx(CEO))).error, 'tool_failed');
-  } finally { h!.host.issues.requestConfirmation = original; }
-  assert.equal(h!.interactions.size, cards + 1);
-  assert.equal((await run('ado_pr_approval_post', { actionId, decision: 'approve', headCommit: pr.lastMergeSourceCommit.commitId }, ctx(CEO))).error, 'wrong_state');
-  assert.equal((await run('ado_pr_complete_apply', { actionId }, ctx(OPERATOR_AGENT))).error, 'approval_incomplete');
-  assert.equal((await run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT))).error, 'approval_incomplete');
-  pr.lastMergeSourceCommit = { commitId: '5'.repeat(40) };
+  const actionId = data(first).actionId;
+  assert.equal((await run('ado_pr_approval_post', { actionId, decision: 'approve', headCommit: pr.lastMergeSourceCommit.commitId }, ctx(CEO))).error, undefined);
+  const prior = [...h!.interactions.values()].at(-1)!;
+  pr.lastMergeSourceCommit = { commitId: '8'.repeat(40) };
   await review(prId, REVIEWER_AGENT); await review(prId, SECURITY);
-  assert.equal((await run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT))).error, 'approval_incomplete');
-  assert.equal(h!.interactions.size, cards + 1); assert.equal(pr.status, 'active');
+  let replacementId = '';
+  h!.host.issues.withdrawInteraction = async (_companyId, _issueId, interactionId, reason) => {
+    assert.equal(interactionId, prior.id);
+    replacementId = /replacement action ([\w-]+)/.exec(reason)![1]!;
+    prior.status = 'cancelled'; prior.outcome = 'withdrawn';
+  };
+  try {
+    const replacement = await run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT));
+    assert.equal(replacement.error, undefined, JSON.stringify(replacement));
+    assert.equal(data(replacement).actionId, replacementId); assert.equal(prior.status, 'cancelled');
+    assert.equal((await run('ado_pr_approval_post', { actionId, decision: 'approve', headCommit: pr.lastMergeSourceCommit.commitId }, ctx(CEO))).error, 'wrong_state');
+    assert.equal((await run('ado_pr_complete_apply', { actionId }, ctx(OPERATOR_AGENT))).error, 'action_expired');
+    assert.equal(pr.status, 'active');
+  } finally { delete h!.host.issues.withdrawInteraction; }
 });
+
+const OLD = 11 * 60_000;
+/** The lock a worker left behind when it died: taken by an owner this process does not know. */
+async function strand(actionId: string, age = OLD) {
+  const scope = (await actionRow(actionId)).args_redacted.approvalScope as string; const owner = h!.host.uuid(); const at = new Date(h!.host.now() - age).toISOString();
+  assert.equal(await svc.store.once(COMPANY, `approval:${scope}`, at, owner), true);
+  return { scope, at, owner };
+}
+
+ok('ALR-173: lock recovery needs the exact company, time and owner, a dead owner and a 10 minute old lock', async () => {
+  setMode(approval());
+  const { prId } = await readyPr('ENG-173-recovery', 'alice/eng-173-recovery');
+  const first = await run('ado_pr_abandon_apply', { prId, repository: 'widgets' }, ctx(OPERATOR_AGENT));
+  const { scope, at, owner } = await strand(data(first).actionId);
+  assert.equal(await recoverApprovalLock(svc, COMPANY, scope, at, h!.host.uuid()), false);
+  assert.equal(await recoverApprovalLock(svc, h!.host.uuid(), scope, at, owner), false);
+  assert.equal(await recoverApprovalLock(svc, COMPANY, scope, new Date(Date.parse(at) - 1).toISOString(), owner), false);
+  assert.deepEqual((await listApprovalLocks(svc, COMPANY)).map((l) => [l.scope, l.at, l.owner, l.recoverable, l.actions[0]!.id]), [[scope, at, owner, true, data(first).actionId]]);
+  assert.equal(await recoverApprovalLock(svc, COMPANY, scope, at, owner), true);
+  const young = await strand(data(first).actionId, 1000);
+  await assert.rejects(recoverApprovalLock(svc, COMPANY, young.scope, young.at, young.owner), { code: 'approval_busy' });
+  assert.equal(await recoverApprovalLock(svc, COMPANY, scope, at, owner), false, 'the lock of a newer owner is not touched');
+  await svc.store.forget(COMPANY, `approval:${scope}`);
+  await withApprovalLock(svc, COMPANY, scope, async () => {
+    h!.now.t += OLD;
+    const [live] = await listApprovalLocks(svc, COMPANY); assert.equal(live!.recoverable, false);
+    await assert.rejects(recoverApprovalLock(svc, COMPANY, scope, live!.at, live!.owner), /running operation/);
+  });
+  assert.deepEqual(await listApprovalLocks(svc, COMPANY), []);
+});
+
+ok('ALR-173: a decision made while the lock was stuck is honoured after a person releases it through the worker action', async () => {
+  setMode(approval());
+  const board = { type: 'user', userId: 'board-user' } as never;
+  const harness = createTestHarness({ manifest: manifest as never });
+  await plugin.definition.setup({ ...harness.ctx, db: { namespace: NS, query: h!.host.db.query, execute: h!.host.db.execute } } as never);
+  for (const outcome of ['rejected', 'accepted']) {
+    const { issue, prId, pr } = await readyPr(`ENG-173-dead-${outcome}`, `alice/eng-173-dead-${outcome}`);
+    const args = { prId, repository: 'widgets' };
+    const id = data(await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT))).actionId;
+    const lock = await strand(id);
+    const card = cardsOf(issue.id)[0]!; card.status = outcome; card.outcome = outcome; card.resolvedByUserId = 'board-user';
+    await settleApprovedActions(svc, run);
+    assert.equal((await actionRow(id)).status, 'awaiting_confirmation', 'nothing runs while the lock is held'); assert.equal(pr.status, 'active');
+    const params = { companyId: COMPANY, ...lock, reason: 'worker crashed' };
+    for (const actor of [null, { type: 'agent', agentId: OPERATOR_AGENT }]) {
+      await assert.rejects(() => harness.performAction('recover-approval-lock', params, { actor: actor as never, companyId: COMPANY }), /Only board members/);
+      await assert.rejects(() => harness.performAction('approval-locks', params, { actor: actor as never, companyId: COMPANY }), /Only board members/);
+    }
+    await assert.rejects(() => harness.performAction('recover-approval-lock', { ...params, reason: '' }, { actor: board, companyId: COMPANY }), /reason/);
+    const listed = await harness.performAction<{ locks: Array<Record<string, unknown>> }>('approval-locks', { companyId: COMPANY }, { actor: board, companyId: COMPANY });
+    assert.deepEqual([listed.locks[0]!.scope, listed.locks[0]!.at, listed.locks[0]!.owner], [lock.scope, lock.at, lock.owner]);
+    assert.deepEqual(await harness.performAction('recover-approval-lock', params, { actor: board, companyId: COMPANY }), { released: true });
+    await settleApprovedActions(svc, run);
+    assert.equal((await actionRow(id)).status, outcome === 'accepted' ? 'applied' : 'rejected'); assert.equal(pr.status, outcome === 'accepted' ? 'abandoned' : 'active');
+    const trail = await h!.pg.query<{ outcome: string; detail: { by: string } }>(`SELECT outcome,detail FROM ${NS}.audit WHERE action='recover-approval-lock' AND target->>'owner'=$1`, [lock.owner]);
+    assert.deepEqual(trail.map((x) => x.outcome).sort(), ['released', 'requested']); assert.equal(trail[0]!.detail.by, 'user:board-user');
+  }
+});
+
+ok('ALR-173: an interrupted apply is settled from the live pull request and never runs a second time', async () => {
+  setMode(approval());
+  for (const reached of [true, false]) {
+    const { issue, prId, pr } = await readyPr(`ENG-173-apply-${reached}`, `alice/eng-173-apply-${reached}`);
+    const args = { prId, repository: 'widgets' };
+    const id = data(await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT))).actionId;
+    const card = cardsOf(issue.id)[0]!; card.status = 'accepted'; card.outcome = 'accepted'; card.resolvedByUserId = 'board-user';
+    await h!.pg.execute(`UPDATE ${NS}.action SET status='approved', approved_at=$2 WHERE id=$1`, [id, new Date(h!.host.now()).toISOString()]);
+    await svc.store.once(COMPANY, `apply:${id}`, new Date(h!.host.now()).toISOString());
+    const lock = await strand(id); if (reached) pr.status = 'abandoned';
+    const read = svc.loadPr; svc.loadPr = async () => { throw new Error('ado down'); };
+    try { await assert.rejects(recoverApprovalLock(svc, COMPANY, lock.scope, lock.at, lock.owner), /ado down/); } finally { svc.loadPr = read; }
+    assert.equal((await listApprovalLocks(svc, COMPANY)).length, 1, 'an unknown outcome keeps the lock');
+    assert.equal(await recoverApprovalLock(svc, COMPANY, lock.scope, lock.at, lock.owner), true);
+    assert.equal((await actionRow(id)).status, reached ? 'applied' : 'failed');
+    await settleApprovedActions(svc, run); assert.equal(pr.status, reached ? 'abandoned' : 'active');
+    if (!reached) assert.equal((await run('ado_pr_abandon_apply', { actionId: id }, ctx(OPERATOR_AGENT))).error, 'action_failed');
+  }
+});
+
+for (const tool of ['ado_pr_complete_apply', 'ado_pr_abandon_apply']) {
+  ok(`ALR-173: faithful base-format ${tool} rows retire under stable links, not mutable names; legacy decisions and escalation cannot race`, async () => {
+    setMode(approval());
+    const { issue, prId, pr } = await readyPr(`ENG-173-base-${tool}`, `alice/eng-173-base-${tool}`);
+    await review(prId, REVIEWER_AGENT); await review(prId, SECURITY);
+    const old = tool === 'ado_pr_complete_apply'
+      ? { prId, repository: 'old-repo-name', project: 'old-project-name', strategy: 'squash', deleteSourceBranch: true, transitionWorkItems: false, target: pr.targetRefName, commit: pr.lastMergeSourceCommit.commitId, protectedTarget: true }
+      : { prId, repository: 'old-repo-name', project: 'old-project-name' };
+    const argsHash = tool === 'ado_pr_complete_apply' ? hashArgs(old) : hashArgs({ prId, repo: pr.repository.id, project: pr.repository.project.id });
+    const actionId = h!.host.uuid(); const otherActionId = h!.host.uuid();
+    const card = await h!.host.issues.requestConfirmation(COMPANY, issue.id, { prompt: 'Old approval', detailsMarkdown: '', acceptLabel: 'Approve', rejectLabel: 'Reject', idempotencyKey: actionId });
+    const at = new Date(h!.host.now()).toISOString();
+    await h!.pg.execute(`INSERT INTO ${NS}.action (id,company_id,issue_id,agent_id,tool,args_hash,args_redacted,risk_class,status,created_at,expires_at,idempotency_key,gate_mode,interaction_id,approval_deadline_at)
+      VALUES ($1::uuid,$2,$3,$4,$5,$6,$7::jsonb,'G',$8,$9,$10,$1::text,$11,$12,$13)`, [actionId, COMPANY, issue.id, OPERATOR_AGENT, tool, argsHash, JSON.stringify({ ...old, reason: 'pre-change proposal' }), tool === 'ado_pr_complete_apply' ? 'awaiting_approval' : 'awaiting_confirmation', at, new Date(h!.host.now() + 3600_000).toISOString(), tool === 'ado_pr_complete_apply' ? 'approvers' : 'board', card.id, new Date(h!.host.now() - 1).toISOString()]);
+    const otherIssue = addIssue(h!, `ENG-173-other-org-${tool}`);
+    await h!.pg.execute(`INSERT INTO ${NS}.link (id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,created_at,last_seen_at) VALUES ($1,$2,$3,'pull_request','another-org',$4,$5,$6,'tool','exact',$7,$7)`, [h!.host.uuid(), COMPANY, otherIssue.id, pr.repository.project.id, pr.repository.id, String(prId), at]);
+    await h!.pg.execute(`INSERT INTO ${NS}.action (id,company_id,issue_id,agent_id,tool,args_hash,args_redacted,risk_class,status,created_at,expires_at,idempotency_key,gate_mode)
+      SELECT $2::uuid,company_id,$3::uuid,agent_id,tool,args_hash,args_redacted,risk_class,status,created_at,expires_at,$2::text,gate_mode FROM ${NS}.action WHERE id=$1`, [actionId, otherActionId, otherIssue.id]);
+    let withdrew = false;
+    h!.host.issues.withdrawInteraction = async (_companyId, _issueId, interactionId) => {
+      assert.equal(interactionId, card.id); withdrew = true;
+      const state = h!.interactions.get(interactionId)!; state.status = 'cancelled'; state.outcome = 'withdrawn';
+    };
+    try {
+      const [replacement, decision, replay] = await Promise.all([
+        run(tool, { prId, repository: 'widgets' }, ctx(OPERATOR_AGENT)),
+        run('ado_pr_approval_post', { actionId, decision: 'approve', headCommit: pr.lastMergeSourceCommit.commitId }, ctx(CEO)),
+        run(tool, { actionId }, ctx(OPERATOR_AGENT)),
+        settleApprovedActions(svc, run),
+      ]);
+      assert.equal(replacement.error, undefined, JSON.stringify(replacement)); assert.equal(withdrew, true);
+      assert.equal(decision.error, 'approval_scope_unknown'); assert.equal(replay.error, 'approval_scope_unknown');
+      const rows = await h!.pg.query<{ id: string; status: string; args_redacted: { approvalScope?: string } }>(`SELECT id,status,args_redacted FROM ${NS}.action WHERE id=ANY($1::uuid[])`, [[actionId, otherActionId]]);
+      assert.equal(rows.find((row) => row.id === actionId)!.status, 'expired');
+      assert.equal(rows.find((row) => row.id === otherActionId)!.status, tool === 'ado_pr_complete_apply' ? 'awaiting_approval' : 'awaiting_confirmation');
+      assert.equal(rows.find((row) => row.id === otherActionId)!.args_redacted.approvalScope, undefined);
+      assert.equal(pr.status, 'active');
+    } finally { delete h!.host.issues.withdrawInteraction; }
+  });
+}
