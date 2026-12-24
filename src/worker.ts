@@ -6,7 +6,7 @@ import { parseAdoUrl } from './ado/urls.ts';
 import { detectOrg, parseOrgInput } from './orgdetect.ts';
 import { probeGitAuth, probePush } from './spike.ts';
 import { parseConfig, validateConfig, type Config } from './config.ts';
-import { ChildCreateNotSent, type Db, type Host } from './host.ts';
+import { ChildCreateNotSent, type Db, type Host, type InteractionState, type IssueRef } from './host.ts';
 
 const REVIEW_REQUEST_ORIGIN = 'plugin:mzaferyahsi.azure-devops:staging-review';
 const APPROVAL_ORIGIN = 'plugin:mzaferyahsi.azure-devops:approval';
@@ -28,6 +28,7 @@ import { reconcileStanding } from './standing/engine.ts';
 import { settleAutoComplete } from './autocomplete/engine.ts';
 import { wireOpencodeAgents } from './opencode.ts';
 import { WebhookIngress } from './webhook.ts';
+import { inBackground, withScopeRetry } from './scope-retry.ts';
 import { GitBroker } from './gitbroker.ts';
 import { gitAccessStatus } from './gitaccess.ts';
 import { fileURLToPath } from 'node:url';
@@ -58,6 +59,9 @@ export function createHost(ctx: PluginContext, db: Db): Host {
     return i ? { id: i.id, status: i.status, outcome: i.result?.outcome ?? null, resolvedByUserId: i.resolvedByUserId ?? null, resolvedByAgentId: i.resolvedByAgentId ?? null } : null;
   };
   const connections = (ctx as never as { connections?: ConnectionsApi }).connections;
+  const interactions = async (companyId: string, issueId: string): Promise<InteractionState[]> =>
+    ((await ctx.issues.listInteractions(issueId, companyId)) as unknown as Array<{ id: string; status: string; result?: { outcome?: string } | null; resolvedByUserId?: string | null; resolvedByAgentId?: string | null }>)
+      .map((i) => ({ id: i.id, status: i.status, outcome: i.result?.outcome ?? null, resolvedByUserId: i.resolvedByUserId ?? null, resolvedByAgentId: i.resolvedByAgentId ?? null }));
   return {
     db, now: () => Date.now(), uuid: () => randomUUID(),
     log: { info: (m, x) => ctx.logger.info(m, x), warn: (m, x) => ctx.logger.warn(m, x), error: (m, x) => ctx.logger.error(m, x) },
@@ -75,19 +79,22 @@ export function createHost(ctx: PluginContext, db: Db): Host {
     ...(connections ? { connectionCredential: (companyId: string, connectionId: string) => loadConnectionInfo(connections, companyId, connectionId) } : {}),
     resolveSecret: (companyId, ref, configPath) => ctx.secrets.resolve({ type: 'secret_ref', secretId: ref.secretId, ...(ref.version !== undefined ? { version: ref.version as string | number } : {}) } as never, { companyId, configPath }),
     issues: {
+      // The SQL only finds the id: an agent chooses the key, so the issue itself is read through the host, which hides private issues.
       async findByIdentifier(companyId, key) {
-        const r = await db.query<{ id: string; identifier: string; status: string; assignee_agent_id: string | null; title: string }>(`SELECT id, identifier, status, assignee_agent_id, title FROM public.issues WHERE company_id=$1 AND upper(identifier)=upper($2) LIMIT 1`, [companyId, key]);
-        return r[0] ? { id: r[0].id, identifier: r[0].identifier, status: r[0].status, assigneeAgentId: r[0].assignee_agent_id, title: r[0].title } : null;
+        const r = await db.query<{ id: string }>(`SELECT id FROM public.issues WHERE company_id=$1 AND upper(identifier)=upper($2) LIMIT 1`, [companyId, key]);
+        return r[0] ? this.get(companyId, r[0].id) : null;
       },
       // Parent-scoped: only an issue under the configured notifier parent can satisfy reconciliation; an unrelated same-titled issue cannot.
+      // It proves existence only, private children included (so none is created twice): anything more is read through `get`.
       async findPipelineEventChild(companyId, parentIssueId, originId) {
-        const r = await db.query<{ id: string; identifier: string; status: string; assignee_agent_id: string | null; title: string }>(`SELECT id, identifier, status, assignee_agent_id, title FROM public.issues WHERE company_id=$1 AND parent_id=$2 AND origin_kind=$3 AND origin_id=$4 LIMIT 1`, [companyId, parentIssueId, PIPELINE_EVENT_ORIGIN, originId]);
-        return r[0] ? { id: r[0].id, identifier: r[0].identifier, status: r[0].status, assigneeAgentId: r[0].assignee_agent_id, title: r[0].title } : null;
+        const r = await db.query<{ id: string }>(`SELECT id FROM public.issues WHERE company_id=$1 AND parent_id=$2 AND origin_kind=$3 AND origin_id=$4 LIMIT 1`, [companyId, parentIssueId, PIPELINE_EVENT_ORIGIN, originId]);
+        return r[0] ? ({ id: r[0].id } as unknown as IssueRef) : null;
       },
       findReviewRequest: (companyId, parentId, originId) => childByOrigin(companyId, parentId, REVIEW_REQUEST_ORIGIN, originId),
       findApprovalTask: (companyId, parentId, actionId) => childByOrigin(companyId, parentId, APPROVAL_ORIGIN, actionId),
       // A private or unreadable issue is reported as missing: the plugin must not fail a whole sync because one issue is off limits.
       async get(companyId, issueId) { try { const i = await ctx.issues.get(issueId, companyId); return i ? toRef(i as never) : null; } catch { return null; } },
+      async readable(companyId, issueId) { return !!(await ctx.issues.get(issueId, companyId)); },
       async blockers(companyId, issueId) { const r = await ctx.issues.relations.get(issueId, companyId); return r.blockedBy.map((b) => ({ id: b.id, identifier: b.identifier ?? '', status: b.status })); },
       async checkedOutBy(companyId, agentId, runId) {
         try {
@@ -120,6 +127,7 @@ export function createHost(ctx: PluginContext, db: Db): Host {
       async interaction(companyId, issueId, interactionId) {
         return toInteraction((await ctx.issues.listInteractions(issueId, companyId)).find((x) => x.id === interactionId));
       },
+      interactions,
       async interactionByKey(companyId, issueId, idempotencyKey) {
         return toInteraction((await ctx.issues.listInteractions(issueId, companyId)).find((x) => x.idempotencyKey === idempotencyKey.slice(0, 250)));
       },
@@ -149,7 +157,10 @@ const gitHooks = {
 const plugin = definePlugin({
   multiCompanyConfig: true,
 
-  async setup(ctx: PluginContext) {
+  async setup(hostCtx: PluginContext) {
+    // Jobs and webhook deliveries run outside any host invocation; their host calls retry the host's transient scope refusal (src/scope-retry.ts).
+    const ctx = withScopeRetry(hostCtx);
+    const jobs = { register: (key: string, fn: () => Promise<void>) => ctx.jobs.register(key, () => inBackground(fn)) };
     const db = noArrayParams(ctx.db); // the one guarded db: refuses JS array parameters (see src/pg-array.ts)
     const host = createHost(ctx, db);
     const svc = new Service(host);
@@ -167,7 +178,7 @@ const plugin = definePlugin({
     const connectorServed = registerConnector(ctx as never, svc, runTool);
     if (!connectorServed) ctx.logger.info('this host has no plugin connector support; only the legacy tools are served');
 
-    ctx.jobs.register('inbox-drain', async () => {
+    jobs.register('inbox-drain', async () => {
       await drainInbox(svc, host, 25);
       try {
         for (const companyId of await host.configuredCompanies()) {
@@ -181,7 +192,7 @@ const plugin = definePlugin({
       } catch (e) { ctx.logger.warn('opencode tools wiring failed', { error: String(e).slice(0, 200) }); }
       try { await settleApprovedActions(svc, runTool); } catch (e) { ctx.logger.error('settling approved actions failed', { error: String(e).slice(0, 200) }); }
     });
-    ctx.jobs.register('reconcile', async () => {
+    jobs.register('reconcile', async () => {
       for (const companyId of await host.configuredCompanies()) {
         const cfg = await host.config(companyId);
         if (!cfg) continue;
@@ -190,8 +201,8 @@ const plugin = definePlugin({
       }
     });
     // One company failing never stops another (design F7). Polling needs no lease; queueing and cancelling are guarded by CAS and leases inside the engine.
-    ctx.jobs.register('release-bundle', async () => { await releaseBundleJob(svc); });
-    ctx.jobs.register('housekeeping', async () => { await housekeeping(host); });
+    jobs.register('release-bundle', async () => { await releaseBundleJob(svc); });
+    jobs.register('housekeeping', async () => { await housekeeping(host); });
 
     // ---- data and actions for the UI -------------------------------------------------------------------------------------
     const webhookRecipe = (cfg: Config | null) => {
@@ -569,7 +580,7 @@ const plugin = definePlugin({
     const r = rt;
     if (!r) return;
     try {
-      const outcome = await r.ingress.handle(input);
+      const outcome = await inBackground(() => r.ingress.handle(input));
       if (outcome.result === 'rejected') r.log.warn('webhook rejected', { reason: outcome.reason });
     } catch (e) { r.log.error('webhook handling failed', { error: String(e).slice(0, 200) }); }
   },

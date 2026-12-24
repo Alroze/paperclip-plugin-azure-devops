@@ -11,6 +11,7 @@ import { RECEIPT_SCHEMA } from '../src/pipeline-events.ts';
 import { zipOf } from './zip-fixture.ts';
 import { drainInbox } from '../src/reconcile.ts';
 import { NS } from '../src/namespace.ts';
+import { createHost } from '../src/worker.ts';
 
 let fake: FakeAdo; let h: Harness | null; let svc: Service;
 const COMMIT = 'c'.repeat(40); // the KippiOwl (producer repo) commit the receipt names
@@ -112,8 +113,8 @@ ok('a lost create reply is reconciled on the stable title: the retry dedups and 
   const first = await drainInbox(svc, h!.host);
   assert.deepEqual(first, { done: 1, failed: 0, skipped: 0 }, JSON.stringify(h!.logs));
   assert.equal(children().filter((i) => i.title?.includes('Served QA')).length, qaBefore802, 'the create committed despite the lost reply');
-  const audit = await h!.pg.query<{ outcome: string }>(`SELECT outcome FROM ${NS}.audit WHERE action='pipeline_event' AND target->>'runId'='802'`);
-  assert.ok(audit.some((r) => r.outcome === 'created_reconciled'), JSON.stringify(audit));
+  const audit = await h!.pg.query<{ outcome: string; detail: { issueIdentifier?: string } }>(`SELECT outcome, detail FROM ${NS}.audit WHERE action='pipeline_event' AND target->>'runId'='802'`);
+  assert.ok(audit.some((r) => r.outcome === 'created_reconciled' && /^CH-/.test(r.detail.issueIdentifier ?? '')), 'a readable child is still named: ' + JSON.stringify(audit));
   h!.childIssues.lostReplies = 0;
   await enqueue(802, 'pe-802-replay');
   await drainInbox(svc, h!.host);
@@ -501,3 +502,44 @@ ok('a concurrent transition to create_sent prevents an atomic stale-claim takeov
   assert.equal(ok, true, 'a still-claimed expired row is taken over');
   assert.equal(await svc.store.effectOf(COMPANY, key), null, 'the taken-over row is gone');
 });
+
+// The real worker.ts lookup and read, over the same database: the row is there whether or not the host shows the issue.
+for (const [n, mode] of (['hidden', 'read_throws'] as const).entries()) {
+  ok(`a lost create reply with a child the plugin cannot read (${mode}) records no key or title and creates once`, async () => {
+    const run = 880 + n, digest = `sha256:${['e1', 'f2'][n]!.repeat(32)}`;
+    serve([run], digest);
+    for (const column of ['parent_id uuid', 'origin_kind text', 'origin_id text', 'title text']) await h!.pg.query(`ALTER TABLE public.issues ADD COLUMN IF NOT EXISTS ${column}`);
+    const unreadable = new Set<string>();
+    const real = createHost({ issues: { get: async (id: string) => {
+      if (!unreadable.has(id)) return h!.issues.get(id) ?? null;
+      if (mode === 'read_throws') throw new Error('rpc failed');
+      return null;
+    } } } as never, h!.host.db).issues;
+    const stub = { ...h!.host.issues };
+    let creates = 0;
+    h!.host.issues.get = real.get.bind(real);
+    h!.host.issues.findPipelineEventChild = real.findPipelineEventChild.bind(real);
+    // The create commits, the child is made private, and the reply is lost.
+    h!.host.issues.createChild = async (c, parentId, d) => {
+      creates++;
+      const child = await stub.createChild(c, parentId, d);
+      unreadable.add(child.id);
+      await h!.pg.query(`INSERT INTO public.issues (id, company_id, identifier, status, parent_id, origin_kind, origin_id, title) VALUES ($1,$2,$3,'todo',$4,'plugin:mzaferyahsi.azure-devops:pipeline-event',$5,$6)`, [child.id, c, child.identifier, parentId, d.pipelineEventOriginId, child.title]);
+      throw new Error('reply lost after commit');
+    };
+    try {
+      await deliverNow(run);
+      await deliverNow(run);
+    } finally { Object.assign(h!.host.issues, stub); }
+    assert.equal(creates, 1, 'the second delivery creates no duplicate');
+    const [id] = [...unreadable]; const child = h!.issues.get(id!)!;
+    const audit = await h!.pg.query(`SELECT outcome, detail FROM ${NS}.audit WHERE action='pipeline_event' AND target->>'runId'=$1`, [String(run)]);
+    assert.deepEqual(audit.map((r) => r.outcome).sort(), ['created_reconciled', 'deduped']);
+    const effects = await h!.pg.query<{ outcome: string; issue_id: string }>(`SELECT * FROM ${NS}.effect WHERE issue_id=$1`, [id]);
+    assert.deepEqual(effects.map((r) => r.outcome), ['created', 'created'], 'the ledger keeps the internal id');
+    const records = JSON.stringify({ audit, effects, logs: h!.logs });
+    assert.ok(!records.includes(child.identifier) && !records.includes(child.title!), records);
+    assert.ok(!JSON.stringify({ audit, logs: h!.logs }).includes(id!), 'only the ledger holds the id');
+    assert.deepEqual([child.comments, child.wakes, child.status], [[], [], 'todo']);
+  });
+}

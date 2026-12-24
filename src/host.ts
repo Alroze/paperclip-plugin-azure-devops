@@ -32,6 +32,8 @@ export interface Host {
   issues: {
     findByIdentifier(companyId: string, key: string): Promise<IssueRef | null>;
     get(companyId: string, issueId: string): Promise<IssueRef | null>;
+    /** The same read as `get`, but a failed read throws: false means the host answered that this plugin may not see the issue (private, missing or foreign). */
+    readable(companyId: string, issueId: string): Promise<boolean>;
     /** Issues that block this issue (blocked-by relations). Throws when they cannot be read: callers must fail closed. Needs the issue.relations.read capability. */
     blockers(companyId: string, issueId: string): Promise<Array<{ id: string; identifier: string; status: string }>>;
     inProgressFor(companyId: string, agentId: string): Promise<IssueRef[]>;
@@ -44,6 +46,8 @@ export interface Host {
     interaction(companyId: string, issueId: string, interactionId: string): Promise<InteractionState | null>;
     /** The card created under this exact idempotency key, when the reply to its creation was lost. */
     interactionByKey(companyId: string, issueId: string, idempotencyKey: string): Promise<InteractionState | null>;
+    /** Every card on the issue. For an issue hidden from this plugin the host answers with an empty list, not an error: see readCard. */
+    interactions(companyId: string, issueId: string): Promise<InteractionState[]>;
     withdrawInteraction?(companyId: string, issueId: string, interactionId: string, reason: string): Promise<void>;
     /** A new issue under `parentId` for one agent. Needs the issues.create capability; callers fall back to a comment when it throws. */
     createChild(companyId: string, parentId: string, c: { title: string; description: string; assigneeAgentId: string; pipelineEventOriginId?: string; reviewRequestOriginId?: string; approvalOriginId?: string }): Promise<IssueRef>;

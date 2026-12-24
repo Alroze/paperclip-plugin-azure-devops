@@ -82,6 +82,35 @@ for (const kind of ['build', 'deploy'] as const) for (const matches of [0, 1, 2]
   });
 }
 
+const auditsOf = async (outcome: string) => (await h!.pg.query(`SELECT 1 FROM ${NS}.audit WHERE outcome=$1`, [outcome])).length;
+for (const how of ['a private task', 'one failed task read']) test(`an accepted bundle behind ${how} stays pending, and starts once the task can be read`, async t => {
+  if (!h) { t.skip('embedded Postgres not available'); return; }
+  const r = rig(h); h.now.t = Date.parse('2026-10-25T10:00:00Z'); const closed = await auditsOf('issue_closed');
+  const row = await r.propose(); r.accept(row);
+  if (how === 'a private task') h.issues.get(r.issueId)!.isPrivate = true; else h.failReads.task = 1;
+  await r.tick();
+  assert.equal((await r.get(row.id)).status, 'awaiting_confirmation'); assert.equal(await auditsOf('issue_closed'), closed); assert.equal(r.port.posts.length, 0);
+  h.issues.get(r.issueId)!.isPrivate = false;
+  await r.tick(); assert.equal((await r.get(row.id)).status, 'active');
+});
+
+test('a bundle on a task that stays unreadable ends at its own expiry and starts nothing, also when read again later', async t => {
+  if (!h) { t.skip('embedded Postgres not available'); return; }
+  const r = rig(h); h.now.t = Date.parse('2026-10-25T10:00:00Z'); const [closed, ttl] = [await auditsOf('issue_closed'), await auditsOf('proposal_ttl')];
+  const row = await r.propose(); r.accept(row); h.issues.get(r.issueId)!.isPrivate = true;
+  h.now.t = Date.parse(row.expiresAt) - 1; await r.tick(); assert.equal((await r.get(row.id)).status, 'awaiting_confirmation');
+  h.now.t += 1; await r.tick(); assert.equal((await r.get(row.id)).status, 'expired');
+  assert.deepEqual([await auditsOf('issue_closed'), await auditsOf('proposal_ttl')], [closed, ttl + 1]);
+  h.issues.get(r.issueId)!.isPrivate = false; await r.tick(); assert.equal((await r.get(row.id)).status, 'expired'); assert.equal(r.port.posts.length, 0);
+});
+
+for (const status of ['done', 'cancelled']) test(`an accepted bundle on a ${status} task still expires as closed`, async t => {
+  if (!h) { t.skip('embedded Postgres not available'); return; }
+  const r = rig(h); h.now.t = Date.parse('2026-10-25T10:00:00Z'); const closed = await auditsOf('issue_closed');
+  const row = await r.propose(); r.accept(row); h.issues.get(r.issueId)!.status = status;
+  await r.tick(); assert.equal((await r.get(row.id)).status, 'expired'); assert.equal(await auditsOf('issue_closed'), closed + 1); assert.equal(r.port.posts.length, 0);
+});
+
 test('adoption refuses a run with other parameters, another requester or another commit', async t => {
   const r = await started(t); if (!r) return; const id = idOf(r);
   await r.tick(); r.port.finish(500, 'succeeded'); r.port.files.set(500, r.port.goodFiles(500)); await r.tick();

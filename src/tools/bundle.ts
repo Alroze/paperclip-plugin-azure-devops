@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Service } from '../service.ts';
 import { neutralize } from '../sanitize.ts';
-import { audit, ToolError, type RunCtx, type ToolOut } from './common.ts';
+import { audit, requireReadableTask, ToolError, type RunCtx, type ToolOut } from './common.ts';
 import { BRANCH, argsHashOf, configHashOf, snapshotOf, SHA } from '../bundle/model.ts';
 import { BundleStore, OPEN_STATUSES, type BundleRow } from '../bundle/store.ts';
 import { auditBundle, revokeBundle } from '../bundle/engine.ts';
@@ -69,6 +69,7 @@ export function makeBundleTools(svc: Service) {
       }
       if (last && !(await hooks.strictlyAfter(svc, run.companyId, cfg, last.sourceCommit, commit).catch(() => false))) throw new ToolError('rollback_refused', 'The commit must come after the last completed bundle. Use the normal per-run cards to redeploy or roll back.');
 
+      await requireReadableTask(host, run.companyId, issue.id);
       const snap = snapshotOf(cfg); const configHash = configHashOf(snap); const id = randomUUID(); const now = nowIso();
       const argsHash = argsHashOf({ companyId: run.companyId, projectId: rb.projectId.toLowerCase(), issueId: issue.id, proposerAgentId: run.agentId.toLowerCase(), sourceCommit: commit, branch: BRANCH, buildPipelineId: rb.buildPipelineId, deployPipelineId: rb.deployPipelineId, ttlMinutes: rb.ttlMinutes, configHash, reason });
       const ok = await store.insert({ id, companyId: run.companyId, issueId: issue.id, projectId: rb.projectId.toLowerCase(), proposerAgentId: run.agentId.toLowerCase(), sourceCommit: commit, buildPipelineId: rb.buildPipelineId, deployPipelineId: rb.deployPipelineId,

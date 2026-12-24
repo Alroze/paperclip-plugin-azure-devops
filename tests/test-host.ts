@@ -31,10 +31,10 @@ export const REVIEWER_AGENT = 'a0000000-0000-4000-8000-000000000002';
 export const OPERATOR_AGENT = 'a0000000-0000-4000-8000-000000000003';
 export const SECRET_IDS = { author: 's0000000-0000-4000-8000-000000000001', reviewer: 's0000000-0000-4000-8000-000000000002', hook: 's0000000-0000-4000-8000-000000000003', basic: 's0000000-0000-4000-8000-000000000004' };
 
-export interface TestIssue extends IssueRef { comments: string[]; wakes: Array<{ reason: string; key: string }>; companyId: string; parentId?: string; description?: string; blockedBy?: string[]; blockersUnreadable?: boolean; pipelineEventOriginId?: string; reviewRequestOriginId?: string; approvalOriginId?: string }
+export interface TestIssue extends IssueRef { comments: string[]; wakes: Array<{ reason: string; key: string }>; companyId: string; parentId?: string; description?: string; blockedBy?: string[]; blockersUnreadable?: boolean; /** Hidden from the plugin, as the host hides a private task: reads find nothing, writes still land. */ isPrivate?: boolean; pipelineEventOriginId?: string; reviewRequestOriginId?: string; approvalOriginId?: string }
 export interface Harness {
   host: Host; pg: TestPg; fake: FakeAdo; now: { t: number }; issues: Map<string, TestIssue>; checkouts: Map<string, string>; configs: Map<string, Config | null>; secrets: Record<string, string>;
-  interactions: Map<string, InteractionState & { issueId: string; prompt: string; key?: string; request?: string }>; childIssues: { allowed: boolean; lostReplies: number }; metrics: Array<[string, number]>; logs: string[]; stop(): Promise<void>;
+  interactions: Map<string, InteractionState & { issueId: string; prompt: string; key?: string; request?: string }>; childIssues: { allowed: boolean; lostReplies: number }; /** The next n task or card-list reads fail in transit. */ failReads: { task: number; cards: number }; metrics: Array<[string, number]>; logs: string[]; stop(): Promise<void>;
 }
 
 export const baseConfig = (fake: FakeAdo, over: Record<string, unknown> = {}) => ({
@@ -68,6 +68,10 @@ export async function makeHarness(fake: FakeAdo, configOver: Record<string, unkn
   const secrets: Record<string, string> = { [SECRET_IDS.author]: 'author-pat', [SECRET_IDS.reviewer]: 'reviewer-pat', [SECRET_IDS.hook]: 'hook-secret-value', [SECRET_IDS.basic]: 'basic-secret-value' };
   const childIssues = { allowed: true, lostReplies: 0 };
   const checkouts = new Map<string, string>();
+  const failReads = { task: 0, cards: 0 };
+  // The same contract as worker.ts: a hidden task reads as absent, its card list as empty, and a failed RPC throws.
+  const readable = async (c: string, id: string): Promise<boolean> => { if (failReads.task > 0) { failReads.task--; throw new Error('private-host-detail: task read failed'); } const i = issues.get(id); return !!i && i.companyId === c && !i.isPrivate; };
+  const cards = async (c: string, issueId: string) => { if (failReads.cards > 0) { failReads.cards--; throw new Error('private-host-detail: card list failed'); } const i = issues.get(issueId); return i && i.companyId === c && !i.isPrivate ? [...interactions.values()].filter((x) => x.issueId === issueId) : []; };
   const metrics: Array<[string, number]> = []; const logs: string[] = [];
   const host: Host = {
     db: guarded(pg), now: () => now.t, uuid: () => randomUUID(),
@@ -78,7 +82,9 @@ export async function makeHarness(fake: FakeAdo, configOver: Record<string, unkn
     resolveSecret: async (_c, ref) => { const v = secrets[ref.secretId]; if (v === undefined) throw new Error('no secret'); return v; },
     issues: {
       findByIdentifier: async (c, key) => { const i = [...issues.values()].find((x) => x.companyId === c && x.identifier.toUpperCase() === key.toUpperCase()); return i ?? null; },
-      get: async (c, id) => { const i = issues.get(id); return i && i.companyId === c ? i : null; },
+      get: async (c, id) => (await readable(c, id).catch(() => false)) ? issues.get(id)! : null,
+      readable,
+      interactions: cards,
       blockers: async (c, id) => { const i = issues.get(id); if (!i || i.companyId !== c || i.blockersUnreadable) throw new Error('blockers unreadable'); return (i.blockedBy ?? []).map((b) => { const x = issues.get(b); if (!x) throw new Error('unknown blocker'); return { id: x.id, identifier: x.identifier, status: x.status }; }); },
       checkedOutBy: async (c, _agent, runId) => { const id = checkouts.get(runId); const i = id ? issues.get(id) : undefined; return i && i.companyId === c ? i : null; },
       inProgressFor: async (c, agent) => [...issues.values()].filter((x) => x.companyId === c && x.assigneeAgentId === agent && x.status === 'in_progress'),
@@ -88,7 +94,7 @@ export async function makeHarness(fake: FakeAdo, configOver: Record<string, unkn
       // Like the host: the same key and request returns the existing card, the same key with a different request is a conflict.
       requestConfirmation: async (_c, issueId, c) => {
         const request = JSON.stringify(c); const known = [...interactions.values()].find((x) => x.issueId === issueId && x.key === c.idempotencyKey);
-        if (known && known.request !== request) throw new Error('Interaction idempotency key already exists for a different request');
+        if (known && known.request !== request) throw new Error("Interaction idempotency key already exists for a different request");
         if (known) return { id: known.id };
         const id = randomUUID(); interactions.set(id, { id, issueId, status: 'pending', outcome: null, resolvedByUserId: null, resolvedByAgentId: null, prompt: c.prompt, key: c.idempotencyKey, request }); return { id };
       },
@@ -118,7 +124,7 @@ export async function makeHarness(fake: FakeAdo, configOver: Record<string, unkn
       downloadDeadlineMs: 10_000,
     },
   };
-  return { host, pg, fake, now, issues, checkouts, configs, secrets, interactions, childIssues, metrics, logs, stop: () => pg.stop() };
+  return { host, pg, fake, now, issues, checkouts, configs, secrets, interactions, childIssues, failReads, metrics, logs, stop: () => pg.stop() };
 }
 
 export function addIssue(h: Harness, identifier: string, over: Partial<TestIssue> = {}): TestIssue {

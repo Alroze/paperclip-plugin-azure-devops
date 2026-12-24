@@ -10,7 +10,7 @@ import { Service } from '../src/service.ts';
 import { makeToolRunner, settleApprovedActions } from '../src/tools/index.ts';
 import { parseConfig, type Config } from '../src/config.ts';
 import { NS } from '../src/namespace.ts';
-import { standingHooks, standingPort, reconcileStanding, applyStandingAction, type StandingPort } from '../src/standing/engine.ts';
+import { decide, standingHooks, standingPort, reconcileStanding, applyStandingAction, type StandingPort } from '../src/standing/engine.ts';
 import { deployTargetsOf } from '../src/standing/model.ts';
 import { StandingStore } from '../src/standing/store.ts';
 import { runBody } from '../src/ado/api.ts';
@@ -86,6 +86,7 @@ test.beforeEach(async () => {
   port.main = { contains: true, behind: 0 }; port.envs = ['kippiowl-staging']; port.defRev = 3; port.envId = 7; port.runs.clear(); port.files.clear(); port.buildOk(500);
   standingHooks.port = () => port;
   issue = addIssue(h, 'ALRAA-3117', { status: 'in_progress', assigneeAgentId: PROPOSER });
+  addIssue(h, 'GRANT-1', { id: GRANT_ISSUE, status: 'todo', assigneeAgentId: null });
 });
 
 let n = 0;
@@ -143,6 +144,46 @@ test('activation: the first in-scope proposal posts one human-only card on the g
   assert.deepEqual((await matches()).map((m) => [m.outcome, m.refusal_code]), [['refused', 'activation_requested']]);
   await run140(); // a repeat while pending reuses the card
   assert.equal(activationCards().length, 1, 'no second card for the same configuration');
+});
+
+test('a grant issue the plugin cannot read gets no activation card and no revision; the run takes the ordinary route', async t => {
+  if (skip(t)) return;
+  h!.issues.get(GRANT_ISSUE)!.isPrivate = true;
+  await run140();
+  assert.equal(activationCards().length, 0); assert.equal((await revisions()).length, 0); assert.equal((await matches()).at(-1)!.refusal_code, 'activation_card_failed');
+  h!.issues.get(GRANT_ISSUE)!.isPrivate = false;
+  await propose({ pipelineId: 140, commit: 'b'.repeat(40) });
+  assert.equal(activationCards().length, 1, 'asked once the issue is readable');
+});
+
+const unreadable: Array<[string, string, () => () => void]> = [
+  ['a private grant issue', 'task_unreadable', () => { const i = h!.issues.get(GRANT_ISSUE)!; i.isPrivate = true; return () => { i.isPrivate = false; }; }],
+  ['a failed card read', 'card_list_failed', () => { h!.failReads.cards = 1; return () => { h!.failReads.cards = 0; }; }],
+  ['an empty list and a failed issue read', 'task_read_failed', () => { const all = new Map(h!.interactions); h!.interactions.clear(); h!.failReads.task = 99; return () => { h!.failReads.task = 0; for (const [k, v] of all) h!.interactions.set(k, v); }; }],
+  ['an empty card list', 'card_list_empty', () => { const all = new Map(h!.interactions); h!.interactions.clear(); return () => { for (const [k, v] of all) h!.interactions.set(k, v); }; }],
+];
+for (const [what, code, hide] of unreadable) test(`an accepted activation card behind ${what} stays pending, and activates once it can be read`, async t => {
+  if (skip(t)) return;
+  await run140(); answerLastCard();
+  const show = hide();
+  // Called at the engine: the ordinary route a refused run falls back to reads the same faulty host.
+  const first = await decide(svc, h!.host, ctx(), { projectId: PROJECT, projectName: 'alroze-technologies', pipelineId: 140, branch: 'main', commit: COMMIT, parameters: undefined, initiatorIsApprover: false, issue: { id: issue.id, assigneeAgentId: PROPOSER, status: 'in_progress' } });
+  show();
+  assert.deepEqual([first.kind, (first as { code?: string }).code], ['refused', code]);
+  assert.equal((await matches()).at(-1)!.refusal_code, code); assert.deepEqual((await revisions()).map((x) => x.state), ['pending']);
+  await settle(); assert.equal(queued(), 0);
+  assert.match(String((await run140()).content), /Standing approval granted/);
+  assert.deepEqual((await revisions()).map((x) => x.state), ['pending', 'active']); assert.equal(activationCards().length, 1, 'nobody is asked twice');
+});
+
+test('an activation card that is not among the readable cards is missing, and never activates', async t => {
+  if (skip(t)) return;
+  await run140(); answerLastCard();
+  const [id, card] = [...h!.interactions].find(([, x]) => /Activate standing approval/.test(x.prompt))!;
+  h!.interactions.delete(id); h!.interactions.set('other', { ...card, id: 'other' });
+  await run140();
+  assert.equal((await matches()).at(-1)!.refusal_code, 'activation_card_missing'); assert.deepEqual((await revisions()).map((x) => x.state), ['pending', 'rejected']);
+  await settle(); assert.equal(queued(), 0);
 });
 
 test('an activation accepted by an agent, or by a person who is not listed, never activates', async t => {
@@ -877,4 +918,46 @@ test('a stop between the applied match row and the closing of the action: the re
   assert.equal(again.error, 'effect_unrecorded');
   assert.equal((again.data as { runId?: unknown }).runId, (first.data as { runId?: unknown }).runId, 'against the run that was recorded');
   assert.equal((await actions())[0]!.status, 'applying', 'the replay closes nothing');
+});
+
+const interrupted = () => issue.comments.filter((c) => /may have started.*check Azure DevOps before trying again/is.test(c)).length;
+const failedNotices = () => issue.comments.filter((c) => /could not be applied|failed:/i.test(c)).length;
+/** Fails one statement once; `land` runs it first, so the write lands and only its reply is lost. */
+function failOnce(match: (sql: string, p?: unknown[]) => boolean, land = false) {
+  const real = h!.host.db.execute; let armed = true;
+  h!.host.db.execute = async (sql: string, p?: unknown[]) => { if (armed && match(sql, p)) { armed = false; if (land) await real(sql, p); throw new Error('injected'); } return real(sql, p); };
+  return () => { h!.host.db.execute = real; };
+}
+const uncertainInsert = (sql: string, p?: unknown[]) => /INSERT INTO .*standing_policy_match/.test(sql) && p?.[12] === 'uncertain';
+const claimWrite = (sql: string) => /UPDATE .*\.action SET status='applying'/.test(sql);
+
+for (const [name, match, land, sent] of [['after the queue call', uncertainInsert, false, 1], ['on the claim reply', claimWrite, true, 0]] as const) test(`a standing apply interrupted ${name} is reported once as possibly started`, async t => {
+  if (skip(t)) return;
+  await activate(); await run140();
+  if (sent) fake.fail(/POST .*\/pipelines\/140\/runs$/, 503, 100);
+  const mend = failOnce(match, land);
+  try { for (let i = 0; i < 3; i++) await settle(); } finally { mend(); }
+  assert.equal(queued(), sent); assert.equal((await actions())[0]!.status, 'applying');
+  assert.equal(interrupted(), 1, issue.comments.join('\n')); assert.equal(failedNotices(), 0);
+});
+
+test('a standing apply that fails before its claim while another call is applying posts nothing', async t => {
+  if (skip(t)) return;
+  await activate(); await run140();
+  const id = (await actions())[0]!.id;
+  const realQuery = h!.host.db.query; const realExecute = h!.host.db.execute;
+  let release!: () => void; const blocked = new Promise<void>((r) => { release = r; });
+  let claimed = false; let other: Promise<ToolOut> | undefined; let armed = true;
+  h!.host.db.execute = async (sql: string, p?: unknown[]) => { const out = await realExecute(sql, p); if (claimWrite(sql) && !claimed) { claimed = true; await blocked; } return out; };
+  // The job's own apply is stopped at its approval read: the other call claims the action first, then the job's read fails.
+  h!.host.db.query = (async (sql: string, p?: unknown[]) => {
+    if (armed && /standing_policy_match .*outcome='approved'/.test(sql)) { armed = false; other = applyStandingAction(svc, h!.host, ctx(PROPOSER), id); await waitFor(() => claimed); throw new Error('injected'); }
+    return realQuery(sql, p);
+  }) as typeof realQuery;
+  try {
+    await settle();
+    assert.equal(issue.comments.filter((c) => /could not be applied|may have started/i.test(c)).length, 0, issue.comments.join('\n'));
+    release(); assert.equal((await other!).error, undefined);
+  } finally { release(); h!.host.db.query = realQuery; h!.host.db.execute = realExecute; }
+  assert.equal(queued(), 1); assert.equal((await actions())[0]!.status, 'applied');
 });
