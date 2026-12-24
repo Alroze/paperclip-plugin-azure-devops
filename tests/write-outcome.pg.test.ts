@@ -2,9 +2,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FakeAdo } from './fake-ado.ts';
-import { addIssue, AUTHOR_AGENT, COMPANY, makeHarness, OPERATOR_AGENT, REVIEWER_AGENT, type Harness } from './test-host.ts';
+import { randomUUID } from 'node:crypto';
+import { addIssue, AUTHOR_AGENT, COMPANY, makeHarness, OPERATOR_AGENT, REVIEWER_AGENT, type Harness, unknownOutcome } from './test-host.ts';
+import { NS } from '../src/namespace.ts';
+import { hashArgs } from '../src/tools/gate.ts';
 import { Service } from '../src/service.ts';
 import { makeToolRunner, settleApprovedActions } from '../src/tools/index.ts';
+const TTL_MS = 24 * 3600_000;
 
 let fake: FakeAdo; let h: Harness | null; let svc: Service; let run: ReturnType<typeof makeToolRunner>;
 /** Replaces the transport for the requests it matches. `send` performs the real request, so a lost answer is a write that landed. */
@@ -20,7 +24,7 @@ test.before(async () => {
 });
 test.after(async () => { await h?.stop(); await fake.stop(); });
 
-let n = 0; const ctx = (agentId: string) => ({ agentId, runId: `d0000000-0000-4000-8000-${String(++n).padStart(12, '0')}`, companyId: COMPANY });
+let n = 0; const ctx = (agentId: string, issueId?: string) => { const c = { agentId, runId: `d0000000-0000-4000-8000-${String(++n).padStart(12, '0')}`, companyId: COMPANY }; if (issueId) h!.checkouts.set(c.runId, issueId); return c; };
 const ok = (name: string, fn: () => Promise<void>) => test(name, async (t) => {
   if (!h) return t.skip('embedded Postgres not available');
   try { await fn(); } finally { wire = null; fake.failures.length = 0; }
@@ -141,4 +145,35 @@ ok('the background apply does not throw: an unknown outcome ends the action as b
   const rows = await h!.pg.query<{ status: string }>(`SELECT status FROM plugin_azure_devops_4c61b1230e.action WHERE id=$1`, [data(proposed).actionId]);
   assert.equal(rows[0]!.status, 'failed');
   assert.ok(issue.comments.some((x) => /could not be applied: ado_bad_request/.test(x)));
+});
+
+ok('a stale-apply unknown outcome marks unsure before throwing, so trackWrites throws UnknownWriteOutcome and the replay reservation is retained', async () => {
+  const issue = addIssue(h!, 'ENG-701', { assigneeAgentId: OPERATOR_AGENT });
+  const p = pr(); const c = ctx(OPERATOR_AGENT, issue.id);
+  // Pre-create an action whose last known outcome is unknown: the exact state the stale-apply gate lands on.
+  const argsRedacted = JSON.stringify({ prId: p.pullRequestId, repository: 'widgets' });
+  const hash = hashArgs(argsRedacted);
+  const id = (await h!.pg.query<{ id: string }>(`INSERT INTO ${NS}.action (id,company_id,issue_id,agent_id,run_id,tool,args_hash,args_redacted,risk_class,status,created_at,expires_at,idempotency_key,gate_mode,result) VALUES ($1,$2,$3,$4,$5,'ado_pr_abandon_apply',$6,$7::jsonb,'G','failed',$8,$9,$10,'board',$11::jsonb) RETURNING id`,
+    [randomUUID(), COMPANY, issue.id, OPERATOR_AGENT, c.runId, hash, argsRedacted, new Date(h!.now.t).toISOString(), new Date(h!.now.t + TTL_MS).toISOString(), randomUUID(), JSON.stringify({ error: 'outcome_unknown' })]))[0]!.id;
+  const r = await unknownOutcome(run('ado_pr_abandon_apply', { actionId: id }, c));
+  // The fixed message: fixed code, no arguments, no remote data.
+  assert.equal(r.error, 'outcome_unknown');
+  assert.match(String(r.content), /Check Azure DevOps before proposing it again/);
+  assert.ok(!String(r.content).includes('PATCH') && !String(r.content).includes('secret'), 'no arguments or remote data');
+  // Nothing was written to Azure DevOps for this stale action.
+  assert.equal(writes('PATCH', new RegExp(`/pullrequests/${p.pullRequestId}$`)), 0);
+});
+
+ok('same-run recovery does not repeat the write: repeated attempts on the same unknown-outcome action refuse without writing', async () => {
+  const issue = addIssue(h!, 'ENG-702', { assigneeAgentId: OPERATOR_AGENT });
+  const p = pr(); const c = ctx(OPERATOR_AGENT, issue.id);
+  const argsRedacted = JSON.stringify({ prId: p.pullRequestId, repository: 'widgets' });
+  const hash = hashArgs(argsRedacted);
+  const id = (await h!.pg.query<{ id: string }>(`INSERT INTO ${NS}.action (id,company_id,issue_id,agent_id,run_id,tool,args_hash,args_redacted,risk_class,status,created_at,expires_at,idempotency_key,gate_mode,result) VALUES ($1,$2,$3,$4,$5,'ado_pr_abandon_apply',$6,$7::jsonb,'G','failed',$8,$9,$10,'board',$11::jsonb) RETURNING id`,
+    [randomUUID(), COMPANY, issue.id, OPERATOR_AGENT, c.runId, hash, argsRedacted, new Date(h!.now.t).toISOString(), new Date(h!.now.t + TTL_MS).toISOString(), randomUUID(), JSON.stringify({ error: 'outcome_unknown' })]))[0]!.id;
+  // First attempt: UnknownWriteOutcome throws, nothing written.
+  await unknownOutcome(run('ado_pr_abandon_apply', { actionId: id }, c));
+  // Second attempt in the same run: still refused, nothing written again.
+  await unknownOutcome(run('ado_pr_abandon_apply', { actionId: id }, c));
+  assert.equal(writes('PATCH', new RegExp(`/pullrequests/${p.pullRequestId}$`)), 0);
 });

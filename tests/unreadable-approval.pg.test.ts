@@ -384,16 +384,18 @@ ok('an approval that expires just before the claim: a new proposal ends it, and 
 
 for (const via of ['settle', 'apply', 'propose'] as const) ok(`an apply whose worker stopped is ended by ${via} as outcome unknown, only after a safe wait, and is never run again`, async () => {
   const a = await acceptedRun(`ENG-99${{ settle: 2, apply: 3, propose: 4 }[via]}`); const t0 = h!.now.t; await abandon(a.id);
-  const touch = () => via === 'settle' ? settleApprovedActions(svc, run) : run(RUN, via === 'apply' ? { actionId: a.id } : a.args, ctx(OPERATOR_AGENT, a.issue.id));
+  const settle = () => settleApprovedActions(svc, run);
+  const touchApply = () => run(RUN, via === 'apply' ? { actionId: a.id } : a.args, ctx(OPERATOR_AGENT, a.issue.id));
+  const touch = () => via === 'settle' ? settle() : touchApply();
   try {
     h!.now.t = t0 + 14 * 60_000; await touch(); assert.equal((await action(a.id)).status, 'applying', 'its owner may still be running');
     // Also past the approval's own expiry: the unknown outcome does not lapse silently.
     h!.now.t = t0 + (via === 'propose' ? 25 * 3600_000 : 16 * 60_000);
-    const r = await touch();
-    if (via !== 'settle') { assert.equal((r as { error?: string }).error, 'outcome_unknown', JSON.stringify(r)); assert.match(String((r as { content?: string }).content), /[Cc]heck Azure DevOps before/); }
+    if (via !== 'settle') { const r = await unknownOutcome(touchApply()); assert.equal(r.error, 'outcome_unknown', JSON.stringify(r)); assert.match(String(r.content), /[Cc]heck Azure DevOps before/); }
+    else { await touch(); assert.equal((await action(a.id)).status, 'failed'); assert.match(a.issue.comments.join('\n'), /outcome is unknown.*[Cc]heck Azure DevOps before/); }
     assert.equal((await action(a.id)).status, 'failed'); await settleApprovedActions(svc, run);
     assert.equal(a.issue.comments.filter((x) => /outcome is unknown.*[Cc]heck Azure DevOps before/s.test(x)).length, 1);
-    assert.equal((await run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT))).error, 'outcome_unknown');
+    assert.equal((await unknownOutcome(run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT)))).error, 'outcome_unknown');
     assert.equal(queuedRuns(a.branch), 0);
     // A person may still approve a new attempt, and the card says why to look first.
     const before = cardsOn(a.issue.id).length; const next = await run(RUN, a.args, ctx(OPERATOR_AGENT, a.issue.id));
@@ -407,7 +409,7 @@ ok('an apply left behind by an earlier plugin version (apply key, still approved
   await svc.store.once(COMPANY, `apply:${a.id}`, new Date(t0).toISOString());
   try {
     assert.equal(data(await run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT))).status, 'applying');
-    h!.now.t = t0 + 16 * 60_000; assert.equal((await run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT))).error, 'outcome_unknown');
+    h!.now.t = t0 + 16 * 60_000; assert.equal((await unknownOutcome(run(RUN, { actionId: a.id }, ctx(OPERATOR_AGENT)))).error, 'outcome_unknown');
     assert.equal(queuedRuns(a.branch), 0); assert.equal((await action(a.id)).status, 'failed');
   } finally { h!.now.t = t0; }
 });
