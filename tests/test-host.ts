@@ -32,6 +32,9 @@ export const OTHER_COMPANY = '22222222-2222-4222-8222-bbbbbbbbbbbb';
 export const AUTHOR_AGENT = 'a0000000-0000-4000-8000-000000000001';
 export const REVIEWER_AGENT = 'a0000000-0000-4000-8000-000000000002';
 export const OPERATOR_AGENT = 'a0000000-0000-4000-8000-000000000003';
+export const SECURITY = 'a0000000-0000-4000-8000-000000000004';
+export const CEO = 'a0000000-0000-4000-8000-000000000005';
+export const TECH_LEAD = 'a0000000-0000-4000-8000-000000000006';
 export const SECRET_IDS = { author: 's0000000-0000-4000-8000-000000000001', reviewer: 's0000000-0000-4000-8000-000000000002', hook: 's0000000-0000-4000-8000-000000000003', basic: 's0000000-0000-4000-8000-000000000004' };
 
 export interface TestIssue extends IssueRef { comments: string[]; wakes: Array<{ reason: string; key: string }>; companyId: string; parentId?: string; description?: string; blockedBy?: string[]; blockersUnreadable?: boolean; /** Hidden from the plugin, as the host hides a private task: reads find nothing, writes still land. */ isPrivate?: boolean; pipelineEventOriginId?: string; reviewRequestOriginId?: string }

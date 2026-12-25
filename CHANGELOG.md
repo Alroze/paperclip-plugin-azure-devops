@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `ado_pr_review_post` now surfaces when the posting reviewer is not registered in any `approval.verdictFunctions` list: `data.verdictRegistered` is `false`, and for votes of 5 or higher a short sentence is appended to the content noting that no ledger row was written and the vote will not count in the approval gate. Gate semantics are unchanged; no ledger rows are written for unregistered agents. Live `verdictFunctions` alignment (registering the actual QA/security posting agents) is a separate config change.
 - A standing run that is interrupted after its claim is reported once as possibly started. A posted correction is recorded on the action, so it is not posted again after housekeeping, and ones that cannot be posted no longer hold back newer ones.
 - A temporary error that ends an approved action is now reported, with advice to check Azure DevOps before trying again. An unrecorded standing run is reported as having run. The correction for an already reported action is retried until it is posted.
 - A pending action that was already reported on its task never runs after the upgrade: it is ended, with one comment to check Azure DevOps and propose it again. An earlier version could report such an action, also as applied, and still run it later.
