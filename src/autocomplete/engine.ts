@@ -134,12 +134,13 @@ function bindingOf(links: LinkRow[], issueId: string | null): LinkRow | null {
   return links.find((l) => l.kind === 'pull_request' && lc(l.issueId) === lc(issueId) && l.confidence === 'exact') ?? null;
 }
 
-/** Who may still have this completion sent: an operator, or the proposer that is the recorded author through the same binding link. */
-function authorityOf(cfg: Config, caller: string, links: LinkRow[], issueId: string | null): { authorized: boolean; linked: boolean } {
+/** Who may still have this completion sent: an operator, or the proposer that is the recorded author (the binding link, or pr_author). */
+function authorityOf(cfg: Config, caller: string, links: LinkRow[], issueId: string | null, prAuthorId: string | null): { authorized: boolean; linked: boolean } {
   const operator = has(cfg.roles.operatorAgentIds, caller);
   const proposer = has(autoCompleteOf(cfg).proposerAgentIds, caller);
   const binding = bindingOf(links, issueId);
-  const author = !!binding?.authorAgentId && lc(binding.authorAgentId) === lc(caller);
+  // The recorded author is the binding link's author or the author recorded for the pull request (pr_author), whichever the caller matches.
+  const author = (!!binding?.authorAgentId && lc(binding.authorAgentId) === lc(caller)) || (!!prAuthorId && lc(prAuthorId) === lc(caller));
   return { authorized: operator || (proposer && author), linked: !!binding };
 }
 
@@ -149,7 +150,7 @@ function policyOf(cfg: Config, row: RequestRow, o: Observed): StagingPolicy {
 
 function readyOf(cfg: Config, row: RequestRow, o: Observed, nowMs: number, cap: { used: number; max: number; check: boolean },
   policy = policyOf(cfg, row, o)): ReadyFacts & { policy: StagingPolicy } {
-  const auth = authorityOf(cfg, row.armed_by_agent_id, o.links, row.issue_id);
+  const auth = authorityOf(cfg, row.armed_by_agent_id, o.links, row.issue_id, o.prAuthorId);
   const light = policy.state !== 'legacy';
   const completionProblems = light && !o.snap.policies.some((p) => p.blocking && /build/i.test(p.name) && p.status === 'approved')
     ? [...o.problems, 'no blocking Build policy is approved on the target branch']
@@ -215,9 +216,12 @@ export async function armAutoComplete(svc: Service, host: Host, run: RunCtx, a: 
   if (named.length !== 1) return refuse('out_of_scope', issue.id, `Repository ${REPO} is not unique in the project.`);
   const scope = scopeRefusal({ org: cfg.organization.name, projectName: snap.projectName, repoName: snap.repoName, repoId: snap.repoId, pinnedRepoId: named[0]!.id, targetRef: snap.targetRef, sourceRef: snap.sourceRef, forked: !!snap.forked });
   if (scope) return refuse(scope, issue.id, 'The pull request is outside the auto-complete scope.');
-  // The author is verified through the exact link to this issue; a title match is not a link, so it cannot establish authorship either.
+  // The author is the author of the exact link to this issue or the recorded PR author; a title match is not a link, so it cannot establish authorship.
   const binding = bindingOf(links, issue.id);
-  if (!isOperator && !(binding?.authorAgentId && lc(binding.authorAgentId) === lc(caller))) return refuse('role_denied', issue.id, 'Only the recorded author agent of this pull request, linked to this issue with an exact link, or an operator, may arm it.');
+  // The recorded author is read directly (a read error throws, so the arm is refused) and counts whether or not the exact link carries an author.
+  const prAuthor = await svc.store.prAuthor(run.companyId, snap.org, snap.projectId, snap.repoId, String(prId));
+  const isAuthor = (id: string | null | undefined): boolean => !!id && lc(id) === lc(caller);
+  if (!isOperator && !isAuthor(binding?.authorAgentId) && !isAuthor(prAuthor?.agentId)) return refuse('role_denied', issue.id, 'Only the recorded author agent of this pull request, or an operator, may arm it.');
   if (!binding) return refuse('no_bound_issue', issue.id, 'Link this pull request to the issue you work on (ado_link_create). A title match is not a link.');
   if (snap.status !== 'active') return refuse('not_active', issue.id, `The pull request is ${snap.status}, so there is nothing to complete.`);
   const head = snap.lastMergeSourceCommit.toLowerCase();
