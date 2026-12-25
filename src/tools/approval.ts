@@ -44,7 +44,7 @@ export async function evaluateApproval(svc: Service, companyId: string, cfg: Con
   if (evidence?.state === 'unavailable' && evidence.reason === 'head_changed') missing.push('the head changed while reading the changed files');
   const prAuthor = await svc.store.prAuthor(companyId, snap.org, snap.projectId, snap.repoId, String(snap.prId));
   const authorIds = recordedAuthors(links, prAuthor?.agentId ?? null);
-  const independent = independentVerdicts(verdicts, links, who?.proposerId, prAuthor?.agentId ?? null);
+  const independent = independentVerdicts(verdicts, links, scoped ? who?.proposerId : undefined, prAuthor?.agentId ?? null);
   for (const fn of policy.required) if (!functionSatisfied(fn, independent, ap)) missing.push(`no ${fn} verdict of ${ap.minVerdictVote === 10 ? 'approved' : 'approved or approved with suggestions'} on commit ${commit.slice(0, 7)}`);
   // A status policy (such as the review status) can be satisfied without any build running, so only a Build policy shows a passing pipeline.
   if ((scoped || (ap.requirePipelinePolicy && !ap.pipelineOptionalRepositories.some((r) => lc(r) === lc(snap.repoName)))) && !snap.policies.some((p) => p.blocking && /build/i.test(p.name) && p.status === 'approved')) missing.push('no blocking Build policy is approved on the target branch, so a passing pipeline cannot be shown');

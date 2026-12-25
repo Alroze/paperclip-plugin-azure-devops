@@ -1,7 +1,6 @@
 // Merge approval inside the organisation: verdict ledger, mechanical preconditions, approver tools, escalation, dual control.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
 import { FakeAdo } from './fake-ado.ts';
 import { Store } from '../src/store.ts';
 import { addIssue, AUTHOR_AGENT, baseConfig, COMPANY, makeHarness, OPERATOR_AGENT, REVIEWER_AGENT, type Harness, unknownOutcome } from './test-host.ts';
@@ -13,16 +12,13 @@ import { NS } from '../src/namespace.ts';
 const SECURITY = 'a0000000-0000-4000-8000-000000000004';
 const CEO = 'a0000000-0000-4000-8000-000000000005';
 const TECH_LEAD = 'a0000000-0000-4000-8000-000000000006';
-const PROJECT = randomUUID();
-const ISSUE = randomUUID();
-const NAMED = randomUUID();
 const approval = (over: Record<string, unknown> = {}) => ({ mode: 'approvers', approverAgentIds: [CEO, TECH_LEAD], verdictFunctions: { qa: [REVIEWER_AGENT], security: [SECURITY] }, requiredVerdictFunctions: ['qa', 'security'], ...over });
 const cfgWith = (fake: FakeAdo, ap: Record<string, unknown>, extra: Record<string, unknown> = {}) => parseConfig(baseConfig(fake, {
   roles: { authorAgentIds: [AUTHOR_AGENT], reviewerAgentIds: [REVIEWER_AGENT, SECURITY], operatorAgentIds: [OPERATOR_AGENT] }, approval: ap, ...extra }));
 
-let fake: FakeAdo; let h: Harness | null; let svc: Service; let store: Store; let database: Harness | null; let run: ReturnType<typeof makeToolRunner>;
+let fake: FakeAdo; let h: Harness | null; let svc: Service; let store: Store; let run: ReturnType<typeof makeToolRunner>;
 test.before(async () => {
-  fake = await new FakeAdo().start(); h = await makeHarness(fake); database = h; if (!h) return;
+  fake = await new FakeAdo().start(); h = await makeHarness(fake); if (!h) return;
   svc = new Service(h.host); store = new Store(h.host.db); run = makeToolRunner(svc, async (_c, id) => ({ [AUTHOR_AGENT]: 'Alice', [REVIEWER_AGENT]: 'QA', [SECURITY]: 'Sec', [CEO]: 'Chief', [TECH_LEAD]: 'Lead', [OPERATOR_AGENT]: 'Operator' } as Record<string, string>)[id] ?? 'Agent');
 });
 test.after(async () => { await h?.stop(); await fake.stop(); });
@@ -1064,4 +1060,92 @@ ok('private checkout: a different eligible approver can still approve when the a
   assert.equal(data(a).status, 'approved');
   assert.equal(await settleApprovedActions(svc, run), 1);
   assert.equal(pr.status, 'completed');
+});
+
+ok('private checkout: when the first sync fails after the create, the retry still knows the author and refuses self-approval', async () => {
+  setMode(approval({ approverAgentIds: [CEO, AUTHOR_AGENT, TECH_LEAD], allowUnknownAuthor: true }));
+  fake.failures.length = 0;
+  try {
+    const first = ctx(AUTHOR_AGENT);
+    fake.fail(/GET .*\/iterations$/, 500, 3); // all three GET attempts fail (client retries twice)
+    const out = await unknownOutcome(run('ado_pr_create', { repository: 'widgets', sourceBranch: 'alice/private-sync-fail', title: 'sync fails' }, first));
+    assert.equal(out.error, 'ado_unavailable', JSON.stringify(out));
+    // The retry: a new run, no checkout, the same source branch finds the existing pull request (created=false).
+    const retry = await run('ado_pr_create', { repository: 'widgets', sourceBranch: 'alice/private-sync-fail', title: 'sync fails' }, ctx(AUTHOR_AGENT));
+    assert.equal(retry.error, undefined, JSON.stringify(retry));
+    assert.equal(data(retry).created, false);
+    // The row exists even though the sync failed: the record is written before the sync, so the retry's created=false is no loss.
+    assert.equal((await store.prAuthor(COMPANY, fake.org, fake.project.id, 'r1', String(data(retry).prId)))?.agentId, AUTHOR_AGENT);
+    const prId = data(retry).prId;
+    fake.evaluations.set(prId, [{ status: 'approved', configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' } } }]);
+    await review(prId, REVIEWER_AGENT); await review(prId, SECURITY, 5);
+    const actionId = await proposeMerge('ENG-525', prId);
+    const head = await headOf(actionId);
+    const byAuthor = await run('ado_pr_approval_post', { actionId, decision: 'approve', headCommit: head }, ctx(AUTHOR_AGENT));
+    assert.equal(byAuthor.error, 'not_ready', JSON.stringify(byAuthor));
+    assert.match(String(byAuthor.content), /you authored this pull request and cannot approve it/);
+    assert.doesNotMatch(String(byAuthor.content), /not recorded/, 'the author is known, not unknown');
+  } finally { fake.failures.length = 0; }
+});
+
+ok('a configured project id in upper case still records the author under the id readers use', async () => {
+  // The fake's project id holds letters, so the configured upper-case spelling is a genuinely different string.
+  const UPPER = fake.project.id.toUpperCase();
+  setMode(approval(), { projects: [{ projectId: UPPER, name: fake.project.name, protectedBranches: ['refs/heads/main'] }] });
+  const issue = addIssue(h!, 'ENG-526');
+  const created = await run('ado_pr_create', { repository: 'widgets', sourceBranch: 'alice/eng-526-case', title: 'ENG-526', issueId: issue.id }, ctx(AUTHOR_AGENT));
+  assert.equal(created.error, undefined, JSON.stringify(created));
+  const prId = data(created).prId;
+  fake.evaluations.set(prId, [{ status: 'approved', configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' } } }]);
+  // The reader resolves the project id from the snapshot, which the fake reports in its own case: the row must match it.
+  const row = await store.prAuthor(COMPANY, fake.org, fake.project.id, 'r1', String(prId));
+  assert.ok(row, 'the row is found with the id ADO reports');
+  assert.equal(row!.agentId, AUTHOR_AGENT);
+  await review(prId, REVIEWER_AGENT); await review(prId, SECURITY, 5);
+  // The reviewer-role author cannot review its own pull request through the recorded author, whatever the config's case.
+  setMode(approval(), { roles: { authorAgentIds: [AUTHOR_AGENT], reviewerAgentIds: [REVIEWER_AGENT, SECURITY, AUTHOR_AGENT], operatorAgentIds: [OPERATOR_AGENT] }, projects: [{ projectId: UPPER, name: fake.project.name, protectedBranches: ['refs/heads/main'] }] });
+  assert.equal((await review(prId, AUTHOR_AGENT)).error, 'self_review');
+  // Config case does not disturb the approval read path on the same repository.
+  assert.equal(data(await run('ado_pr_approval_get', { prId, repository: 'widgets' }, ctx(CEO))).ready, true, JSON.stringify(await run('ado_pr_approval_get', { prId, repository: 'widgets' }, ctx(CEO))));
+});
+
+ok('private checkout: the true author can claim authorship with ado_link_create author:true', async () => {
+  // A pull request whose createPr reply was lost has neither a pr_author row nor a link: the true author claims it through its own issue.
+  setMode(approval({ approverAgentIds: [CEO, TECH_LEAD], allowUnknownAuthor: true }));
+  const { prId } = await privateCheckoutPr('ENG-527', 'alice/private-claim-author');
+  await h!.pg.query(`DELETE FROM ${NS}.pr_author WHERE pr_id=$1`, [String(prId)]); // simulate the lost createPr reply
+  const own = addIssue(h!, 'ENG-527-CLAIM', { assigneeAgentId: AUTHOR_AGENT });
+  const claim = await run('ado_link_create', { kind: 'pull_request', externalId: prId, repository: 'widgets', issueId: own.id, author: true }, ctx(AUTHOR_AGENT));
+  assert.equal(claim.error, undefined, JSON.stringify(claim));
+  assert.equal(data(claim).authorRecorded, true);
+  const linked = await store.linksForObject(COMPANY, 'pull_request', fake.org, fake.project.id, 'r1', String(prId));
+  assert.ok(linked.some((l) => l.authorAgentId === AUTHOR_AGENT), 'the claim marked the link author');
+});
+
+ok('a found-existing pull request writes no author row and the first recorded author stays', async () => {
+  setMode(approval({ approverAgentIds: [CEO, TECH_LEAD], allowUnknownAuthor: true }), { roles: { authorAgentIds: [AUTHOR_AGENT, OTHER_AUTHOR], reviewerAgentIds: [REVIEWER_AGENT, SECURITY], operatorAgentIds: [OPERATOR_AGENT] } });
+  const issue = addIssue(h!, 'ENG-528');
+  const created = await run('ado_pr_create', { repository: 'widgets', sourceBranch: 'alice/eng-528-existing', title: 'ENG-528', issueId: issue.id }, ctx(AUTHOR_AGENT));
+  assert.equal(created.error, undefined, JSON.stringify(created));
+  const prId = data(created).prId;
+  const again = await run('ado_pr_create', { repository: 'widgets', sourceBranch: 'alice/eng-528-existing', title: 'ENG-528 again', issueId: issue.id }, ctx(OTHER_AUTHOR));
+  assert.equal(again.error, undefined, JSON.stringify(again));
+  assert.equal(data(again).created, false, 'the second create found the existing pull request');
+  const row = await store.prAuthor(COMPANY, fake.org, fake.project.id, 'r1', String(prId));
+  assert.equal(row?.agentId, AUTHOR_AGENT, 'the first author stays');
+});
+
+ok('outside the staging light scope: the proposer\'s verdict counts again', async () => {
+  // The default config has no staging light gate, so the repository is not in scope and the proposer's own
+  // verdict must not be discarded from the function checks (the pre-change behavior).
+  setMode(approval({ approverAgentIds: [CEO, TECH_LEAD], verdictFunctions: { qa: [OPERATOR_AGENT, REVIEWER_AGENT], security: [SECURITY] }, requiredVerdictFunctions: ['qa', 'security'] }),
+    { roles: { authorAgentIds: [AUTHOR_AGENT], reviewerAgentIds: [REVIEWER_AGENT, SECURITY, OPERATOR_AGENT], operatorAgentIds: [OPERATOR_AGENT] } });
+  const { prId } = await privateCheckoutPr('ENG-529', 'alice/proposer-verdict');
+  // The operator (reviewer, sole qa verdict giver here) reviews, then proposes the merge.
+  assert.equal((await review(prId, OPERATOR_AGENT)).error, undefined, JSON.stringify(await review(prId, OPERATOR_AGENT)));
+  await review(prId, SECURITY, 5);
+  const actionId = await proposeMerge('ENG-529', prId);
+  const facts = await run('ado_pr_approval_get', { actionId }, ctx(CEO));
+  assert.equal(data(facts).ready, true, JSON.stringify(facts));
+  assert.doesNotMatch(String(facts.content), /no qa verdict/);
 });

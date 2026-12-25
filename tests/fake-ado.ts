@@ -90,7 +90,9 @@ export class FakeAdo {
   queueGate: Promise<void> | null = null;
   permBits = new Map<string, number>();
   nextId = 1000; tokenIssued = 0; org = 'acme';
-  project = { id: '11111111-1111-4111-8111-111111111111', name: 'Platform' };
+  // With letters, unlike an all-digit id, so a case mismatch between a configured project id and the one ADO
+  // reports is visible; kept lower-case, the canonical form every comparison in the code base assumes.
+  project = { id: 'abcdefab-cdef-4cde-8cde-abcdefabcdef', name: 'Platform' };
   states: Record<string, Record<string, string>> = { Task: { New: 'Proposed', Active: 'InProgress', Resolved: 'Resolved', Closed: 'Completed', Removed: 'Removed' } };
 
   async start(): Promise<this> {
