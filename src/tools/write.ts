@@ -84,7 +84,7 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
   }
 
   async function ownPr(run: RunCtx, projectId: string, repoId: string, prId: number): Promise<boolean> {
-    const rows = await host.db.query<{ n: string }>(`SELECT count(*)::text n FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND project_id=$2 AND repo_id=$3 AND external_id=$4 AND source IN ('created','verified_created','adopted')`, [run.companyId, projectId, repoId, String(prId)]);
+    const rows = await host.db.query<{ n: string }>(`SELECT count(*)::text n FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND lower(project_id)=lower($2) AND repo_id=$3 AND external_id=$4 AND source IN ('created','verified_created','adopted')`, [run.companyId, projectId, repoId, String(prId)]);
     return Number(rows[0]?.n ?? 0) > 0;
   }
 

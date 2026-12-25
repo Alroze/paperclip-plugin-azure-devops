@@ -32,7 +32,7 @@ export class Store {
   constructor(db: Db) { this.db = db; }
 
   async getPr(companyId: string, projectId: string, repoId: string, prId: number): Promise<PrRow | null> {
-    const rows = await this.db.query(`SELECT * FROM ${NS}.pull_request WHERE company_id=$1 AND project_id=$2 AND repo_id=$3 AND pr_id=$4`, [companyId, projectId, repoId, prId]);
+    const rows = await this.db.query(`SELECT * FROM ${NS}.pull_request WHERE company_id=$1 AND lower(project_id)=lower($2) AND repo_id=$3 AND pr_id=$4`, [companyId, projectId, repoId, prId]);
     return rows[0] ? prFromRow(rows[0]) : null;
   }
   async findPrById(companyId: string, projectId: string, repoId: string, prId: number): Promise<PrRow | null> { return this.getPr(companyId, projectId, repoId, prId); }
@@ -54,7 +54,7 @@ export class Store {
         JSON.stringify(s.reviewers), JSON.stringify(s.policies), JSON.stringify({ state: s.reviewStatus }), o.reviewRequestedAt ?? null, o.etag ?? null, o.nowIso, s.terminal, o.nextReconcileAt, o.changed]);
   }
   async duePrs(companyId: string, nowIso: string, limit: number): Promise<PrRow[]> {
-    const rows = await this.db.query(`SELECT p.* FROM ${NS}.pull_request p WHERE p.company_id=$1 AND p.terminal=false AND (p.next_reconcile_at IS NULL OR p.next_reconcile_at<=$2) ORDER BY (EXISTS (SELECT 1 FROM ${NS}.link l WHERE l.company_id=p.company_id AND l.kind='pull_request' AND l.project_id=p.project_id AND l.repo_id=p.repo_id AND l.external_id=p.pr_id::text AND l.released_at IS NULL)) DESC, p.next_reconcile_at NULLS FIRST LIMIT $3`, [companyId, nowIso, limit]);
+    const rows = await this.db.query(`SELECT p.* FROM ${NS}.pull_request p WHERE p.company_id=$1 AND p.terminal=false AND (p.next_reconcile_at IS NULL OR p.next_reconcile_at<=$2) ORDER BY (EXISTS (SELECT 1 FROM ${NS}.link l WHERE l.company_id=p.company_id AND l.kind='pull_request' AND lower(l.project_id)=lower(p.project_id) AND l.repo_id=p.repo_id AND l.external_id=p.pr_id::text AND l.released_at IS NULL)) DESC, p.next_reconcile_at NULLS FIRST LIMIT $3`, [companyId, nowIso, limit]);
     return rows.map(prFromRow);
   }
   /** An object that fell out of scope stops being refreshed. */
@@ -82,6 +82,7 @@ export class Store {
       [companyId, b.org, b.projectId, b.buildId, b.pipelineId ?? null, b.webUrl ?? null, b.status ?? null, b.result ?? null, b.sourceBranch ?? null, b.sourceVersion ?? null, b.reason ?? null, b.finishedAt ?? null, nowIso]);
   }
 
+  /** Link rows store the project id in lower case (ALR-688): the configured id and the id Azure DevOps reports can differ in case only. */
   async addLink(l: { id: string; companyId: string; issueId: string; kind: LinkRow['kind']; org: string; projectId: string; repoId: string; externalId: string; source: string; confidence: 'exact' | 'likely'; authorAgentId?: string | null; runId?: string | null }, nowIso: string): Promise<boolean> {
     const r = await this.db.execute(
       `INSERT INTO ${NS}.link (id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,author_agent_id,created_by_run_id,created_at,last_seen_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13)
@@ -90,21 +91,25 @@ export class Store {
          source=CASE WHEN EXCLUDED.source='verified_created' THEN EXCLUDED.source ELSE ${NS}.link.source END,
          author_agent_id=CASE WHEN EXCLUDED.source='verified_created' THEN EXCLUDED.author_agent_id ELSE ${NS}.link.author_agent_id END,
          created_by_run_id=CASE WHEN EXCLUDED.source='verified_created' THEN EXCLUDED.created_by_run_id ELSE ${NS}.link.created_by_run_id END`,
-      [l.id, l.companyId, l.issueId, l.kind, l.org, l.projectId, l.repoId, l.externalId, l.source, l.confidence, l.authorAgentId ?? null, l.runId ?? null, nowIso]);
+      [l.id, l.companyId, l.issueId, l.kind, l.org, l.projectId.toLowerCase(), l.repoId, l.externalId, l.source, l.confidence, l.authorAgentId ?? null, l.runId ?? null, nowIso]);
     return r.rowCount > 0;
   }
   /** Record who wrote a pull request that was opened by hand. Only sets an author where none is recorded for the whole pull request. */
   async claimAuthor(companyId: string, issueId: string, org: string, projectId: string, repoId: string, prId: string, agentId: string): Promise<'claimed' | 'already_recorded'> {
-    const taken = await this.db.query<{ n: string }>(`SELECT count(*)::text n FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND lower(org)=lower($2) AND project_id=$3 AND repo_id=$4 AND external_id=$5 AND author_agent_id IS NOT NULL`, [companyId, org, projectId, repoId, prId]);
+    const taken = await this.db.query<{ n: string }>(`SELECT count(*)::text n FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND external_id=$5 AND author_agent_id IS NOT NULL`, [companyId, org, projectId, repoId, prId]);
     if (Number(taken[0]?.n ?? 0) > 0) return 'already_recorded';
-    const r = await this.db.execute(`UPDATE ${NS}.link SET author_agent_id=$7, source='adopted' WHERE company_id=$1 AND issue_id=$2 AND kind='pull_request' AND lower(org)=lower($3) AND project_id=$4 AND repo_id=$5 AND external_id=$6 AND author_agent_id IS NULL`, [companyId, issueId, org, projectId, repoId, prId, agentId]);
+    const r = await this.db.execute(`UPDATE ${NS}.link SET author_agent_id=$7, source='adopted' WHERE company_id=$1 AND issue_id=$2 AND kind='pull_request' AND lower(org)=lower($3) AND lower(project_id)=lower($4) AND repo_id=$5 AND external_id=$6 AND author_agent_id IS NULL`, [companyId, issueId, org, projectId, repoId, prId, agentId]);
     return r.rowCount > 0 ? 'claimed' : 'already_recorded';
   }
+  /**
+   * Active links of an issue. A link written before ALR-688 may sit beside its lower-case twin; the twin in lower case is kept, so each link is listed once.
+   * Rows that differ only in the case of the project id are one link; rows that differ in any other key are still listed separately.
+   */
   async linksForIssue(companyId: string, issueId: string): Promise<LinkRow[]> {
-    return (await this.db.query(`SELECT * FROM ${NS}.link WHERE company_id=$1 AND issue_id=$2 AND released_at IS NULL ORDER BY created_at`, [companyId, issueId])).map(linkFromRow);
+    return (await this.db.query(`SELECT * FROM (SELECT DISTINCT ON (company_id, issue_id, kind, org, repo_id, external_id) * FROM ${NS}.link WHERE company_id=$1 AND issue_id=$2 AND released_at IS NULL ORDER BY company_id, issue_id, kind, org, repo_id, external_id, (project_id=lower(project_id)) DESC, created_at) l ORDER BY created_at`, [companyId, issueId])).map(linkFromRow);
   }
   async linksForObject(companyId: string, kind: LinkRow['kind'], org: string, projectId: string, repoId: string, externalId: string): Promise<LinkRow[]> {
-    return (await this.db.query(`SELECT * FROM ${NS}.link WHERE company_id=$1 AND kind=$2 AND lower(org)=lower($3) AND project_id=$4 AND repo_id=$5 AND external_id=$6 AND released_at IS NULL`, [companyId, kind, org, projectId, repoId, externalId])).map(linkFromRow);
+    return (await this.db.query(`SELECT * FROM (SELECT DISTINCT ON (company_id, issue_id, kind, org, repo_id, external_id) * FROM ${NS}.link WHERE company_id=$1 AND kind=$2 AND lower(org)=lower($3) AND lower(project_id)=lower($4) AND repo_id=$5 AND external_id=$6 AND released_at IS NULL ORDER BY company_id, issue_id, kind, org, repo_id, external_id, (project_id=lower(project_id)) DESC, created_at) l`, [companyId, kind, org, projectId, repoId, externalId])).map(linkFromRow);
   }
 
   /** The applied ado_pipeline_run_create action that queued this Azure DevOps run, if exactly one did. Reads the ledger only. */
