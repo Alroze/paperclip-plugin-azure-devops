@@ -1,7 +1,9 @@
 // Merge approval inside the organisation: verdict ledger, mechanical preconditions, approver tools, escalation, dual control.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { FakeAdo } from './fake-ado.ts';
+import { Store } from '../src/store.ts';
 import { addIssue, AUTHOR_AGENT, baseConfig, COMPANY, makeHarness, OPERATOR_AGENT, REVIEWER_AGENT, type Harness, unknownOutcome } from './test-host.ts';
 import { Service } from '../src/service.ts';
 import { makeToolRunner, settleApprovedActions } from '../src/tools/index.ts';
@@ -11,14 +13,17 @@ import { NS } from '../src/namespace.ts';
 const SECURITY = 'a0000000-0000-4000-8000-000000000004';
 const CEO = 'a0000000-0000-4000-8000-000000000005';
 const TECH_LEAD = 'a0000000-0000-4000-8000-000000000006';
+const PROJECT = randomUUID();
+const ISSUE = randomUUID();
+const NAMED = randomUUID();
 const approval = (over: Record<string, unknown> = {}) => ({ mode: 'approvers', approverAgentIds: [CEO, TECH_LEAD], verdictFunctions: { qa: [REVIEWER_AGENT], security: [SECURITY] }, requiredVerdictFunctions: ['qa', 'security'], ...over });
 const cfgWith = (fake: FakeAdo, ap: Record<string, unknown>, extra: Record<string, unknown> = {}) => parseConfig(baseConfig(fake, {
   roles: { authorAgentIds: [AUTHOR_AGENT], reviewerAgentIds: [REVIEWER_AGENT, SECURITY], operatorAgentIds: [OPERATOR_AGENT] }, approval: ap, ...extra }));
 
-let fake: FakeAdo; let h: Harness | null; let svc: Service; let run: ReturnType<typeof makeToolRunner>;
+let fake: FakeAdo; let h: Harness | null; let svc: Service; let store: Store; let database: Harness | null; let run: ReturnType<typeof makeToolRunner>;
 test.before(async () => {
-  fake = await new FakeAdo().start(); h = await makeHarness(fake); if (!h) return;
-  svc = new Service(h.host); run = makeToolRunner(svc, async (_c, id) => ({ [AUTHOR_AGENT]: 'Alice', [REVIEWER_AGENT]: 'QA', [SECURITY]: 'Sec', [CEO]: 'Chief', [TECH_LEAD]: 'Lead', [OPERATOR_AGENT]: 'Operator' } as Record<string, string>)[id] ?? 'Agent');
+  fake = await new FakeAdo().start(); h = await makeHarness(fake); database = h; if (!h) return;
+  svc = new Service(h.host); store = new Store(h.host.db); run = makeToolRunner(svc, async (_c, id) => ({ [AUTHOR_AGENT]: 'Alice', [REVIEWER_AGENT]: 'QA', [SECURITY]: 'Sec', [CEO]: 'Chief', [TECH_LEAD]: 'Lead', [OPERATOR_AGENT]: 'Operator' } as Record<string, string>)[id] ?? 'Agent');
 });
 test.after(async () => { await h?.stop(); await fake.stop(); });
 let n = 0; const ctx = (agentId: string) => ({ agentId, runId: `e0000000-0000-4000-8000-${String(++n).padStart(12, '0')}`, companyId: COMPANY });
