@@ -977,3 +977,24 @@ ok("policy 'reviewers' refresh: the head evaluations' pusher is read again befor
   assert.equal(requeues(), patches0 + 1, 'only the first evaluation was requeued');
   assert.equal(fake.calls.filter((c) => c.method === 'PATCH' && c.path.includes(`ev-${prId}-b`)).length, 0, 'the second evaluation was not requeued');
 });
+
+ok('a create whose reply was lost is retried, the retry records the author, and approval needs no allowUnknownAuthor', async () => {
+  setMode(approval());
+  const issue = addIssue(h!, 'ENG-340');
+  const args = { repository: 'widgets', sourceBranch: 'alice/eng-340-lost', title: 'ENG-340', issueId: issue.id };
+  fake.createPrLostAnswers = 1;
+  await unknownOutcome(run('ado_pr_create', args, ctx(AUTHOR_AGENT)));
+  const retry = await run('ado_pr_create', args, ctx(AUTHOR_AGENT));
+  assert.equal(retry.error, undefined, JSON.stringify(retry));
+  assert.equal(data(retry).created, false);
+  const prId = data(retry).prId; const pr = fake.prs.get(prId)!;
+  fake.evaluations.set(prId, [{ status: 'approved', configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' } } }]);
+  pr.statuses = [{ id: 1, state: 'succeeded', description: 'ok', context: { name: 'review', genre: 'paperclip' }, iterationId: 1 }];
+  assert.equal((await review(prId, REVIEWER_AGENT)).error, undefined);
+  assert.equal((await review(prId, SECURITY, 5)).error, undefined);
+  const p = await run('ado_pr_complete_apply', { prId, repository: 'widgets', mergeStrategy: 'squash', reason: 'ready' }, ctx(OPERATOR_AGENT));
+  assert.equal(p.error, undefined, JSON.stringify(p));
+  const facts = await run('ado_pr_approval_get', { actionId: data(p).actionId }, ctx(CEO));
+  assert.equal(data(facts).ready, true, JSON.stringify(data(facts).missing));
+  assert.ok(!data(facts).missing.some((m: string) => /author/.test(m)));
+});

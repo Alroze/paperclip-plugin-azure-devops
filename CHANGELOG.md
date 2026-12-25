@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A retry of `ado_pr_create` that finds the pull request its own earlier create opened (the create reply was lost, or saving the link failed) now records the creating agent as the author. The description marker must name this issue and this agent, and the plugin's author identity must have opened the pull request. The pull request can then be updated by its author and approved without `allowUnknownAuthor`.
 - `ado_pr_review_post` now surfaces when the posting reviewer is not registered in any `approval.verdictFunctions` list: `data.verdictRegistered` is `false`, and for votes of 5 or higher a short sentence is appended to the content noting that no ledger row was written and the vote will not count in the approval gate. Gate semantics are unchanged; no ledger rows are written for unregistered agents. Live `verdictFunctions` alignment (registering the actual QA/security posting agents) is a separate config change.
 - A standing run that is interrupted after its claim is reported once as possibly started. A posted correction is recorded on the action, so it is not posted again after housekeeping, and ones that cannot be posted no longer hold back newer ones.
 - A temporary error that ends an approved action is now reported, with advice to check Azure DevOps before trying again. An unrecorded standing run is reported as having run. The correction for an already reported action is retried until it is posted.

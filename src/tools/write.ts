@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { AdoError } from '../ado/client.ts';
 import { prChipStatus } from '../ado/model.ts';
-import { provenanceMarker } from '../links.ts';
+import { PROVENANCE_RE, provenanceMarker } from '../links.ts';
 import { issueKeyFromBranch } from '../links.ts';
 import { NS } from '../namespace.ts';
 import { neutralize } from '../sanitize.ts';
@@ -65,11 +65,15 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
     // Only a create by the issue's assignee or an operator establishes producer authority.
     // An existing PR, a branch match and a readable issue ID can still supply a normal link.
     if (issue) {
-      const verified = created && (issue.assigneeAgentId?.toLowerCase() === run.agentId.toLowerCase() || roleAllowed(cfg, run.agentId, 'operator'));
+      // A retry that finds the pull request this agent's create made (the reply was lost, or the link save failed) is that create too.
+      // The description marker only names a candidate, so it must name this issue and this agent, and the plugin's author identity must have opened it.
+      const marker = created ? null : PROVENANCE_RE.exec(existing.description ?? '');
+      const ownCreate = created || (existing.createdBy?.id === me && marker?.[1]?.toLowerCase() === issue.id.toLowerCase() && marker?.[2]?.toLowerCase() === run.agentId.toLowerCase());
+      const verified = ownCreate && (issue.assigneeAgentId?.toLowerCase() === run.agentId.toLowerCase() || roleAllowed(cfg, run.agentId, 'operator'));
       const source = verified ? 'verified_created' : created || existing.createdBy?.id === me ? 'created' : 'tool';
       await svc.store.addLink({ id: host.uuid(), companyId: run.companyId, issueId: issue.id, kind: 'pull_request',
         org: cfg.organization.name, projectId: project.projectId, repoId: existing.repository?.id ?? '', externalId: String(prId),
-        source, confidence: 'exact', authorAgentId: created ? run.agentId : null, runId: run.runId }, nowIso());
+        source, confidence: 'exact', authorAgentId: ownCreate ? run.agentId : null, runId: run.runId }, nowIso());
     }
     const { snap } = await svc.syncPr(run.companyId, cfg, project, repo, prId, 'tool:ado_pr_create');
     if (issue) {
