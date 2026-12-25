@@ -30,7 +30,8 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
       return i;
     }
     const mine = await svc.issueForRun(run.companyId, run.agentId, undefined, run.runId);
-    if (mine) return mine;
+    // A hidden checkout is not linked and not named, and the branch name may not put another issue in its place.
+    if (mine) return 'hidden' in mine ? null : mine;
     const key = branch ? issueKeyFromBranch(branch)?.key : undefined;
     return key ? host.issues.findByIdentifier(run.companyId, key) : null;
   }

@@ -171,6 +171,20 @@ test('no bound issue: the issue must exist, be yours and be in progress or in re
   assert.equal((await run(ARM, { prId: PR, repository: 'KippiOwl', reason: 'x' }, ctx(AUTHOR_AGENT))).error, undefined, 'without issueId the single in-progress issue of the caller is used');
 });
 
+test('a private checked-out task arms by its id; the completion check cannot read it, so nothing is completed', async t => {
+  if (skip(t)) return;
+  const issue = await eligible(PR, { isPrivate: false });
+  issue.isPrivate = true;
+  const context = ctx(AUTHOR_AGENT); h!.checkouts.set(context.runId, issue.id);
+  const armed = await run(ARM, { prId: PR, repository: 'KippiOwl', reason: 'staging' }, context);
+  assert.equal(armed.error, undefined, JSON.stringify(armed));
+  assert.equal((await h!.pg.query<{ issue_id: string }>(`SELECT issue_id FROM ${NS}.autocomplete_request`))[0]!.issue_id, issue.id);
+  await tick();
+  assert.equal((await stateOf()).state, 'armed');
+  assert.equal((await stateOf()).reason_code, 'issue_unbound');
+  assert.equal(patches().length, 0);
+});
+
 test('a new head after arming retires the request; re-arming at the new head is the only way forward', async t => {
   if (skip(t)) return;
   const issue = await eligible();

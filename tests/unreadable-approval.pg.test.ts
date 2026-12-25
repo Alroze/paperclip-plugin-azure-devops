@@ -134,6 +134,16 @@ ok('agent-approved actions keep working on a private task', async () => {
   assert.equal((await run('ado_pr_approval_post', { actionId: p.id, decision: 'approve', headCommit: head }, ctx(CEO))).error, undefined);
   assert.equal(await settleApprovedActions(svc, run), 1);
   assert.equal(p.pr.status, 'completed'); assert.equal((await action(p.id)).status, 'applied'); assert.equal(cardsOn(p.own.id).length, 0);
+  // The checkout is private, so the plugin holds its id only, and the action is bound to that.
+  assert.equal((await action(p.id)).issue_id, p.own.id);
+});
+
+ok('a protected pipeline run is bound to a private checked-out task by its id', async () => {
+  setMode('approvers');
+  const own = addIssue(h!, 'ENG-933', { assigneeAgentId: OPERATOR_AGENT, isPrivate: true });
+  const r = await run('ado_pipeline_run_create', { pipelineId: 7, branch: 'main', reason: 'release' }, ctx(OPERATOR_AGENT, own.id));
+  assert.equal(data(r)?.status, 'awaiting_approval', JSON.stringify(r));
+  assert.equal((await action(data(r).actionId)).issue_id, own.id);
 });
 
 ok('a late approval on a private task is ended with a safe notice, not escalated to an unreadable card', async () => {

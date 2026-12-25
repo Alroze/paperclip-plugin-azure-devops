@@ -92,7 +92,7 @@ export async function makeHarness(fake: FakeAdo, configOver: Record<string, unkn
       readable,
       interactions: cards,
       blockers: async (c, id) => { const i = issues.get(id); if (!i || i.companyId !== c || i.blockersUnreadable) throw new Error('blockers unreadable'); return (i.blockedBy ?? []).map((b) => { const x = issues.get(b); if (!x) throw new Error('unknown blocker'); return { id: x.id, identifier: x.identifier, status: x.status }; }); },
-      checkedOutBy: async (c, _agent, runId) => { const id = checkouts.get(runId); const i = id ? issues.get(id) : undefined; return i && i.companyId === c ? i : null; },
+      checkedOutBy: async (c, _agent, runId) => { const id = checkouts.get(runId); const i = id ? issues.get(id) : undefined; return !i || i.companyId !== c ? null : (await readable(c, i.id).catch(() => false)) ? i : { id: i.id, hidden: true as const }; },
       inProgressFor: async (c, agent) => [...issues.values()].filter((x) => x.companyId === c && x.assigneeAgentId === agent && x.status === 'in_progress'),
       comment: async (_c, id, body) => { issues.get(id)!.comments.push(body); },
       setStatus: async (_c, id, status) => { issues.get(id)!.status = status; },

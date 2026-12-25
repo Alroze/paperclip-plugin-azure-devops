@@ -198,7 +198,8 @@ export async function armAutoComplete(svc: Service, host: Host, run: RunCtx, a: 
   if (!isOperator && !has(ac.proposerAgentIds, caller)) return refuse('role_denied', null, 'Only an author agent listed for auto-complete, or an operator, may arm a completion.');
   // The caller must work on a bound issue: in progress or in review, assigned to the caller (the same binding as the standing policy).
   const issue = await svc.issueForRun(run.companyId, caller, str(a.issueId), run.runId).catch(() => null);
-  if (!issue || !has([caller], issue.assigneeAgentId) || !BOUND_ISSUE.includes(issue.status)) return refuse('no_bound_issue', issue?.id ?? null, 'Arm from an issue you own that is in progress or in review. The issue must be assigned to you.');
+  // A hidden checkout is the caller's own in-progress task by the way it is found; only its id is bound.
+  if (!issue || (!('hidden' in issue) && (!has([caller], issue.assigneeAgentId) || !BOUND_ISSUE.includes(issue.status)))) return refuse('no_bound_issue', issue?.id ?? null, 'Arm from an issue you own that is in progress or in review. The issue must be assigned to you.');
   // Admission reads only: a read-only snapshot and the ledger. Nothing is written to Azure DevOps before the scope and the authority are known.
   const snap = await svc.snapshotReadOnly(run.companyId, cfg, project, REPO, prId).catch((e: unknown) => {
     if ((e as { code?: string })?.code === 'repo_not_in_scope') return null;
