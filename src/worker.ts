@@ -6,7 +6,7 @@ import { parseAdoUrl } from './ado/urls.ts';
 import { detectOrg, parseOrgInput } from './orgdetect.ts';
 import { probeGitAuth, probePush } from './spike.ts';
 import { parseConfig, validateConfig, type Config } from './config.ts';
-import { ChildCreateNotSent, type Db, type Host, type InteractionState, type IssueRef } from './host.ts';
+import { ChildCreateNotSent, type Db, type Host, type InteractionState } from './host.ts';
 
 const REVIEW_REQUEST_ORIGIN = 'plugin:mzaferyahsi.azure-devops:staging-review';
 const APPROVAL_ORIGIN = 'plugin:mzaferyahsi.azure-devops:approval';
@@ -88,7 +88,7 @@ export function createHost(ctx: PluginContext, db: Db): Host {
       // It proves existence only, private children included (so none is created twice): anything more is read through `get`.
       async findPipelineEventChild(companyId, parentIssueId, originId) {
         const r = await db.query<{ id: string }>(`SELECT id FROM public.issues WHERE company_id=$1 AND parent_id=$2 AND origin_kind=$3 AND origin_id=$4 LIMIT 1`, [companyId, parentIssueId, PIPELINE_EVENT_ORIGIN, originId]);
-        return r[0] ? ({ id: r[0].id } as unknown as IssueRef) : null;
+        return r[0] ? { id: r[0].id } : null;
       },
       findReviewRequest: (companyId, parentId, originId) => childByOrigin(companyId, parentId, REVIEW_REQUEST_ORIGIN, originId),
       findApprovalTask: (companyId, parentId, actionId) => childByOrigin(companyId, parentId, APPROVAL_ORIGIN, actionId),

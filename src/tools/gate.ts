@@ -164,6 +164,8 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
   const setStatus = async (run: RunCtx, id: string, status: string, extra: { result?: unknown; approvedBy?: string | null; from?: string[]; claim?: string } = {}): Promise<boolean> =>
     (await host.db.execute(`UPDATE ${NS}.action SET status=$3, result=COALESCE($4::jsonb,result), approved_by_user_id=COALESCE($5::text,approved_by_user_id), approved_at=CASE WHEN $3 IN ('approved','applied') THEN COALESCE(approved_at,$6::timestamptz) ELSE approved_at END, applied_at=CASE WHEN $3='applied' THEN $6::timestamptz ELSE applied_at END WHERE company_id=$1 AND id=$2 AND status=ANY($7::text[]) AND ($8::text IS NULL OR result->>'claim'=$8::text)`,
       [run.companyId, id, status, extra.result === undefined ? null : JSON.stringify(extra.result), extra.approvedBy ?? null, nowIso(), pgTextArray(extra.from ?? UNDECIDED), extra.claim ?? null])).rowCount > 0;
+  /** A legacy approval that could still be decided or run. A finished or running one keeps its own answer: `outcome_unknown` must not become "propose it again". */
+  const isPendingLegacy = (row: Pick<ActionRow, 'tool' | 'args_redacted' | 'status'>): boolean => UNDECIDED.includes(row.status) && isLegacyPrApproval(row);
   /** The answer for an action that is no longer open to a decision or an apply; null while it still is. */
   function closed(row: ActionRow): ToolOut | null {
     if (row.status === 'applied') return { content: 'Already applied.', data: { actionId: row.id, status: 'applied', result: row.result } };
@@ -275,8 +277,8 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       return lost.id;
     }
   }
-  const humanCard = (companyId: string, issueId: string, actionId: string, prompt: string, details: string, why: string, authorAgentId?: string): Promise<string> => {
-    void requireReadableTask(host, companyId, issueId);
+  const humanCard = async (companyId: string, issueId: string, actionId: string, prompt: string, details: string, why: string, authorAgentId?: string): Promise<string> => {
+    await requireReadableTask(host, companyId, issueId);
     return requestCard(companyId, issueId, { prompt, detailsMarkdown: `${why}\n\n${details}`, idempotencyKey: humanCardKey(actionId), authorAgentId });
   };
 
@@ -349,7 +351,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
   /** The tool approvers use. Everything is re-evaluated from ledger and live state at this moment. */
   async function approvalPost(a: A, run: RunCtx): Promise<ToolOut> {
     const row = str(a.actionId) ? await load(run, str(a.actionId)!) : null;
-    if (row && isLegacyPrApproval(row)) throw new ToolError('approval_scope_unknown', 'This legacy approval must be retired and proposed again with stable scope and head binding.');
+    if (row && isPendingLegacy(row)) throw new ToolError('approval_scope_unknown', 'This legacy approval must be retired and proposed again with stable scope and head binding.');
     return withApprovalLock(svc, run.companyId, str(row?.args_redacted.approvalScope), () => decideApproval(a, run));
   }
 
@@ -421,7 +423,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     const cfg = await svc.cfg(run.companyId);
     let target = { prId: num(a.prId), repository: str(a.repository), project: str(a.project) }; let action: ActionRow | null = null;
     if (str(a.actionId)) { action = await load(run, str(a.actionId)!); if (!action) throw new ToolError('action_not_found', 'Unknown action'); target = { prId: num(action.args_redacted.prId), repository: str(action.args_redacted.repository), project: str(action.args_redacted.project) }; }
-    if (action && isLegacyPrApproval(action)) return { content: 'Not ready: this legacy action needs reconciliation and a fresh scope-bound proposal.', data: { ready: false, missing: ['legacy approval scope/head binding'], action: { id: action.id, status: action.status, tool: action.tool } } };
+    if (action && isPendingLegacy(action)) return { content: 'Not ready: this legacy action needs reconciliation and a fresh scope-bound proposal.', data: { ready: false, missing: ['legacy approval scope/head binding'], action: { id: action.id, status: action.status, tool: action.tool } } };
     if (action?.tool === 'ado_pr_policy_queue_apply') {
       const st = action.args_redacted; const mine = lc(action.agent_id) === lc(run.agentId);
       const problems = [...(mine ? ['you proposed this action and cannot also decide it'] : []), ...(action.status !== 'awaiting_approval' ? [`the action is ${action.status.replace('_', ' ')}`] : [])];
@@ -499,13 +501,22 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
           if (scope === lockedScope) await host.db.execute(`UPDATE ${NS}.action SET args_redacted=args_redacted || $3::jsonb WHERE company_id=$1 AND id=$2 AND args_redacted->>'approvalScope' IS NULL`, [run.companyId, row.id, JSON.stringify({ approvalScope: scope, approvalLegacy: true })]);
         }
       }
-      // The newest attempt for the same arguments decides: reuse a live one, wait out a recent rejection, otherwise start fresh.
-      // A consumed (applied) pipeline run is spent: a new proposal is a new attempt with its own approval. Other tools keep "already applied".
-      // On equal timestamps an applied row sorts last, so it never masks a pending attempt created in the same instant.
-      const newest = async () => (await host.db.query<ActionRow & { created_at: Date }>(`SELECT ${ACTION_COLS},created_at FROM ${NS}.action WHERE company_id=$1 AND tool=$2 AND args_hash=$3 ORDER BY created_at DESC, (status='applied') ASC LIMIT 1`, [run.companyId, tool, d.hash]))[0];
+      type Found = ActionRow & { created_at: Date; identical: boolean };
+      // The newest attempt for the same arguments: what was rejected, applied or left unknown is remembered by the action itself, whoever asked.
+      const byHash = async () => (await host.db.query<Found>(`SELECT ${ACTION_COLS},created_at,true AS identical FROM ${NS}.action WHERE company_id=$1 AND tool=$2 AND args_hash=$3 ORDER BY created_at DESC, (status='applied') ASC LIMIT 1`, [run.companyId, tool, d.hash]))[0];
+      // The request this call is about. For a pull request: the open request on this head, whoever made it, else this caller's own newest attempt.
+      // Identical means the same arguments (reason and configuration included), proposer and issue. A running apply counts whatever its age or configuration.
+      const newest = async (): Promise<Found | undefined> => {
+        if (!lockedScope) return byHash();
+        const identity = [JSON.stringify(d.args), run.agentId, d.issueId, d.hash];
+        const identical = (n: number) => `COALESCE((args_redacted - 'earlierAttemptInterrupted')=$${n}::jsonb AND agent_id=$${n + 1} AND issue_id=$${n + 2} AND args_hash=$${n + 3}, false)`;
+        const open = (await host.db.query<Found>(`SELECT ${ACTION_COLS},created_at,${identical(7)} AS identical FROM ${NS}.action WHERE company_id=$1 AND tool=$2 AND args_redacted->>'approvalScope'=$3 AND args_redacted->>'commit'=$4 AND COALESCE(args_redacted->>'approvalLegacy','')<>'true' AND (status='applying' OR (args_redacted->>'approvalPolicy'=$5 AND expires_at>$6::timestamptz AND status IN ('proposed','awaiting_confirmation','awaiting_approval','escalated','approved'))) ORDER BY identical DESC, created_at DESC LIMIT 1`,
+          [run.companyId, tool, lockedScope, String(d.args.commit), String(d.args.approvalPolicy), nowIso(), ...identity]))[0];
+        return open ?? (await host.db.query<Found>(`SELECT ${ACTION_COLS},created_at,true AS identical FROM ${NS}.action WHERE company_id=$1 AND tool=$2 AND ${identical(3)} ORDER BY created_at DESC, (status='applied') ASC LIMIT 1`, [run.companyId, tool, ...identity]))[0];
+      };
       let latest = await newest();
       // Ending an interrupted apply answers this call: the caller has to look at Azure DevOps before a new attempt is asked for.
-      if (latest && await recoverClaim(run, latest)) { latest = await newest(); if (latest?.status === 'failed') closed(latest); }
+      if (latest && await recoverClaim(run, latest)) { const ended = await load(run, latest.id); if (ended?.status === 'failed') closed(ended); latest = await newest(); }
       if (latest && await retireReported(run, latest)) latest = await newest();
       const live = latest && new Date(latest.expires_at).getTime() > host.now();
       // A card that can never be read must not block a new proposal: it is replaced below. A read that merely failed proves nothing, so the action stays.
@@ -517,13 +528,34 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       // An action whose approval ran out is replaced the same way: ended first, so an apply that is about to claim it cannot run beside the new one.
       const lapsed = !!latest && !live && !standing && UNDECIDED.includes(latest.status);
       const replaced = lapsed || (card && 'problem' in card && !['task_read_failed', 'card_list_failed'].includes(card.problem));
+      const policy = String(d.args.approvalPolicy);
+      let resume: Found | null = null;
       // The standing engine keeps its own uncertain runs in `applying`; those do not stand in for an approval on this route.
       // A running apply is reused whatever its age: the approval's expiry says nothing about whether it is still running.
       if (latest && !replaced && ((live && UNDECIDED.includes(latest.status)) || (latest.status === 'applying' && !standing))) {
-        return { content: `Already ${latest.status.replace('_', ' ')}.`, data: { actionId: latest.id, status: latest.status, interactionId: latest.interaction_id } };
+        // One open request per pull request, action and head. A different one is refused, never merged into it or put beside it:
+        // the arguments and proposer a person decides on stay exactly as asked, and no proposer can retire the request of another.
+        if (!latest.identical) {
+          const mine = lc(latest.agent_id) === lc(run.agentId);
+          const next = latest.status === 'applying' ? 'Wait for it to finish.' : mine ? 'Propose it again with the arguments of your first call to follow it, or have it rejected first if it must change.' : 'Wait for its decision, or have it rejected first if it must change.';
+          throw new ToolError('approval_conflict', `Action ${latest.id} (${latest.status.replace('_', ' ')}) from ${mine ? 'you' : 'another agent'} is already open for this pull request and commit, with different arguments (options, reason, proposer or issue). No second request was made. ${next}`);
+        }
+        // An identical proposal whose card or task was never confirmed continues under its own id and keys: it is finished, not proposed twice.
+        if (lockedScope && latest.status === 'proposed') {
+          const bound = await bindCard(run.companyId, latest);
+          if (bound) return { content: `Already ${bound.status.replace('_', ' ')}.`, data: { actionId: latest.id, status: bound.status, interactionId: bound.interactionId } };
+          resume = latest;
+        } else if (lockedScope && latest.status === 'awaiting_approval' && (latest.result as A | null)?.approversAsked === false) {
+          const how = await askApprovers(run, cfg, latest.id, d.issueId, d.prompt, d.details, plan.facts ? await plan.facts() : null, true);
+          await approversAsked(run, latest.id);
+          return { content: `Approval requested from ${how}.`, data: { actionId: latest.id, status: latest.status, mode: latest.gate_mode } };
+        } else {
+          return { content: `Already ${latest.status.replace('_', ' ')}.`, data: { actionId: latest.id, status: latest.status, interactionId: latest.interaction_id } };
+        }
       }
-      if (latest && live && latest.status === 'applied' && !SPENT_WHEN_APPLIED.has(tool)) {
-        return { content: 'Already applied.', data: { actionId: latest.id, status: latest.status, interactionId: latest.interaction_id } };
+      const prior = lockedScope ? await byHash() : latest;
+      if (prior && new Date(prior.expires_at).getTime() > host.now() && prior.status === 'applied' && !SPENT_WHEN_APPLIED.has(tool)) {
+        return { content: 'Already applied.', data: { actionId: prior.id, status: prior.status, interactionId: prior.interaction_id } };
       }
       // A new reason, proposer or configuration does not undo a rejection: the cooldown follows the action itself, as its hash defines it.
       const decided = lockedScope ? (await host.db.query<{ status: string; created_at: Date }>(`SELECT status,created_at FROM ${NS}.action WHERE company_id=$1 AND tool=$2 AND args_hash=$3 ORDER BY created_at DESC, (status='rejected') DESC LIMIT 1`, [run.companyId, tool, d.hash]))[0] : latest;
@@ -531,30 +563,8 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         throw new ToolError('recently_rejected', 'A person rejected this exact action a moment ago. Do not propose it again unless something changed; ask on the issue first.');
       }
       // Kept across later attempts until one is applied: a lapse, a rejection or a replacement answers nothing about the interrupted one.
-      const interrupted = !!latest && latest.status !== 'applied' && ((latest.status === 'failed' && claimOf(latest).error === 'outcome_unknown') || !!latest.args_redacted.earlierAttemptInterrupted);
+      const interrupted = !!prior && prior.status !== 'applied' && ((prior.status === 'failed' && claimOf(prior).error === 'outcome_unknown') || !!prior.args_redacted.earlierAttemptInterrupted);
       if (interrupted) d.prompt += INTERRUPTED;
-      const policy = String(d.args.approvalPolicy);
-      let resume: ActionRow | null = null;
-      if (lockedScope) {
-        // One open request per pull request, action and head. A different one is refused, never merged into it or put beside it:
-        // the arguments and proposer a person decides on stay exactly as asked, and no proposer can retire the request of another.
-        const open = (await host.db.query<{ id: string; status: string; agent_id: string }>(`SELECT id,status,agent_id FROM ${NS}.action WHERE company_id=$1 AND tool=$2 AND args_redacted->>'approvalScope'=$3 AND args_redacted->>'commit'=$4 AND args_redacted->>'approvalPolicy'=$5 AND COALESCE(args_redacted->>'approvalLegacy','')<>'true' AND expires_at>$6::timestamptz AND status IN ('proposed','awaiting_confirmation','awaiting_approval','escalated','approved') ORDER BY created_at DESC LIMIT 1`,
-          [run.companyId, tool, lockedScope, String(d.args.commit), policy, nowIso()]))[0];
-        resume = lockedScope && live && latest?.status === 'proposed' ? latest : null;
-        if (resume) {
-          const bound = await bindCard(run.companyId, resume);
-          if (bound) return { content: `Already ${bound.status.replace('_', ' ')}.`, data: { actionId: resume.id, status: bound.status, interactionId: bound.interactionId } };
-        }
-        if (lockedScope && live && latest.status === 'awaiting_approval' && (latest.result as A)?.approversAsked === false) {
-          const how = await askApprovers(run, cfg, latest.id, d.issueId, d.prompt, d.details, plan.facts ? await plan.facts() : null, true);
-          await approversAsked(run, latest.id);
-          return { content: `Approval requested from ${how}.`, data: { actionId: latest.id, status: latest.status, mode: latest.gate_mode } };
-        }
-        if (latest && live && !resume && ['proposed', 'awaiting_confirmation', 'awaiting_approval', 'escalated', 'approved'].includes(latest.status)) {
-          return { content: `Already ${latest.status.replace('_', ' ')}.`, data: { actionId: latest.id, status: latest.status, interactionId: latest.interaction_id, approvalIssueId: latest.approval_issue_id } };
-        }
-        if (open && (!resume || open.id !== resume.id)) throw new ToolError('approval_conflict', `Action ${open.id} (${open.status.replace('_', ' ')}) from ${lc(open.agent_id) === lc(run.agentId) ? 'you' : 'another agent'} is already open for this pull request and commit, with different arguments (options, reason, proposer or issue). No second request was made. ${lc(open.agent_id) === lc(run.agentId) ? 'Repeat your first call with the same arguments to follow it, or have it rejected first if it must change.' : 'Wait for its decision, or have it rejected first if it must change.'}`);
-      }
       const id = (resume ? resume.id : host.uuid());
       const key = latest || lockedScope ? `${tool}:${d.hash}:${id}` : `${tool}:${d.hash}`;
 
@@ -568,7 +578,9 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       // Agents may decide on a private task; a person may not be asked on one.
       if (mode !== 'approvers' || boardDecides) await requireReadableTask(host, run.companyId, d.issueId);
       if (replaced) {
-        const r = await host.db.execute(`UPDATE ${NS}.action SET status='expired' WHERE company_id=$1 AND id=$2 AND status=$3`, [run.companyId, latest!.id, latest!.status]);
+        // An unreadable card cannot be withdrawn either. Its action is ended here, which is what keeps it from running, so no cleanup is left to block on.
+        const ended = card && 'problem' in card ? JSON.stringify({ replacementActionId: id, withdrawalPending: false, unreadableCard: card.problem }) : null;
+        const r = await host.db.execute(`UPDATE ${NS}.action SET status='expired', result=COALESCE($4::jsonb,result) WHERE company_id=$1 AND id=$2 AND status=$3`, [run.companyId, latest!.id, latest!.status, ended]);
         if (!r.rowCount) throw new ToolError('wrong_state', 'The earlier request for this action changed while you were proposing; try again');
       }
       // Ledger row first: a card or task can never exist without the row that gives it meaning.
@@ -613,7 +625,9 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (row.status === 'applied') return { content: 'Already applied.', data: { actionId: row.id, status: 'applied', result: row.result } };
     if (await retireReported(run, row)) throw new ToolError('action_expired', REPORTED);
     const over = closed(row); if (over) return over;
-    if (lockedScope && row.status === 'proposed') throw new ToolError('approval_incomplete', 'The approval request was not confirmed on the issue yet. Propose it again with the same arguments to finish it.');
+    // Again on the fresh row: a claim handed back above makes an action pending once more.
+    if (isPendingLegacy(row)) throw new ToolError('approval_scope_unknown', 'This legacy approval must be retired and proposed again with stable scope and head binding.');
+    if (lockedScope && row.status === 'proposed') throw new ToolError('approval_incomplete', 'The approval request was not confirmed on the issue yet. To finish it, check the task, then make the proposal again (no actionId) with the same arguments.');
     if (['rejected', 'expired', 'failed'].includes(row.status)) throw new ToolError(`action_${row.status}`, `This action is ${row.status}; propose it again if it is still needed`);
     if (new Date(row.expires_at).getTime() < host.now()) { await setStatus(run, row.id, 'expired'); throw new ToolError('action_expired', 'The confirmation expired; propose the action again'); }
     // Who still has to decide? Approvers (agents) first when the mode asks for them; a person when the mode is board or both, or after escalation.
@@ -702,7 +716,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     const id = str(a.actionId); if (!id) return { stored: null, a };
     const row = await load(run, id);
     if (!row) throw new ToolError('action_not_found', 'Unknown action');
-    if (isLegacyPrApproval(row)) throw new ToolError('approval_scope_unknown', 'This legacy approval must be retired and proposed again with stable scope and head binding.');
+    if (isPendingLegacy(row)) throw new ToolError('approval_scope_unknown', 'This legacy approval must be retired and proposed again with stable scope and head binding.');
     return { stored: row.args_redacted, a: { actionId: id } };
   }
 

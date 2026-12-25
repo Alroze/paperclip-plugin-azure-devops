@@ -54,7 +54,8 @@ export interface Host {
     findReviewRequest(companyId: string, parentId: string, originId: string): Promise<IssueRef | null>;
     /** The approval task of one gated action (its id is the origin id). */
     findApprovalTask(companyId: string, parentId: string, actionId: string): Promise<IssueRef | null>;
-    findPipelineEventChild(companyId: string, parentIssueId: string, originId: string): Promise<IssueRef | null>;
+    /** Existence only, read from the database: the child may be hidden from this plugin. Use `get` for anything about it. Throws when the lookup fails. */
+    findPipelineEventChild(companyId: string, parentIssueId: string, originId: string): Promise<{ id: string } | null>;
   };
   metric(name: string, value: number, tags?: Record<string, string>): void;
   /** Test hook / loop override. */

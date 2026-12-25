@@ -993,8 +993,8 @@ function failing(name: 'requestConfirmation' | 'createChild' | 'interactionByKey
   return () => { issues[name] = original; };
 }
 
-ok('ALR-173: identical pending requests reuse their action, card and task without changing approval-bound parameters', async () => {
-  for (const mode of ['board', 'approvers']) {
+for (const mode of ['board', 'approvers']) {
+  ok(`ALR-173: ${mode} mode: identical pending requests reuse their action, card and task without changing approval-bound parameters`, async () => {
     setMode(approval({ mode }));
     const { issue, prId } = await readyPr(`ENG-173-${mode}`, `alice/eng-173-${mode}`);
     await review(prId, REVIEWER_AGENT); await review(prId, SECURITY);
@@ -1032,6 +1032,39 @@ ok('ALR-173: identical pending requests reuse their action, card and task withou
     assert.equal((await run('ado_pr_approval_post', { actionId: data(first).actionId, decision: 'approve' }, ctx(TECH_LEAD))).error, 'state_changed');
     assert.equal((await run('ado_pr_complete_apply', { actionId: data(first).actionId }, ctx(OPERATOR_AGENT))).error, 'state_changed');
     assert.equal((await actionRow(data(first).actionId)).status, 'expired');
+  });
+}
+
+ok('ALR-173: another proposer with identical arguments conflicts with the open request, and so does anyone while it is being applied', async () => {
+  setMode(approval());
+  const { prId } = await readyPr('ENG-173-proposer', 'alice/eng-173-proposer');
+  await review(prId, REVIEWER_AGENT); await review(prId, SECURITY);
+  const args = { prId, repository: 'widgets', reason: 'ready' };
+  const first = await run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT));
+  assert.equal(first.error, undefined, JSON.stringify(first));
+  const issues = h!.issues.size;
+  const other = await run('ado_pr_complete_apply', args, ctx(AUTHOR_AGENT));
+  assert.equal(other.error, 'approval_conflict', JSON.stringify(other)); assert.match(String(other.content), /from another agent/);
+  await h!.pg.execute(`UPDATE ${NS}.action SET status='applying' WHERE id=$1`, [data(first).actionId]);
+  const during = await run('ado_pr_complete_apply', { ...args, reason: 'again' }, ctx(OPERATOR_AGENT));
+  assert.equal(during.error, 'approval_conflict', JSON.stringify(during)); assert.match(String(during.content), /Wait for it to finish/);
+  assert.match(String((await run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT))).content), /Already applying/);
+  assert.equal((await actionsOf(prId)).length, 1); assert.equal(h!.issues.size, issues);
+});
+
+ok('ALR-173: a finished or running legacy action keeps its own answer; only a pending one is refused as legacy', async () => {
+  setMode(approval());
+  const { prId } = await readyPr('ENG-173-finished', 'alice/eng-173-finished');
+  const id = data(await run('ado_pr_abandon_apply', { prId, repository: 'widgets' }, ctx(OPERATOR_AGENT))).actionId;
+  await h!.pg.execute(`UPDATE ${NS}.action SET args_redacted=args_redacted-'approvalScope'-'approvalPolicy' WHERE id=$1`, [id]);
+  const apply = () => run('ado_pr_abandon_apply', { actionId: id }, ctx(OPERATOR_AGENT));
+  for (const status of ['awaiting_confirmation', 'approved']) {
+    await h!.pg.execute(`UPDATE ${NS}.action SET status=$2 WHERE id=$1`, [id, status]);
+    assert.equal((await apply()).error, 'approval_scope_unknown');
+  }
+  for (const [status, answer] of [['applying', /already being applied/], ['applied', /Already applied/]] as const) {
+    await h!.pg.execute(`UPDATE ${NS}.action SET status=$2 WHERE id=$1`, [id, status]);
+    assert.match(String((await apply()).content), answer);
   }
 });
 
@@ -1113,7 +1146,7 @@ ok('ALR-173: task withdrawal failure revokes the stale action and blocks a repla
   await review(prId, REVIEWER_AGENT); await review(prId, SECURITY);
   const original = h!.host.issues.setStatus;
   h!.host.issues.setStatus = async () => { throw new Error('withdrawal failed'); };
-  try { assert.equal((await run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT))).error, 'tool_failed'); }
+  try { assert.equal((await unknownOutcome(run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT)))).error, 'tool_failed'); }
   finally { h!.host.issues.setStatus = original; }
   assert.equal(h!.issues.size, issues, 'no replacement task before withdrawal completes');
   assert.equal((await run('ado_pr_complete_apply', { actionId: firstId }, ctx(OPERATOR_AGENT))).error, 'action_expired');
@@ -1143,7 +1176,7 @@ ok('ALR-173: when neither task nor comment can be created, a retry asks again un
   const args = { prId, repository: 'widgets' }; const issues = h!.issues.size;
   // The task was created, but its reply, the lookup and the comment all failed.
   const undo = [failing('createChild', 1, true), failing('findApprovalTask', 1), failing('comment', 1)];
-  try { assert.equal((await run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT))).error, 'tool_failed'); } finally { undo.forEach((f) => f()); }
+  try { assert.equal((await unknownOutcome(run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT)))).error, 'tool_failed'); } finally { undo.forEach((f) => f()); }
   const [row] = await actionsOf(prId); assert.equal(row!.status, 'awaiting_approval');
   const retry = await run('ado_pr_complete_apply', args, ctx(OPERATOR_AGENT));
   assert.equal(retry.error, undefined, JSON.stringify(retry)); assert.equal(data(retry).actionId, row!.id);
@@ -1159,7 +1192,7 @@ ok('ALR-173: a failed first card is retried under the same action and key; a car
     const { issue, prId, pr } = await readyPr(`ENG-173-card-${landed}`, `alice/eng-173-card-${landed}`);
     const args = { prId, repository: 'widgets', reason: 'dup' };
     const undo = [failing('requestConfirmation', 1, landed), failing('interactionByKey', 1)];
-    try { assert.equal((await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT))).error, 'tool_failed'); } finally { undo.forEach((f) => f()); }
+    try { assert.equal((await unknownOutcome(run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT)))).error, 'tool_failed'); } finally { undo.forEach((f) => f()); }
     const [row] = await actionsOf(prId); assert.equal(row!.status, 'proposed'); assert.equal(cardsOf(issue.id).length, landed ? 1 : 0);
     assert.equal((await run('ado_pr_abandon_apply', { actionId: row!.id }, ctx(OPERATOR_AGENT))).error, 'approval_incomplete', 'not executable while unconfirmed');
     assert.equal((await run('ado_pr_abandon_apply', { ...args, reason: 'other' }, ctx(OPERATOR_AGENT))).error, 'approval_conflict');
@@ -1178,7 +1211,7 @@ ok('ALR-173: a card that landed without being recorded is withdrawn when the hea
   const { issue, prId, pr } = await readyPr('ENG-173-orphan', 'alice/eng-173-orphan');
   const args = { prId, repository: 'widgets' };
   const undo = [failing('requestConfirmation', 1, true), failing('interactionByKey', 1)];
-  try { assert.equal((await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT))).error, 'tool_failed'); } finally { undo.forEach((f) => f()); }
+  try { assert.equal((await unknownOutcome(run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT)))).error, 'tool_failed'); } finally { undo.forEach((f) => f()); }
   pr.lastMergeSourceCommit = { commitId: 'e'.repeat(40) };
   assert.equal((await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT))).error, 'withdrawal_unavailable');
   const restore = withdrawable();
@@ -1300,7 +1333,10 @@ ok('ALR-173: a lost dual-control card reply is recovered at once; a failed card 
     const first = await run('ado_pr_complete_apply', { prId, repository: 'widgets' }, ctx(OPERATOR_AGENT));
     const actionId = data(first).actionId; const decide = { actionId, decision: 'approve', headCommit: pr.lastMergeSourceCommit.commitId };
     const undo = failing('requestConfirmation', 1, landed);
-    try { assert.equal((await run('ado_pr_approval_post', decide, ctx(CEO))).error, landed ? undefined : 'tool_failed'); } finally { undo(); }
+    try {
+      const call = run('ado_pr_approval_post', decide, ctx(CEO));
+      assert.equal((await (landed ? call : unknownOutcome(call))).error, landed ? undefined : 'tool_failed');
+    } finally { undo(); }
     if (!landed) {
       assert.equal((await actionRow(actionId)).status, 'awaiting_approval');
       assert.equal((await run('ado_pr_approval_post', decide, ctx(TECH_LEAD))).error, undefined);
@@ -1352,7 +1388,7 @@ ok('ALR-173: ordinary expiry cannot orphan a pending card, even at the same head
   assert.equal((await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT))).error, 'withdrawal_unavailable');
   h!.host.issues.withdrawInteraction = async () => { throw new Error('withdrawal failed'); };
   try {
-    assert.equal((await run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT))).error, 'tool_failed');
+    assert.equal((await unknownOutcome(run('ado_pr_abandon_apply', args, ctx(OPERATOR_AGENT)))).error, 'tool_failed');
     assert.equal(h!.interactions.size, cards);
     h!.host.issues.withdrawInteraction = async (_c, _i, interactionId) => {
       const card = h!.interactions.get(interactionId)!; card.status = 'cancelled'; card.outcome = 'withdrawn';

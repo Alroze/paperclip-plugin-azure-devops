@@ -16,7 +16,13 @@ and retiring the open request would let one proposer cancel another's. To change
 a request, have it rejected first. A configuration change is different: the old
 request can no longer be decided or applied by anyone, so retiring it takes
 nothing away. A rejection holds for 30 minutes for the same action (its hash),
-whatever the new reason or proposer.
+whatever the new reason or proposer. A running apply counts as open, whatever
+its age.
+
+One exception: an open request whose card can never be read (for example its
+task became private) is replaced by the next proposal, whoever makes it and from
+whichever task. It is ended first, so the old card can never apply; the card
+itself cannot be withdrawn and may stay visible.
 
 The existing effect ledger serializes proposals, decisions, application and
 timeout escalation for a PR/action scope. An overlapping call receives
@@ -27,6 +33,11 @@ prevents applying an old head. A failed cleanup keeps the old action revoked and
 blocks the replacement until cleanup succeeds, also after a head rollback.
 
 ## Lost or failed card and task creation
+
+A call that fails unexpectedly after it recorded something (a card, task,
+comment or withdrawal call) throws an unknown-outcome error instead of returning
+`{ error }`, so the host does not run that identical call again by itself. Check
+the task, then continue as below with a new call.
 
 Cards keep their idempotency key and tasks carry the action ID as their origin
 ID, so a surface whose creation reply was lost is found instead of made twice.
@@ -94,7 +105,9 @@ responsible user and that user's memberships. Tokens without a run, runs being
 cancelled and skill-test runs get no actor, so their withdrawal is refused.
 
 Legacy completion and abandonment hashes both differ from the new hashes.
-Legacy actions cannot be decided, applied or escalated as executable approvals.
+Pending legacy actions cannot be decided, applied or escalated as executable
+approvals. Running and finished ones keep their own answer, including
+`outcome_unknown` (check Azure DevOps before proposing again).
 For cleanup only, a proposal binds a legacy row using its unique pre-existing
 exact issue/PR link (company, organization and stable project/repository IDs),
 and verifies the original base-format hash, without trusting mutable names.

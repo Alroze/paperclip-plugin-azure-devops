@@ -117,7 +117,7 @@ export async function makeHarness(fake: FakeAdo, configOver: Record<string, unkn
       },
       findReviewRequest: async (c, parentId, originId) => [...issues.values()].find((x) => x.companyId === c && x.parentId === parentId && x.reviewRequestOriginId === originId) ?? null,
       findApprovalTask: async (c, parentId, actionId) => [...issues.values()].find((x) => x.companyId === c && x.parentId === parentId && x.approvalOriginId === actionId) ?? null,
-      findPipelineEventChild: async (c, parentId, originId) => [...issues.values()].find((x) => x.companyId === c && x.parentId === parentId && x.pipelineEventOriginId === originId) ?? null,
+      findPipelineEventChild: async (c, parentId, originId) => { const i = [...issues.values()].find((x) => x.companyId === c && x.parentId === parentId && x.pipelineEventOriginId === originId); return i ? { id: i.id } : null; },
     },
     metric: (n, v) => { metrics.push([n, v]); },
     // Tests download signed artifact URLs from the local fake server; anything else keeps the production guard's HTTPS rule.
