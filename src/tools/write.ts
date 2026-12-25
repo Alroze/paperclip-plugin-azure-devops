@@ -63,9 +63,6 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
       }
     }
     const prId = existing.pullRequestId;
-    // The pull request's author is recorded on creation, with or without a task link: a private checkout has no link,
-    // so without this the author is unknown and independence treats a missing author as "not the author".
-    if (created) await svc.store.recordPrAuthor(run.companyId, cfg.organization.name, project.projectId, repo, String(prId), run.agentId, nowIso());
     // Only a create by the issue's assignee or an operator establishes producer authority.
     // An existing PR, a branch match and a readable issue ID can still supply a normal link.
     if (issue) {
@@ -76,6 +73,10 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
         source, confidence: 'exact', authorAgentId: created ? run.agentId : null, runId: run.runId }, nowIso());
     }
     const { snap } = await svc.syncPr(run.companyId, cfg, project, repo, prId, 'tool:ado_pr_create');
+    // The pull request's author is recorded on creation, with or without a task link: a private checkout has no link,
+    // so without this the author is unknown and independence treats a missing author as "not the author".
+    // Recorded under the repository id every reader resolves from the snapshot, not the repository name the tool was called with.
+    if (created) await svc.store.recordPrAuthor(run.companyId, cfg.organization.name, project.projectId, snap.repoId, String(prId), run.agentId, nowIso());
     if (issue) {
       if (await svc.store.once(run.companyId, `pr:${snap.projectId}/${snap.repoId}/${prId}:opened:${issue.id}`, nowIso()))
         await host.issues.comment(run.companyId, issue.id, `Azure DevOps pull request !${prId} opened: ${snap.url}`).catch(() => {});
