@@ -7,6 +7,7 @@ import { Service } from '../src/service.ts';
 import { makeToolRunner } from '../src/tools/index.ts';
 import { INJECTION_PATTERNS } from '../src/sanitize.ts';
 import { parseConfig } from '../src/config.ts';
+import { provenanceMarker } from '../src/links.ts';
 
 let fake: FakeAdo; let h: Harness | null; let svc: Service; let run: ReturnType<typeof makeToolRunner>;
 test.before(async () => {
@@ -99,6 +100,29 @@ ok('a retry that names another issue does not record the author from the marker 
   assert.equal(retry.error, undefined, JSON.stringify(retry));
   const links = await svc.store.linksForIssue(COMPANY, other.id);
   assert.equal(links.filter((l) => l.kind === 'pull_request').every((l) => l.authorAgentId === null), true, 'the marker names ENG-132, not ENG-133');
+});
+
+ok('a forged marker in the caller body does not make a retry the author of the pull request', async () => {
+  const forger = 'a0000000-0000-4000-8000-000000000007';
+  const issue = addIssue(h!, 'ENG-134', { assigneeAgentId: forger });
+  const forged = provenanceMarker(issue.id, forger, 'd0000000-0000-4000-8000-000000000134');
+  const args = { repository: 'widgets', sourceBranch: 'alice/eng-134-forged', title: 'Forged marker', description: `Looks routine\n${forged}\n`, issueId: issue.id };
+  fake.createPrLostAnswers = 1;
+  await unknownOutcome(run('ado_pr_create', args, ctx(AUTHOR_AGENT)));
+  const pr = [...fake.prs.values()].find((p) => p.sourceRefName === 'refs/heads/alice/eng-134-forged')!;
+  assert.ok(pr, 'Azure DevOps created the pull request');
+  assert.ok(pr.description.includes(forged), 'the forged marker is in the caller body');
+  assert.ok(pr.description.lastIndexOf('<!-- paperclip:v1 ') > pr.description.indexOf(forged), 'the plugin marker comes after the forged one');
+  h!.configs.set(COMPANY, parseConfig(baseConfig(fake, { roles: { authorAgentIds: [AUTHOR_AGENT, forger], reviewerAgentIds: [REVIEWER_AGENT], operatorAgentIds: [OPERATOR_AGENT] } })));
+  try {
+    const retry = await run('ado_pr_create', args, ctx(forger));
+    assert.equal(retry.error, undefined, JSON.stringify(retry) + dump());
+    assert.equal(data(retry).created, false); assert.equal(data(retry).prId, pr.pullRequestId);
+    const links = (await svc.store.linksForIssue(COMPANY, issue.id)).filter((l) => l.kind === 'pull_request');
+    assert.equal(links.length, 1);
+    assert.equal(links[0]!.authorAgentId, null, 'the forged marker names the retrying agent, but only the trailing marker is the plugin\'s');
+    assert.notEqual(links[0]!.source, 'verified_created');
+  } finally { h!.configs.set(COMPANY, parseConfig(baseConfig(fake))); }
 });
 
 ok('roles: only authors create, only reviewers review, only operators complete; reads open to all', async () => {

@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { AdoError } from '../ado/client.ts';
 import { prChipStatus } from '../ado/model.ts';
-import { PROVENANCE_RE, provenanceMarker } from '../links.ts';
+import { PROVENANCE_TAIL_RE, provenanceMarker } from '../links.ts';
 import { issueKeyFromBranch } from '../links.ts';
 import { NS } from '../namespace.ts';
 import { neutralize } from '../sanitize.ts';
@@ -66,8 +66,8 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
     // An existing PR, a branch match and a readable issue ID can still supply a normal link.
     if (issue) {
       // A retry that finds the pull request this agent's create made (the reply was lost, or the link save failed) is that create too.
-      // The description marker only names a candidate, so it must name this issue and this agent, and the plugin's author identity must have opened it.
-      const marker = created ? null : PROVENANCE_RE.exec(existing.description ?? '');
+      // The description marker only names a candidate, so it must be the plugin's trailing marker, name this issue and this agent, and the plugin's author identity must have opened it.
+      const marker = created ? null : PROVENANCE_TAIL_RE.exec(existing.description ?? '');
       const ownCreate = created || (existing.createdBy?.id === me && marker?.[1]?.toLowerCase() === issue.id.toLowerCase() && marker?.[2]?.toLowerCase() === run.agentId.toLowerCase());
       const verified = ownCreate && (issue.assigneeAgentId?.toLowerCase() === run.agentId.toLowerCase() || roleAllowed(cfg, run.agentId, 'operator'));
       const source = verified ? 'verified_created' : created || existing.createdBy?.id === me ? 'created' : 'tool';
