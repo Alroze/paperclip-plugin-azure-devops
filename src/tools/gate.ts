@@ -310,7 +310,9 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (!project.stagingGateRepositories.some((r) => lc(r) === lc(repo))) throw new ToolError('gate_not_required', 'No staging gate is configured for this repository');
     const prId = num(a.prId); if (!prId) throw new ToolError('bad_request', 'prId is required');
     const { snap, links } = await svc.syncPr(run.companyId, cfg, project, repo, prId, 'gate:ado_pr_gate_post');
-    if (links.some((l) => l.authorAgentId && lc(l.authorAgentId) === lc(run.agentId))) throw new ToolError('self_review', 'You authored this pull request and cannot post its gate result');
+    const prAuthor = await svc.store.prAuthor(run.companyId, snap.org, snap.projectId, snap.repoId, String(snap.prId));
+    const authorIds = new Set([...links.map((l) => l.authorAgentId), prAuthor?.agentId].filter((x): x is string => !!x));
+    if (authorIds.has(lc(run.agentId))) throw new ToolError('self_review', 'You authored this pull request and cannot post its gate result');
     await svc.store.addGate({ id: host.uuid(), companyId: run.companyId, org: snap.org, projectId: snap.projectId, repoId: snap.repoId, prId: snap.prId, commit: snap.lastMergeSourceCommit, iteration: snap.iterationCount, state, agentId: run.agentId, runId: run.runId, evidenceUrl: evidence, at: nowIso() });
     await audit(svc, host, run, 'ado_pr_gate_post', { prId: snap.prId, repo: snap.repoName }, 'ok', links[0]?.issueId, { state, commit: snap.lastMergeSourceCommit.slice(0, 7) });
     return { content: `Staging gate ${state} recorded for !${snap.prId} at ${snap.lastMergeSourceCommit.slice(0, 7)}.`, data: { state, commit: snap.lastMergeSourceCommit } };

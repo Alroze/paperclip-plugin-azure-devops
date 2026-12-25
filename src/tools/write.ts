@@ -63,6 +63,9 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
       }
     }
     const prId = existing.pullRequestId;
+    // The pull request's author is recorded on creation, with or without a task link: a private checkout has no link,
+    // so without this the author is unknown and independence treats a missing author as "not the author".
+    if (created) await svc.store.recordPrAuthor(run.companyId, cfg.organization.name, project.projectId, repo, String(prId), run.agentId, nowIso());
     // Only a create by the issue's assignee or an operator establishes producer authority.
     // An existing PR, a branch match and a readable issue ID can still supply a normal link.
     if (issue) {
@@ -159,7 +162,9 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
       const reviewerId = await identityId(svc, run.companyId, cfg, 'reviewer');
       if (snap.createdById && snap.createdById === reviewerId) await refuse('self_review', 'The reviewer identity opened this pull request');
       const links = await svc.store.linksForObject(run.companyId, 'pull_request', snap.org, snap.projectId, snap.repoId, String(snap.prId));
-      if (links.some((l) => l.authorAgentId && l.authorAgentId.toLowerCase() === run.agentId.toLowerCase())) await refuse('self_review', 'You authored this pull request and cannot review it');
+      const prAuthor = await svc.store.prAuthor(run.companyId, snap.org, snap.projectId, snap.repoId, String(snap.prId));
+      const authorIds = new Set([...links.map((l) => l.authorAgentId), prAuthor?.agentId].filter((x): x is string => !!x));
+      if (authorIds.has(run.agentId)) await refuse('self_review', 'You authored this pull request and cannot review it');
     }
     // Persist the current iteration first: the iteration effect (status pending) must happen BEFORE our verdict, never overwrite it.
     await svc.syncPr(run.companyId, cfg, t.project, t.repo, t.prId, 'tool:ado_pr_review_post:pre');

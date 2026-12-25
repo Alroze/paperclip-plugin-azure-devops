@@ -6,7 +6,7 @@ import plugin from '../src/worker.ts';
 import manifest from '../manifest.json' with { type: 'json' };
 import { Store } from '../src/store.ts';
 import { FakeAdo } from './fake-ado.ts';
-import { AUTHOR_AGENT, REVIEWER_AGENT, OPERATOR_AGENT, OTHER_COMPANY, baseConfig, makeHarness, type Harness } from './test-host.ts';
+import { AUTHOR_AGENT, CEO, REVIEWER_AGENT, OPERATOR_AGENT, OTHER_COMPANY, SECURITY, baseConfig, makeHarness, type Harness } from './test-host.ts';
 
 const COMPANY = '11111111-2222-4333-8444-555555555555';
 const PROJECT = randomUUID();
