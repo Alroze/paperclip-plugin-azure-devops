@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FakeAdo } from './fake-ado.ts';
-import { addIssue, AUTHOR_AGENT, baseConfig, COMPANY, makeHarness, OPERATOR_AGENT, REVIEWER_AGENT, type Harness } from './test-host.ts';
+import { addIssue, AUTHOR_AGENT, baseConfig, COMPANY, makeHarness, OPERATOR_AGENT, REVIEWER_AGENT, type Harness, unknownOutcome } from './test-host.ts';
 import { Service } from '../src/service.ts';
 import { makeToolRunner, settleApprovedActions } from '../src/tools/index.ts';
 import { parseConfig, validateConfig } from '../src/config.ts';
@@ -510,7 +510,7 @@ ok("policy 'reviewers' refresh: a zeroing that fails is reported as failed, noth
   const patches0 = requeues();
   fake.reviewerPutFailures = 2; // both attempts of the zeroing answer 500 without applying the vote
   let res: Awaited<ReturnType<typeof run>>;
-  try { res = await run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3()); }
+  try { res = await unknownOutcome(run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3())); }
   finally { fake.reviewerPutFailures = 0; }
   assert.equal(res.error, 'refresh_failed', JSON.stringify(res));
   assert.match(String(res.content), /NOT refreshed/);
@@ -545,7 +545,7 @@ ok("policy 'reviewers' refresh: a read that fails after an earlier evaluation wa
   let res: Awaited<ReturnType<typeof run>>;
   // Every pull request read after this run's first requeue fails with a client error (not retried), so the second evaluation's read fails.
   fake.extra = (method, path) => (method === 'GET' && /\/pullrequests\/\d+$/.test(path) && requeues() > patches0) ? { status: 400, body: { message: 'injected read failure' } } : undefined;
-  try { res = await run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3()); }
+  try { res = await unknownOutcome(run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3())); }
   finally { fake.extra = null; }
   assert.equal(res.error, 'read_failed', JSON.stringify(res));
   assert.equal(data(res).status, 'failed'); assert.equal(data(res).actionId, first.actionId);
@@ -568,7 +568,7 @@ ok("policy 'reviewers' refresh: an evaluation skipped before its turn is not rep
   };
   fake.reviewerPutFailures = 2; // the second evaluation's zeroing fails: no vote is written
   let res: Awaited<ReturnType<typeof run>>;
-  try { res = await run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3()); }
+  try { res = await unknownOutcome(run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3())); }
   finally { fake.extra = null; fake.reviewerPutFailures = 0; }
   assert.equal(res.error, 'refresh_failed', JSON.stringify(res));
   assert.equal(requeues() - patches0, 0, 'nothing was requeued');
@@ -782,7 +782,7 @@ ok("policy 'reviewers' refresh: a requeue that fails after the vote was restored
   assert.equal((await run('ado_pr_approval_post', { actionId: first.actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
   const writes0 = reviewerWrites(prId).length; const patches0 = requeues();
   fake.fail(new RegExp(`^PATCH .*policy/evaluations/ev-${prId}-b`), 400, 1);
-  const res = await run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3());
+  const res = await unknownOutcome(run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3()));
   assert.equal(res.error, 'requeue_failed', JSON.stringify(res));
   assert.equal(data(res).status, 'failed');
   assert.equal(data(res).refresh, 'refreshed', 'the confirmed refresh is kept');
@@ -971,7 +971,7 @@ ok("policy 'reviewers' refresh: the head evaluations' pusher is read again befor
   const prevSleep = h!.host.clientDeps?.sleep;
   h!.host.clientDeps = { ...h!.host.clientDeps, sleep: async () => { fake.lastPusherId = REVIEWER_BOT; } };
   let res: Awaited<ReturnType<typeof run>>;
-  try { res = await run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3()); }
+  try { res = await unknownOutcome(run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3())); }
   finally { h!.host.clientDeps = { ...h!.host.clientDeps, sleep: prevSleep }; fake.lastPusherId = null; }
   assert.equal(res.error, 'not_ready', JSON.stringify(res));
   assert.equal(data(res).refresh, 'skipped:not_ready');

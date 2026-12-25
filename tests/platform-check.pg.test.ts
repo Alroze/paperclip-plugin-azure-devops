@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FakeAdo } from './fake-ado.ts';
-import { addIssue, baseConfig, COMPANY, makeHarness, OPERATOR_AGENT, REVIEWER_AGENT, type Harness } from './test-host.ts';
+import { addIssue, baseConfig, COMPANY, makeHarness, OPERATOR_AGENT, REVIEWER_AGENT, type Harness, unknownOutcome } from './test-host.ts';
 import { parseConfig } from '../src/config.ts';
 import { Service } from '../src/service.ts';
 import { makeToolRunner } from '../src/tools/index.ts';
@@ -142,7 +142,7 @@ ok('invariant 5: changed environment id, changed approver, revoked allowlist and
 ok('invariants 4, 9: a stored check without requesterCannotBeApprover fails the postcondition and the ledger', async () => {
   const p = await call(args); accept(p);
   fake.forceCheckFlag = false;
-  const r = await call({ actionId: data(p).actionId }); assert.equal(r.error, 'postcondition_failed', JSON.stringify(r));
+  const r = await unknownOutcome(call({ actionId: data(p).actionId })); assert.equal(r.error, 'postcondition_failed', JSON.stringify(r));
   const rows = await h!.pg.query<{ status: string }>(`SELECT status FROM ${NS}.action`); assert.equal(rows[0]!.status, 'failed');
   assert.ok((await auditRows()).some((x) => x.outcome.includes('postcondition_failed')));
 });

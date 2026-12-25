@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FakeAdo } from './fake-ado.ts';
-import { addIssue, baseConfig, COMPANY, makeHarness, AUTHOR_AGENT, OPERATOR_AGENT, type Harness, type TestIssue } from './test-host.ts';
+import { addIssue, baseConfig, COMPANY, makeHarness, AUTHOR_AGENT, OPERATOR_AGENT, type Harness, type TestIssue, unknownOutcome } from './test-host.ts';
 import { parseConfig } from '../src/config.ts';
 import { Service } from '../src/service.ts';
 import { makeToolRunner } from '../src/tools/index.ts';
@@ -210,12 +210,12 @@ ok('control 8: crash between the ledger row and the PATCH — young row blocks, 
 });
 ok('ADO PATCH 5xx: error surfaced, row failed (patch_error), a retry is allowed once and then lands', async () => {
   fake.fail(/PATCH .*pipelines\/approvals$/, 503, 5);
-  const r = await call(); assert.ok(r.error, JSON.stringify(r)); assert.equal(state(), 'pending'); assert.equal((await rows())[0].status, 'failed');
+  const r = await unknownOutcome(call()); assert.ok(r.error, JSON.stringify(r)); assert.equal(state(), 'pending'); assert.equal((await rows())[0].status, 'failed');
   assert.equal(JSON.stringify(await audits()).includes('failed:patch_error'), true);
   later(); fake.failures.length = 0; const r2 = await call(); assert.equal(r2.error, undefined, JSON.stringify(r2)); assert.equal(state(), 'approved'); assert.equal((await rows())[0].status, 'applied');
 });
 ok('readback mismatch: a 200 that decided nothing is postcondition_failed, row failed, and is not retried', async () => {
-  fake.patchNoop = true; const r = await call(); assert.equal(r.error, 'postcondition_failed'); assert.equal((await rows())[0].status, 'failed');
+  fake.patchNoop = true; const r = await unknownOutcome(call()); assert.equal(r.error, 'postcondition_failed'); assert.equal((await rows())[0].status, 'failed');
   fake.patchNoop = false; later(); const again = await call(); assert.equal(again.error, 'postcondition_failed'); assert.equal(patches().length, 1);
   assert.ok((await audits()).some(x => x.outcome === 'failed:postcondition_failed'));
 });

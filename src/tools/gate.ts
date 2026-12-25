@@ -13,6 +13,7 @@ import { pgTextArray } from '../pg-array.ts';
 import { neutralize } from '../sanitize.ts';
 import type { Service } from '../service.ts';
 import { audit, CARD_PROBLEMS, identityId, readCard, requireReadableTask, requireRepo, roleAllowed, toRef, ToolError, workProductStep, type RunCtx, type ToolOut } from './common.ts';
+import { markUnsure } from '../write-outcome.ts';
 import { evaluateApproval, type ApprovalFacts } from './approval.ts';
 import { prView } from './read.ts';
 import { armAutoComplete } from '../autocomplete/engine.ts';
@@ -167,7 +168,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
   function closed(row: ActionRow): ToolOut | null {
     if (row.status === 'applied') return { content: 'Already applied.', data: { actionId: row.id, status: 'applied', result: row.result } };
     if (row.status === 'applying') return { content: 'This action is already being applied.', data: { actionId: row.id, status: 'applying' } };
-    if (row.status === 'failed' && claimOf(row).error === 'outcome_unknown') throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME);
+    if (row.status === 'failed' && claimOf(row).error === 'outcome_unknown') { markUnsure(); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME); }
     if (['rejected', 'expired', 'failed'].includes(row.status)) throw new ToolError(`action_${row.status}`, `This action is ${row.status}; propose it again if it is still needed`);
     return null;
   }

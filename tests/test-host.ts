@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 // A Host backed by a real throwaway Postgres (real SQL, real migration) and in-memory issues, for service-level scenario tests.
+import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { startPg, type TestPg } from './pg-helper.ts';
@@ -8,6 +9,8 @@ import { ChildCreateNotSent, type Host, type IssueRef, type InteractionState } f
 import { parseConfig, type Config } from '../src/config.ts';
 import type { FakeAdo } from './fake-ado.ts';
 import { SendRefused } from '../src/ado/client.ts';
+import type { ToolOut } from '../src/tools/common.ts';
+import { UnknownWriteOutcome } from '../src/write-outcome.ts';
 
 // Every statement the plugin sends is also checked by the REAL host guard (plugin-database.js) when the host install is present.
 const HOST_DB = process.env.PC_HOST_PLUGIN_DB ?? `${process.env.PC_HOST_NODE_MODULES ?? `${homedir()}/.paperclip/cli/current/node_modules`}/@paperclipai/server/dist/services/plugin-database.js`;
@@ -29,6 +32,9 @@ export const OTHER_COMPANY = '22222222-2222-4222-8222-bbbbbbbbbbbb';
 export const AUTHOR_AGENT = 'a0000000-0000-4000-8000-000000000001';
 export const REVIEWER_AGENT = 'a0000000-0000-4000-8000-000000000002';
 export const OPERATOR_AGENT = 'a0000000-0000-4000-8000-000000000003';
+export const SECURITY = 'a0000000-0000-4000-8000-000000000004';
+export const CEO = 'a0000000-0000-4000-8000-000000000005';
+export const TECH_LEAD = 'a0000000-0000-4000-8000-000000000006';
 export const SECRET_IDS = { author: 's0000000-0000-4000-8000-000000000001', reviewer: 's0000000-0000-4000-8000-000000000002', hook: 's0000000-0000-4000-8000-000000000003', basic: 's0000000-0000-4000-8000-000000000004' };
 
 export interface TestIssue extends IssueRef { comments: string[]; wakes: Array<{ reason: string; key: string }>; companyId: string; parentId?: string; description?: string; blockedBy?: string[]; blockersUnreadable?: boolean; /** Hidden from the plugin, as the host hides a private task: reads find nothing, writes still land. */ isPrivate?: boolean; pipelineEventOriginId?: string; reviewRequestOriginId?: string; approvalOriginId?: string }
@@ -132,3 +138,11 @@ export function addIssue(h: Harness, identifier: string, over: Partial<TestIssue
   h.issues.set(i.id, i);
   return i;
 }
+
+/** A write tool whose outcome is unknown or partial throws to the host; this asserts the throw and returns the handler's own result. */
+export async function unknownOutcome(call: Promise<ToolOut>): Promise<ToolOut> {
+  let out: ToolOut | undefined;
+  await assert.rejects(call, (e) => { assert.ok(e instanceof UnknownWriteOutcome, String(e)); out = e.out; return true; });
+  return out!;
+}
+

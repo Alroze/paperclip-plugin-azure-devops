@@ -331,7 +331,7 @@ export class AdoApi {
   }
   /** Completed pull requests whose merge commit is this commit. */
   async prsByMergeCommit(project: string, repo: string, commit: string) {
-    const r = await this.c.request<{ results?: Array<Record<string, Array<{ pullRequestId?: number; title?: string; status?: string }>>> }>('POST', `${git(repo)}/pullrequestquery`, { project, body: { queries: [{ items: [commit], type: 'lastMergeCommit' }] } });
+    const r = await this.c.request<{ results?: Array<Record<string, Array<{ pullRequestId?: number; title?: string; status?: string }>>> }>('POST', `${git(repo)}/pullrequestquery`, { project, readOnly: true, body: { queries: [{ items: [commit], type: 'lastMergeCommit' }] } });
     return (r.data.results?.[0]?.[commit] ?? []).filter((p) => p.status === 'completed').map((p) => ({ prId: Number(p.pullRequestId), title: String(p.title ?? '') }));
   }
   async commitChangeCount(project: string, repo: string, base: string, target: string) {
@@ -451,7 +451,7 @@ export class AdoApi {
     return r.value ?? [];
   }
   async previewPipeline(project: string, pipelineId: number, body: Record<string, unknown>, pipelineVersion?: number) {
-    return (await this.c.request<{ finalYaml?: string }>('POST', `pipelines/${pipelineId}/preview`, { project, query: { pipelineVersion }, body })).data;
+    return (await this.c.request<{ finalYaml?: string }>('POST', `pipelines/${pipelineId}/preview`, { project, readOnly: true, query: { pipelineVersion }, body })).data;
   }
   async pipelinePermissions(project: string, resourceType: string, resourceId: string) {
     return (await this.c.request<{ allPipelines?: { authorized?: boolean }; pipelines?: Array<{ id?: number; authorized?: boolean }> }>('GET', `pipelines/pipelinepermissions/${enc(resourceType)}/${enc(resourceId)}`, { project, apiVersion: '7.1-preview.1' })).data;

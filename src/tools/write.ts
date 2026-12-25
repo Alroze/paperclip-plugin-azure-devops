@@ -6,6 +6,7 @@ import { provenanceMarker } from '../links.ts';
 import { issueKeyFromBranch } from '../links.ts';
 import { NS } from '../namespace.ts';
 import { neutralize } from '../sanitize.ts';
+import { markUnsure, mayHaveWritten } from '../write-outcome.ts';
 import type { Service } from '../service.ts';
 import { audit, footer, identityId, isAuthorAgent, requireRepo, resolvePrTarget, roleAllowed, sourceBranchOk, toRef, ToolError, workProductStep, type RunCtx, type ToolOut } from './common.ts';
 import { prView } from './read.ts';
@@ -166,8 +167,13 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
     const name = await agentName(run.companyId, run.agentId);
     await api.putReviewer(snap.projectId, snap.repoId, snap.prId, reviewerId, vote);
     // The merge approval flow reads these rows, never comments: which agent (by function) voted what on exactly this commit.
+    // A review writes a row only when the posting agent is registered in verdictFunctions[fn]; when registered in none,
+    // the ledger stays empty (write path and read path must stay in sync). The ADO vote (putReviewer) already happened,
+    // so ADO can show success while the gate reads nothing — surface that mismatch in the tool response.
+    let verdictRegistered = false;
     for (const fn of Object.keys(cfg.approval.verdictFunctions)) {
       if (!cfg.approval.verdictFunctions[fn]!.some((x) => x.toLowerCase() === run.agentId.toLowerCase())) continue;
+      verdictRegistered = true;
       await svc.store.addVerdict({ id: host.uuid(), companyId: run.companyId, org: snap.org, projectId: snap.projectId, repoId: snap.repoId, prId: snap.prId, commit: snap.lastMergeSourceCommit, iteration: snap.iterationCount, agentId: run.agentId, fn, vote, runId: run.runId, at: nowIso() });
     }
     let posted = 0;
@@ -178,6 +184,12 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
       posted++;
     }
     const label = ({ 10: 'approved', 5: 'approved with suggestions', 0: 'no vote', [-5]: 'waiting for author', [-10]: 'rejected' } as Record<number, string>)[vote];
+    let body = `Review recorded on !${snap.prId}: ${label}.`;
+    // Surface the silent-skip mismatch: ADO already recorded the vote (putReviewer ran above),
+    // but an unregistered agent gets no ledger row, so it will not count in the approval gate.
+    if (vote >= 5 && !verdictRegistered) {
+      body += ` This reviewer is not registered in any verdict function (approval.verdictFunctions), so no ledger row was written and this vote will not count in the approval gate.`;
+    }
     await api.createThread(snap.projectId, snap.repoId, snap.prId, { content: `Review (${label}):\n\n${summary}${footer(name, null, run.runId)}`, status: 'closed' });
     if (cfg.review.publishStatus && vote !== 0) {
       await api.postStatus(snap.projectId, snap.repoId, snap.prId, { state: vote >= 5 ? 'succeeded' : vote === -5 ? 'pending' : 'failed', description: vote >= 5 ? 'Approved by Paperclip review' : vote === -5 ? 'Waiting for the author' : 'Rejected by Paperclip review', genre: cfg.review.statusGenre, name: cfg.review.statusName, iterationId: snap.iterationCount });
@@ -185,7 +197,7 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
     const { snap: next, links } = await svc.syncPr(run.companyId, cfg, t.project, t.repo, t.prId, 'tool:ado_pr_review_post');
     for (const l of links) if (await svc.store.once(run.companyId, `review:${snap.projectId}/${snap.repoId}/${snap.prId}:${snap.iterationCount}:${vote}:${l.issueId}`, nowIso())) await host.issues.comment(run.companyId, l.issueId, `Review of !${snap.prId}: ${label} by ${neutralize(name.slice(0, 60))} (iteration ${snap.iterationCount}). ${snap.url}`).catch(() => {});
     await audit(svc, host, run, 'ado_pr_review_post', target, 'ok', links[0]?.issueId, { vote, threads: posted });
-    return { content: `Review recorded on !${snap.prId}: ${label}.`, data: { vote, threadsPosted: posted, statusPublished: cfg.review.publishStatus && vote !== 0, state: prChipStatus(next, cfg.review.publishStatus).statusKey } };
+    return { content: body, data: { vote, threadsPosted: posted, statusPublished: cfg.review.publishStatus && vote !== 0, state: prChipStatus(next, cfg.review.publishStatus).statusKey, verdictRegistered } };
   }
 
   async function workItemUpdate(a: A, run: RunCtx): Promise<ToolOut> {
@@ -257,12 +269,23 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
   /**
    * A client that loses a tool result (or an agent that retries after an error it could not read) must not post twice. The same run
    * sending the same call within the retention window gets the first outcome's acknowledgement instead of a duplicate write.
-   * The key is released when the first attempt fails, so a real retry still works.
+   * The key is released when the first attempt fails with nothing written, so a real retry still works. After a write that applied or may have,
+   * the key is kept; only an attempt that returned a result is acknowledged as done.
    */
   const noReplay = (name: string, fn: (a: A, run: RunCtx) => Promise<ToolOut>) => async (a: A, run: RunCtx): Promise<ToolOut> => {
     const key = `replay:${run.runId}:${name}:${createHash('sha256').update(JSON.stringify(a)).digest('hex').slice(0, 32)}`;
-    if (!(await svc.store.once(run.companyId, key, nowIso()))) return { content: 'This exact call was already made in this run and went through; it was not repeated. Check the pull request instead of retrying.', data: { duplicate: true } };
-    try { return await fn(a, run); } catch (e) { await svc.store.forget(run.companyId, key).catch(() => {}); throw e; }
+    const done = `${key}:done`;
+    if (!(await svc.store.once(run.companyId, key, nowIso()))) {
+      if (await svc.store.seen(run.companyId, done)) return { content: 'This exact call was already made in this run and went through; it was not repeated. Check the pull request instead of retrying.', data: { duplicate: true } };
+      // The first attempt is still running, stopped, or ended without a definite answer: nothing is known about its write.
+      markUnsure();
+      throw new ToolError('earlier_attempt_unconfirmed', 'This exact call was already made in this run and has no confirmed result; it was not repeated. Check the pull request.');
+    }
+    try {
+      const out = await fn(a, run);
+      await svc.store.once(run.companyId, done, nowIso());
+      return out;
+    } catch (e) { if (!mayHaveWritten()) await svc.store.forget(run.companyId, key).catch(() => {}); throw e; }
   };
 
   return { ado_pr_create: prCreate, ado_pr_update: prUpdate, ado_pr_comment_post: noReplay('ado_pr_comment_post', prComment), ado_pr_review_post: noReplay('ado_pr_review_post', prReview), ado_work_item_update: workItemUpdate, ado_link_create: linkCreate };

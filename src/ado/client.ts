@@ -2,6 +2,7 @@
 // production uses ctx.http.fetch (SSRF-pinned by the host) and tests use the in-process fake server.
 import type { Config, IdentityConfig, Role, SecretRef } from '../config.ts';
 import { RateGate } from './rate.ts';
+import { notSent, sendingWrite } from '../write-outcome.ts';
 import { neutralize } from '../sanitize.ts';
 import { downloadBounded, DownloadRefused, type ResolvedAddress } from './download.ts';
 
@@ -141,7 +142,7 @@ export class AdoClient {
    * One REST call. Retries only idempotent transient failures, at most twice, honouring Retry-After.
    * `noRetry` turns every transport retry off: a caller that writes state (the automatic reviewer vote) must re-read and reconcile itself.
    */
-  async request<T = unknown>(method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', path: string, opts: { query?: Record<string, string | number | boolean | undefined>; body?: unknown; contentType?: string; apiVersion?: string; project?: string; etag?: string; allowNotModified?: boolean; baseUrl?: string; raw?: boolean; accept?: string; noRetry?: boolean; beforeSend?: () => Promise<void>; bytes?: boolean } = {}): Promise<{ status: number; data: T; etag: string | null; headers: Headers }> {
+  async request<T = unknown>(method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', path: string, opts: { query?: Record<string, string | number | boolean | undefined>; body?: unknown; contentType?: string; apiVersion?: string; project?: string; etag?: string; allowNotModified?: boolean; baseUrl?: string; raw?: boolean; accept?: string; noRetry?: boolean; beforeSend?: () => Promise<void>; bytes?: boolean; /** A POST that only reads (a query or a preview). */ readOnly?: boolean } = {}): Promise<{ status: number; data: T; etag: string | null; headers: Headers }> {
     const parked = this.gate.parkedSeconds();
     if (parked > 0) throw new AdoError('ado_rate_limited', 429, `identity ${this.role} is parked`, parked);
     const base = opts.baseUrl ?? this.orgBase;
@@ -153,11 +154,14 @@ export class AdoClient {
     let attempt = 0;
     for (;;) {
       attempt++;
-      const headers: Record<string, string> = { authorization: await this.authHeader(), accept: opts.accept ?? 'application/json' };
+      const authorization = await this.authHeader().catch((e: unknown) => { throw notSent(e); });
+      const headers: Record<string, string> = { authorization, accept: opts.accept ?? 'application/json' };
       if (opts.body !== undefined) headers['content-type'] = opts.contentType ?? 'application/json';
       if (opts.etag) headers['if-none-match'] = opts.etag;
       // The last check before the request leaves. Credential resolution above can wait, so a caller's authority is checked again here. A throw means nothing was sent.
-      if (opts.beforeSend) await opts.beforeSend();
+      if (opts.beforeSend) await opts.beforeSend().catch((e: unknown) => { throw notSent(e); });
+      // From here a write counts as possibly applied until Azure DevOps definitely refuses it, attempt by attempt.
+      const refused = method === 'GET' || opts.readOnly ? undefined : sendingWrite();
       let res: Response;
       try {
         res = await this.deps.fetch(url.toString(), { method, headers, body: opts.body === undefined ? undefined : JSON.stringify(opts.body), redirect: 'manual' });
@@ -165,6 +169,8 @@ export class AdoClient {
         if (retryable && attempt <= 2) { await this.sleep(300 * attempt); continue; }
         throw new AdoError('ado_unavailable', 0, this.role === 'admin' ? 'admin: network request failed' : `network error: ${(e as Error).name}`);
       }
+      // Credential and redirect answers and 4xx (429 too) are definite. No answer, 408, 5xx and an unreadable answer are not.
+      if (res.status === 203 || (res.status >= 300 && res.status < 500 && res.status !== 408)) refused?.();
       this.gate.record(res.headers);
       if (res.status === 304 && opts.allowNotModified) return { status: 304, data: undefined as T, etag: opts.etag ?? null, headers: res.headers };
       // ADO answers a bad credential with 401, or with a 203/302 sign-in page. Never follow it.
