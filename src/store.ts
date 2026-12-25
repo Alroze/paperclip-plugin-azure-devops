@@ -97,15 +97,15 @@ export class Store {
   async claimAuthor(companyId: string, issueId: string, org: string, projectId: string, repoId: string, prId: string, agentId: string): Promise<'claimed' | 'already_recorded'> {
     const taken = await this.db.query<{ n: string }>(`SELECT count(*)::text n FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND lower(org)=lower($2) AND project_id=$3 AND repo_id=$4 AND external_id=$5 AND author_agent_id IS NOT NULL`, [companyId, org, projectId, repoId, prId]);
     if (Number(taken[0]?.n ?? 0) > 0) return 'already_recorded';
-    const prTaken = await this.db.query<{ n: string }>(`SELECT count(*)::text n FROM ${NS}.pr_author WHERE company_id=$1 AND lower(org)=lower($2) AND project_id=$3 AND repo_id=$4 AND pr_id=$5 AND agent_id<>$6`, [companyId, org, projectId, repoId, prId, agentId]);
+    const prTaken = await this.db.query<{ n: string }>(`SELECT count(*)::text n FROM ${NS}.pr_author WHERE company_id=$1 AND lower(org)=lower($2) AND project_id=$3 AND repo_id=$4 AND pr_id=$5 AND author_agent_id<>$6`, [companyId, org, projectId, repoId, prId, agentId]);
     if (Number(prTaken[0]?.n ?? 0) > 0) return 'already_recorded';
     const r = await this.db.execute(`UPDATE ${NS}.link SET author_agent_id=$7, source='adopted' WHERE company_id=$1 AND issue_id=$2 AND kind='pull_request' AND lower(org)=lower($3) AND project_id=$4 AND repo_id=$5 AND external_id=$6 AND author_agent_id IS NULL`, [companyId, issueId, org, projectId, repoId, prId, agentId]);
     return r.rowCount > 0 ? 'claimed' : 'already_recorded';
   }
   /** The first author recorded for a pull request, or null. Holds no task ID. */
   async prAuthor(companyId: string, org: string, projectId: string, repoId: string, prId: string): Promise<{ agentId: string; at: string } | null> {
-    const r = (await this.db.query<{ agent_id: string; recorded_at: Date | string }>(`SELECT agent_id,recorded_at FROM ${NS}.pr_author WHERE company_id=$1 AND lower(org)=lower($2) AND project_id=$3 AND repo_id=$4 AND pr_id=$5`, [companyId, org, projectId, repoId, prId]))[0];
-    return r ? { agentId: String(r.agent_id), at: iso(r.recorded_at) ?? '' } : null;
+    const r = (await this.db.query<{ author_agent_id: string; recorded_at: Date | string }>(`SELECT author_agent_id,recorded_at FROM ${NS}.pr_author WHERE company_id=$1 AND lower(org)=lower($2) AND project_id=$3 AND repo_id=$4 AND pr_id=$5`, [companyId, org, projectId, repoId, prId]))[0];
+    return r ? { agentId: String(r.author_agent_id), at: iso(r.recorded_at) ?? '' } : null;
   }
   /** Record the author of a pull request. The first author stays; never overwrite. Returns whether this call recorded it. */
   async recordPrAuthor(companyId: string, org: string, projectId: string, repoId: string, prId: string, agentId: string, nowIso: string): Promise<'recorded' | 'already_recorded'> {
