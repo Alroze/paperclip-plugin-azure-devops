@@ -32,4 +32,6 @@ export function issueKeyFromTitle(title: string, patterns: LinkPatterns = DEFAUL
 
 /** Marker embedded in PR descriptions the plugin writes. Never trusted on its own: it only names a candidate, the link store decides. */
 export const PROVENANCE_RE = /<!-- paperclip:v1 issue=([0-9a-f-]{36}) agent=([0-9a-f-]{36}) run=([0-9a-f-]{36}) -->/;
+/** Only the marker the plugin appends last counts: a copy inside the caller's body is not the plugin's. A truncated marker does not match. */
+export const PROVENANCE_TAIL_RE = new RegExp(`${PROVENANCE_RE.source}$`);
 export const provenanceMarker = (issue: string, agent: string, run: string): string => `<!-- paperclip:v1 issue=${issue} agent=${agent} run=${run} -->`;

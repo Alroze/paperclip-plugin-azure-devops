@@ -30,6 +30,8 @@ export class FakeAdo {
   onCompletePatch: ((pr: FakePr) => void) | null = null;
   /** Test hook: the next N completions are applied and then answered 500 (the write landed, the answer was lost). */
   completeLostAnswers = 0;
+  /** Test hook: the next N pull requests are created and then answered 500 (the create landed, the answer was lost). */
+  createPrLostAnswers = 0;
   /** Test hook: a completion PATCH is queued, as Azure DevOps queues it while policies are pending: the PR stays active with completionQueueTime set, and the answer is the PR. `drainQueue` completes it. */
   queueCompletions = false;
   /** The clock of the queue time (the test host's clock, so the plugin's dispatch time and the queue time are on one timeline). */
@@ -189,6 +191,7 @@ export class FakeAdo {
       const repo = this.repos.find((r) => [r.id, r.name].some((name) => name.toLowerCase() === requestedRepo));
       const repository = repo ? { ...repo, project: this.project } : undefined;
       const pr = this.addPr({ ...(repository ? { repository } : {}), pullRequestId: this.nextId++, sourceRefName: b.sourceRefName, targetRefName: b.targetRefName, title: b.title, description: b.description, isDraft: b.isDraft, createdBy: { id: who, displayName: who } });
+      if (this.createPrLostAnswers > 0) { this.createPrLostAnswers--; return send(500, { message: 'injected lost answer' }); }
       return send(201, this.view(pr));
     }
     if ((g = /^\/([^/]+)\/_apis\/git\/repositories\/([^/]+)\/pullrequests\/(\d+)(?:\/(.*))?$/.exec(p))) {

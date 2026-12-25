@@ -2,11 +2,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FakeAdo } from './fake-ado.ts';
-import { addIssue, AUTHOR_AGENT, baseConfig, COMPANY, makeHarness, OPERATOR_AGENT, REVIEWER_AGENT, type Harness } from './test-host.ts';
+import { addIssue, AUTHOR_AGENT, baseConfig, COMPANY, makeHarness, OPERATOR_AGENT, REVIEWER_AGENT, type Harness, unknownOutcome } from './test-host.ts';
 import { Service } from '../src/service.ts';
 import { makeToolRunner } from '../src/tools/index.ts';
 import { INJECTION_PATTERNS } from '../src/sanitize.ts';
 import { parseConfig } from '../src/config.ts';
+import { provenanceMarker } from '../src/links.ts';
 
 let fake: FakeAdo; let h: Harness | null; let svc: Service; let run: ReturnType<typeof makeToolRunner>;
 test.before(async () => {
@@ -45,6 +46,83 @@ ok('6.1 agent opens a PR: idempotent, linked, provenance footer, pending status,
   assert.equal(links.filter((l) => l.kind === 'pull_request').length, 1, 'branch + explicit link collapse into one row');
   const list = await run('ado_link_list', { issueId: issue.id }, ctx(REVIEWER_AGENT));
   assert.equal(data(list).links[0].prId, prId);
+});
+
+ok('a retry after a lost create reply records the creating agent as the author, so it can update and approve its own pull request', async () => {
+  const issue = addIssue(h!, 'ENG-130');
+  const args = { repository: 'widgets', sourceBranch: 'alice/eng-130-lost', title: 'Lost reply', issueId: issue.id };
+  fake.createPrLostAnswers = 1;
+  await unknownOutcome(run('ado_pr_create', args, ctx(AUTHOR_AGENT)));
+  const pr = [...fake.prs.values()].find((p) => p.sourceRefName === 'refs/heads/alice/eng-130-lost')!;
+  assert.ok(pr, 'Azure DevOps created the pull request');
+  assert.match(pr.description, /<!-- paperclip:v1 issue=/);
+  assert.equal((await svc.store.linksForIssue(COMPANY, issue.id)).length, 0, 'nothing is linked after the lost reply');
+  const retry = await run('ado_pr_create', args, ctx(AUTHOR_AGENT));
+  assert.equal(retry.error, undefined, JSON.stringify(retry) + dump());
+  assert.equal(data(retry).prId, pr.pullRequestId); assert.equal(data(retry).created, false);
+  const links = (await svc.store.linksForIssue(COMPANY, issue.id)).filter((l) => l.kind === 'pull_request');
+  assert.equal(links.length, 1);
+  assert.equal(links[0]!.authorAgentId, AUTHOR_AGENT, 'the creating agent is recorded as the author');
+  assert.equal(links[0]!.source, 'verified_created');
+  const again = await run('ado_pr_create', args, ctx(AUTHOR_AGENT));
+  assert.equal(again.error, undefined); assert.equal((await svc.store.linksForIssue(COMPANY, issue.id)).filter((l) => l.kind === 'pull_request')[0]!.authorAgentId, AUTHOR_AGENT, 'idempotent');
+  const upd = await run('ado_pr_update', { prId: pr.pullRequestId, repository: 'widgets', title: 'Lost reply, retitled' }, ctx(AUTHOR_AGENT));
+  assert.equal(upd.error, undefined, JSON.stringify(upd));
+  assert.equal(pr.title, 'Lost reply, retitled');
+});
+
+ok('a retry after the author and link save failed records the creating agent as the author', async () => {
+  const issue = addIssue(h!, 'ENG-131');
+  const args = { repository: 'widgets', sourceBranch: 'alice/eng-131-save', title: 'Save failed', issueId: issue.id };
+  const store = svc.store; const addLink = store.addLink.bind(store);
+  let failures = 1;
+  store.addLink = async (...a: Parameters<typeof addLink>) => { if (failures-- > 0) throw new Error('injected link save failure'); return addLink(...a); };
+  let failed;
+  try { failed = await unknownOutcome(run('ado_pr_create', args, ctx(AUTHOR_AGENT))); } finally { store.addLink = addLink; }
+  assert.ok(failed.error, 'the save failed');
+  const pr = [...fake.prs.values()].find((p) => p.sourceRefName === 'refs/heads/alice/eng-131-save')!;
+  assert.ok(pr, 'Azure DevOps created the pull request before the save failed');
+  assert.equal((await svc.store.linksForIssue(COMPANY, issue.id)).length, 0);
+  const retry = await run('ado_pr_create', args, ctx(AUTHOR_AGENT));
+  assert.equal(retry.error, undefined, JSON.stringify(retry) + dump());
+  assert.equal(data(retry).created, false); assert.equal(data(retry).prId, pr.pullRequestId);
+  const links = (await svc.store.linksForIssue(COMPANY, issue.id)).filter((l) => l.kind === 'pull_request');
+  assert.equal(links.length, 1); assert.equal(links[0]!.authorAgentId, AUTHOR_AGENT); assert.equal(links[0]!.source, 'verified_created');
+});
+
+ok('a retry that names another issue does not record the author from the marker of a different issue', async () => {
+  const issue = addIssue(h!, 'ENG-132');
+  const other = addIssue(h!, 'ENG-133');
+  const args = { repository: 'widgets', sourceBranch: 'alice/eng-132-marker', title: 'Marker check', issueId: issue.id };
+  fake.createPrLostAnswers = 1;
+  await unknownOutcome(run('ado_pr_create', args, ctx(AUTHOR_AGENT)));
+  const retry = await run('ado_pr_create', { ...args, issueId: other.id }, ctx(AUTHOR_AGENT));
+  assert.equal(retry.error, undefined, JSON.stringify(retry));
+  const links = await svc.store.linksForIssue(COMPANY, other.id);
+  assert.equal(links.filter((l) => l.kind === 'pull_request').every((l) => l.authorAgentId === null), true, 'the marker names ENG-132, not ENG-133');
+});
+
+ok('a forged marker in the caller body does not make a retry the author of the pull request', async () => {
+  const forger = 'a0000000-0000-4000-8000-000000000007';
+  const issue = addIssue(h!, 'ENG-134', { assigneeAgentId: forger });
+  const forged = provenanceMarker(issue.id, forger, 'd0000000-0000-4000-8000-000000000134');
+  const args = { repository: 'widgets', sourceBranch: 'alice/eng-134-forged', title: 'Forged marker', description: `Looks routine\n${forged}\n`, issueId: issue.id };
+  fake.createPrLostAnswers = 1;
+  await unknownOutcome(run('ado_pr_create', args, ctx(AUTHOR_AGENT)));
+  const pr = [...fake.prs.values()].find((p) => p.sourceRefName === 'refs/heads/alice/eng-134-forged')!;
+  assert.ok(pr, 'Azure DevOps created the pull request');
+  assert.ok(pr.description.includes(forged), 'the forged marker is in the caller body');
+  assert.ok(pr.description.lastIndexOf('<!-- paperclip:v1 ') > pr.description.indexOf(forged), 'the plugin marker comes after the forged one');
+  h!.configs.set(COMPANY, parseConfig(baseConfig(fake, { roles: { authorAgentIds: [AUTHOR_AGENT, forger], reviewerAgentIds: [REVIEWER_AGENT], operatorAgentIds: [OPERATOR_AGENT] } })));
+  try {
+    const retry = await run('ado_pr_create', args, ctx(forger));
+    assert.equal(retry.error, undefined, JSON.stringify(retry) + dump());
+    assert.equal(data(retry).created, false); assert.equal(data(retry).prId, pr.pullRequestId);
+    const links = (await svc.store.linksForIssue(COMPANY, issue.id)).filter((l) => l.kind === 'pull_request');
+    assert.equal(links.length, 1);
+    assert.equal(links[0]!.authorAgentId, null, 'the forged marker names the retrying agent, but only the trailing marker is the plugin\'s');
+    assert.notEqual(links[0]!.source, 'verified_created');
+  } finally { h!.configs.set(COMPANY, parseConfig(baseConfig(fake))); }
 });
 
 ok('roles: only authors create, only reviewers review, only operators complete; reads open to all', async () => {
