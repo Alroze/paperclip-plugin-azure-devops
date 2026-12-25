@@ -111,9 +111,9 @@ export class Store {
   async recordPrAuthor(companyId: string, org: string, projectId: string, repoId: string, prId: string, agentId: string, nowIso: string): Promise<'recorded' | 'already_recorded'> {
     const existing = await this.prAuthor(companyId, org, projectId, repoId, prId);
     if (existing) return 'already_recorded';
-    await this.db.execute(`INSERT INTO ${NS}.pr_author (company_id,org,project_id,repo_id,pr_id,author_agent_id,recorded_at) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (company_id,org,project_id,repo_id,pr_id) DO NOTHING`,
+    const r = await this.db.execute(`INSERT INTO ${NS}.pr_author (company_id,org,project_id,repo_id,pr_id,author_agent_id,recorded_at) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (company_id,org,project_id,repo_id,pr_id) DO NOTHING`,
       [companyId, org, projectId, repoId, prId, agentId, nowIso]);
-    return 'recorded';
+    return r.rowCount > 0 ? 'recorded' : 'already_recorded';
   }
   async linksForIssue(companyId: string, issueId: string): Promise<LinkRow[]> {
     return (await this.db.query(`SELECT * FROM ${NS}.link WHERE company_id=$1 AND issue_id=$2 AND released_at IS NULL ORDER BY created_at`, [companyId, issueId])).map(linkFromRow);

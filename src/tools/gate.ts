@@ -12,6 +12,7 @@ import { NS } from '../namespace.ts';
 import { pgTextArray } from '../pg-array.ts';
 import { neutralize } from '../sanitize.ts';
 import type { Service } from '../service.ts';
+import type { IssueRef } from '../host.ts';
 import { audit, CARD_PROBLEMS, identityId, readCard, requireReadableTask, requireRepo, roleAllowed, toRef, ToolError, workProductStep, type RunCtx, type ToolOut } from './common.ts';
 import { markUnsure } from '../write-outcome.ts';
 import { evaluateApproval, type ApprovalFacts } from './approval.ts';
@@ -648,7 +649,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         if (given && !/^[0-9a-f-]{36}$/i.test(given)) throw new ToolError('bad_request', 'issueId must be a UUID');
         const issue = await svc.issueForRun(run.companyId, run.agentId, given, run.runId);
         if (!issue) throw new ToolError('no_issue_for_confirmation', 'A protected pipeline run needs an issue to ask on: this run has no single checked-out issue. Pass issueId (an issue assigned to you and in progress).');
-        if (given && ('hidden' in issue || issue.assigneeAgentId !== run.agentId || issue.status !== 'in_progress')) throw new ToolError('issue_not_yours', 'issueId must be an in-progress issue assigned to you');
+        if (given && ((issue as IssueRef).assigneeAgentId !== run.agentId || (issue as IssueRef).status !== 'in_progress')) throw new ToolError('issue_not_yours', 'issueId must be an in-progress issue assigned to you');
         const reason = neutralize(String(a.reason ?? '').slice(0, 500));
         if (cfg.approval.mode !== 'board' && cfg.approval.pipelineRunsByApprovers && !reason.trim()) throw new ToolError('bad_request', 'A protected pipeline run needs a reason: the approver decides on it');
         return { issueId: issue.id, hash: hashArgs(approved), args: { ...approved, project: project.name, reason }, prompt: `Run pipeline ${pipelineId} in ${project.name} on ${branch}? (protected)`, details: `Project **${project.name}**, pipeline **${pipelineId}**, branch \`${branch}\`.\n\nReason: ${reason || 'not given'}\n\nA run on a protected pipeline or branch can deploy.` };
@@ -730,7 +731,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         if (given && !/^[0-9a-f-]{36}$/i.test(given)) throw new ToolError('bad_request', 'issueId must be a UUID');
         const issue = await svc.issueForRun(run.companyId, run.agentId, given, run.runId);
         if (!issue) throw new ToolError('no_issue_for_confirmation', 'Queueing a build policy needs an issue to ask on: this run has no single checked-out issue. Pass issueId (an issue assigned to you and in progress).');
-        if (given && ('hidden' in issue || issue.assigneeAgentId !== run.agentId || issue.status !== 'in_progress')) throw new ToolError('issue_not_yours', 'issueId must be an in-progress issue assigned to you');
+        if (given && ((issue as IssueRef).assigneeAgentId !== run.agentId || (issue as IssueRef).status !== 'in_progress')) throw new ToolError('issue_not_yours', 'issueId must be an in-progress issue assigned to you');
         const reason = neutralize(String(a.reason ?? '').slice(0, 500));
         if (cfg.approval.mode !== 'board' && cfg.approval.pipelineRunsByApprovers && !reason.trim()) throw new ToolError('bad_request', 'Queueing a build policy needs a reason: the approver decides on it');
         const l = await live();
