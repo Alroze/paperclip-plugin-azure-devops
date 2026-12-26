@@ -282,21 +282,23 @@ ok('ALR-688: one scoped read returns the link and ledger authors, the first ledg
   await verdict(head, reviewer, now);
   await verdict(otherHead, reviewer, now);
 
-  const facts = await svc.store.authorityAndVerdicts(COMPANY, fake.org, fake.project.id, 'r1', prId, head);
+  const facts = await svc.store.authorityAndVerdicts(COMPANY, fake.org, fake.project.id, 'r1', prId, head, issue.id);
   assert.deepEqual([...facts.authors].sort(), [AUTHOR_AGENT, ledgerAuthor].sort(), 'the link author and the ledger author are both authors');
   assert.equal(facts.prAuthorId, ledgerAuthor, 'the first ledger author');
+  assert.deepEqual(facts.exactLinkAuthors, [AUTHOR_AGENT]);
   assert.deepEqual(facts.verdicts, await svc.store.verdictsFor(COMPANY, fake.project.id, 'r1', prId, head), 'the verdicts are those the separate read returns, for this commit only');
   assert.equal(facts.verdicts.length, 1);
   assert.deepEqual([...facts.authors].sort(), [...(await svc.store.authorsForObject(COMPANY, fake.org, fake.project.id, 'r1', String(prId)))].sort(), 'the authors are those the separate read returns');
   assert.equal(facts.prAuthorId, (await svc.store.prAuthor(COMPANY, fake.org, fake.project.id, 'r1', String(prId)))?.agentId ?? null);
 
-  const empty = { authors: [], prAuthorId: null, verdicts: [] };
-  assert.deepEqual(await svc.store.authorityAndVerdicts('00000000-0000-4000-8000-000000000099', fake.org, fake.project.id, 'r1', prId, head), empty, 'another company sees nothing');
-  const otherOrg = await svc.store.authorityAndVerdicts(COMPANY, `${fake.org}-other`, fake.project.id, 'r1', prId, head);
-  assert.deepEqual([otherOrg.authors, otherOrg.prAuthorId], [[], null], 'another org sees no author');
+  const empty = { authors: [], prAuthorId: null, exactLinkAuthors: [], verdicts: [] };
+  assert.deepEqual(await svc.store.authorityAndVerdicts('00000000-0000-4000-8000-000000000099', fake.org, fake.project.id, 'r1', prId, head, issue.id), empty, 'another company sees nothing');
+  const otherOrg = await svc.store.authorityAndVerdicts(COMPANY, `${fake.org}-other`, fake.project.id, 'r1', prId, head, issue.id);
+  assert.deepEqual([otherOrg.authors, otherOrg.prAuthorId, otherOrg.exactLinkAuthors], [[], null, []], 'another org sees no author');
   assert.deepEqual(otherOrg.verdicts, await svc.store.verdictsFor(COMPANY, fake.project.id, 'r1', prId, head), 'verdicts keep the scope of verdictsFor (company, project, repository, pull request, commit)');
-  assert.deepEqual(await svc.store.authorityAndVerdicts(COMPANY, fake.org, 'other-project', 'r1', prId, head), empty, 'another project sees nothing');
-  assert.deepEqual(await svc.store.authorityAndVerdicts(COMPANY, fake.org, fake.project.id, 'other-repo', prId, head), empty, 'another repository sees nothing');
-  assert.deepEqual(await svc.store.authorityAndVerdicts(COMPANY, fake.org, fake.project.id, 'r1', prId + 1, head), empty, 'another pull request sees nothing');
-  assert.deepEqual(await svc.store.authorityAndVerdicts(COMPANY, fake.org, fake.project.id, 'r1', prId, 'e'.repeat(40)), { ...empty, authors: facts.authors, prAuthorId: ledgerAuthor }, 'an unknown commit has no verdicts; the authors are the pull request\'s');
+  assert.deepEqual(await svc.store.authorityAndVerdicts(COMPANY, fake.org, 'other-project', 'r1', prId, head, issue.id), empty, 'another project sees nothing');
+  assert.deepEqual(await svc.store.authorityAndVerdicts(COMPANY, fake.org, fake.project.id, 'other-repo', prId, head, issue.id), empty, 'another repository sees nothing');
+  assert.deepEqual(await svc.store.authorityAndVerdicts(COMPANY, fake.org, fake.project.id, 'r1', prId + 1, head, issue.id), empty, 'another pull request sees nothing');
+  assert.deepEqual(await svc.store.authorityAndVerdicts(COMPANY, fake.org, fake.project.id, 'r1', prId, head, randomUUID()), { ...facts, exactLinkAuthors: [] }, 'another issue has no binding evidence');
+  assert.deepEqual(await svc.store.authorityAndVerdicts(COMPANY, fake.org, fake.project.id, 'r1', prId, 'e'.repeat(40), issue.id), { ...facts, verdicts: [] }, 'an unknown commit has no verdicts; the authors are the pull request\'s');
 });

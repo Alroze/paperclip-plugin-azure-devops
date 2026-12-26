@@ -26,7 +26,7 @@ const skip = (t: { skip: (m: string) => void }) => { if (!h) { t.skip('embedded 
 
 test.before(async () => {
   // The fixed scope names the organization alroze and the project alroze-technologies; the fake must answer for them.
-  fake = new FakeAdo(); fake.org = 'alroze'; fake.project = { id: '11111111-1111-4111-8111-111111111111', name: 'alroze-technologies' };
+  fake = new FakeAdo(); fake.org = 'alroze'; fake.project = { id: '11111111-1111-4111-8111-aaaaaaaaaaaa', name: 'alroze-technologies' };
   fake.repos = [{ id: 'rk', name: 'KippiOwl', defaultBranch: 'refs/heads/main' }, { id: 'rw', name: 'widgets', defaultBranch: 'refs/heads/main' }];
   await fake.start();
   h = await makeHarness(fake);
@@ -1433,4 +1433,64 @@ test('authority: a pr_author record naming someone else does not make the propos
   assert.equal((await arm(issue)).error, 'role_denied');
   assert.equal((await audits(ARM)).filter((a) => a.outcome === 'refused:role_denied').length, 1, 'the refusal is recorded');
   assert.equal((await rows()).length, 0);
+});
+
+async function caseVariantLink(issue: TestIssue, confidence: 'exact' | 'likely', released = false) {
+  const now = iso(h!.now.t);
+  await h!.pg.execute(`INSERT INTO ${NS}.link (id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,author_agent_id,created_at,last_seen_at,released_at)
+    VALUES ($1,$2,$3,'pull_request',$4,$5,'rk',$6,'tool',$7,$8,$9,$9,$10)`,
+  [randomUUID(), COMPANY, issue.id, fake.org, fake.project.id.toUpperCase(), String(PR), confidence, AUTHOR_AGENT, now, released ? now : null]);
+}
+
+const changeExactAuthor = (issue: TestIssue, author: string | null) => h!.pg.execute(
+  `UPDATE ${NS}.link SET author_agent_id=$1, source='verified_created' WHERE company_id=$2 AND issue_id=$3 AND project_id=$4`,
+  [author, COMPANY, issue.id, fake.project.id]);
+
+for (const released of [false, true]) {
+  test(`authority: arm refuses a proposer whose only authored link is ${released ? 'released' : 'likely'}`, async t => {
+    if (skip(t)) return;
+    const issue = await eligible();
+    await changeExactAuthor(issue, null);
+    await caseVariantLink(issue, released ? 'exact' : 'likely', released);
+    assert.equal((await arm(issue)).error, 'role_denied');
+    assert.equal((await rows()).length, 0);
+    assert.equal(patches().length, 0);
+  });
+}
+
+for (const atSendGuard of [false, true]) {
+  test(`authority: ${atSendGuard ? 'the final send check' : 'settle'} requires the exact link to still name the proposer`, async t => {
+    if (skip(t)) return;
+    const issue = await eligible();
+    await caseVariantLink(issue, 'likely');
+    assert.equal((await arm(issue)).error, undefined);
+    if (!atSendGuard) await changeExactAuthor(issue, null);
+    const realSet = AutoCompleteStore.prototype.setEvaluation;
+    let updated = false;
+    if (atSendGuard) AutoCompleteStore.prototype.setEvaluation = async function (...args) {
+      await realSet.apply(this, args);
+      if (!updated && args[5].includes('applying')) {
+        await changeExactAuthor(issue, null);
+        updated = true;
+      }
+    };
+    try { await tick(); } finally { AutoCompleteStore.prototype.setEvaluation = realSet; }
+    assert.equal(updated, atSendGuard);
+    assert.equal((await stateOf()).state, 'retired');
+    assert.equal((await stateOf()).reason_code, 'authority_revoked');
+    assert.equal(patches().length, 0);
+  });
+}
+
+test('authority: any active exact link naming the proposer is sufficient even when another author is shown', async t => {
+  if (skip(t)) return;
+  const issue = await eligible();
+  await changeExactAuthor(issue, REVIEWER_AGENT);
+  await caseVariantLink(issue, 'exact');
+  const display = await svc.store.linksForObject(COMPANY, 'pull_request', fake.org, fake.project.id, 'rk', String(PR));
+  assert.deepEqual(display.map((link) => link.authorAgentId), [REVIEWER_AGENT]);
+  assert.equal((await arm(issue)).error, undefined);
+  await tick();
+  assert.equal((await stateOf()).state, 'applied');
+  assert.equal(patches().length, 1);
 });
