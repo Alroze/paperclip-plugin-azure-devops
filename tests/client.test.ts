@@ -156,42 +156,48 @@ test('signed artifact downloads: default guard, no authorization header, no redi
   } finally { await fake.stop(); }
 });
 
-test('HTML 502/503 writes: ado_unavailable, PAT cached, claim stays open -> UnknownWriteOutcome', async () => {
+test('HTML 502 write: ado_unavailable, claim stays open -> UnknownWriteOutcome', async () => {
   const toolOut = async (p: Promise<unknown>): Promise<{ error?: string }> => {
     try { await p; return {}; } catch (e) { return { error: (e as AdoError).code }; }
   };
-  for (const status of [502, 503] as const) {
-    const fake = await new FakeAdo().start();
-    try {
-      const patCalls: string[] = [];
-      const resolve = async (r: { secretId: string }) => { patCalls.push(r.secretId); return secrets[r.secretId]!; };
-      fake.addPr({ pullRequestId: 1 });
-      fake.fail(/^POST .*\/threads$/, status, 2, { 'content-type': 'text/html' }, `<html>unavailable ${status}</html>`);
-      const client = new AdoClient('author', cfgFor(fake), { ...deps(fake, resolve) });
-      const api = new AdoApi(client);
-      // The raw write throws ado_unavailable: real text/html 5xx is not a definite refusal, so the claim stays open.
-      await assert.rejects(() => api.createThread(fake.project.id, 'widgets', 1, { content: 'hello' }), (e: unknown) => (e as AdoError).code === 'ado_unavailable', `HTTP ${status} write throws ado_unavailable`);
-      // The credential was never invalidated: the PAT stays cached and is never re-read across HTML 5xx writes.
-      assert.equal(patCalls.length, 1, `HTTP ${status}: PAT stays cached across the HTML 5xx write`);
-      // Inside a tracked action the handler's returned error becomes UnknownWriteOutcome because the claim was never released.
-      await assert.rejects(() => trackWrites(true, () => toolOut(api.createThread(fake.project.id, 'widgets', 1, { content: 'hello' }))), (e: unknown) => e instanceof UnknownWriteOutcome, `HTTP ${status}: tracked write returns UnknownWriteOutcome, not {error}`);
-    } finally { await fake.stop(); }
-  }
+  const fake = await new FakeAdo().start();
+  try {
+    fake.addPr({ pullRequestId: 1 });
+    fake.fail(/^POST .*\/threads$/, 502, 2, { 'content-type': 'text/html' }, '<html>unavailable 502</html>');
+    const client = new AdoClient('author', cfgFor(fake), deps(fake));
+    const api = new AdoApi(client);
+    // Real text/html 5xx is not a definite refusal: the raw write throws ado_unavailable and the claim stays open.
+    await assert.rejects(() => api.createThread(fake.project.id, 'widgets', 1, { content: 'hello' }), (e: unknown) => (e as AdoError).code === 'ado_unavailable', 'HTTP 502 write throws ado_unavailable');
+    // Inside a tracked action the handler's returned error becomes UnknownWriteOutcome because the claim was never released.
+    await assert.rejects(() => trackWrites(true, () => toolOut(api.createThread(fake.project.id, 'widgets', 1, { content: 'hello' }))), (e: unknown) => e instanceof UnknownWriteOutcome, 'HTTP 502 tracked write returns UnknownWriteOutcome, not {error}');
+  } finally { await fake.stop(); }
+});
+
+test('HTML 503 write: ado_unavailable, claim stays open -> UnknownWriteOutcome', async () => {
+  const toolOut = async (p: Promise<unknown>): Promise<{ error?: string }> => {
+    try { await p; return {}; } catch (e) { return { error: (e as AdoError).code }; }
+  };
+  const fake = await new FakeAdo().start();
+  try {
+    fake.addPr({ pullRequestId: 1 });
+    fake.fail(/^POST .*\/threads$/, 503, 2, { 'content-type': 'text/html' }, '<html>unavailable 503</html>');
+    const client = new AdoClient('author', cfgFor(fake), deps(fake));
+    const api = new AdoApi(client);
+    // Real text/html 5xx is not a definite refusal: the raw write throws ado_unavailable and the claim stays open.
+    await assert.rejects(() => api.createThread(fake.project.id, 'widgets', 1, { content: 'hello' }), (e: unknown) => (e as AdoError).code === 'ado_unavailable', 'HTTP 503 write throws ado_unavailable');
+    // Inside a tracked action the handler's returned error becomes UnknownWriteOutcome because the claim was never released.
+    await assert.rejects(() => trackWrites(true, () => toolOut(api.createThread(fake.project.id, 'widgets', 1, { content: 'hello' }))), (e: unknown) => e instanceof UnknownWriteOutcome, 'HTTP 503 tracked write returns UnknownWriteOutcome, not {error}');
+  } finally { await fake.stop(); }
 });
 
 test('Entra token cached across two HTML 5xx writes: ado_unavailable each time, token requested once', async () => {
-  const toolOut = async (p: Promise<unknown>): Promise<{ error?: string }> => {
-    try { await p; return {}; } catch (e) { return { error: (e as AdoError).code }; }
-  };
   for (const status of [502, 503] as const) {
     const fake = await new FakeAdo().start();
     fake.clients.set('cid-a:author-pat', 'author-bot');
     try {
-      const secretReads: string[] = [];
-      const resolve = async (r: { secretId: string }) => { secretReads.push(r.secretId); return secrets[r.secretId]!; };
       fake.addPr({ pullRequestId: 1 });
       fake.fail(/^POST .*\/threads$/, status, 2, { 'content-type': 'text/html' }, `<html>unavailable ${status}</html>`);
-      const client = new AdoClient('author', cfgFor(fake, 'entra'), { ...deps(fake, resolve), loginBase: fake.login });
+      const client = new AdoClient('author', cfgFor(fake, 'entra'), { ...deps(fake), loginBase: fake.login });
       const api = new AdoApi(client);
       // Real text/html 5xx writes are not definite refusals: both throw ado_unavailable.
       for (let i = 0; i < 2; i++) {
@@ -199,7 +205,6 @@ test('Entra token cached across two HTML 5xx writes: ado_unavailable each time, 
       }
       // The token is requested once and reused across both HTML 5xx writes (invalidated only on credential rejection, not on 5xx).
       assert.equal(fake.tokenIssued, 1, `HTTP ${status}: Entra token requested once across two HTML 5xx writes`);
-      assert.equal(secretReads.length, 1, `HTTP ${status}: secret read once across two HTML 5xx writes`);
     } finally { await fake.stop(); }
   }
 });

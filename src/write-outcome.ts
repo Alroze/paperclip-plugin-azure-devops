@@ -50,11 +50,14 @@ export function noteFailure(e: unknown, out: ToolOut): void {
 }
 
 /**
- * Maintenance writes that happen on the side of a read or sync (self-healing, the pending status). Each one has its own once-only claim, so
- * running the tool again does not repeat them, and they say nothing about the outcome of the tool's own write.
+ * Maintenance writes that happen on the side of a read or sync (self-healing, the pending status). They say nothing about the outcome of the
+ * tool's own write.
  *
- * The pending-review status write (applyEvents) is forgotten on an error, so a later sync can re-emit it for the same iteration.
- * The hourly policy-healing keys (stuck build policies, stuck reviewer votes) repeat at most once per hour.
+ * The pending-review status write (applyEvents) forgets its claim on an error. But syncPr saves the new PR iteration before applyEvents, so a
+ * later normal sync does not re-emit that pending status for the same iteration: once the new iteration is persisted, the iteration event does
+ * not fire again for it.
+ *
+ * Hourly policy-healing keys (stuck build policies, stuck reviewer votes): each repeats at most once per hour, scoped to policy healing only.
  */
 export const untracked = <T>(fn: () => T): T => calls.exit(fn);
 
