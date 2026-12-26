@@ -65,7 +65,7 @@ export function makeReadTools(svc: Service) {
     const { snap, links } = await svc.syncPr(run.companyId, cfg, t.project, t.repo, t.prId, 'tool:ado_pr_get');
     const issues: string[] = [];
     for (const l of links) { const i = await host.issues.get(run.companyId, l.issueId); if (i) issues.push(i.identifier); }
-    const builds = await host.db.query<{ build_id: number; status: string; result: string | null; web_url: string | null }>(`SELECT build_id,status,result,web_url FROM ${NS}.build WHERE company_id=$1 AND project_id=$2 AND (source_branch=$3 OR source_branch=$4) ORDER BY build_id DESC LIMIT 5`, [run.companyId, snap.projectId, snap.sourceRef, `refs/pull/${snap.prId}/merge`]);
+    const builds = await host.db.query<{ build_id: number; status: string; result: string | null; web_url: string | null }>(`SELECT build_id,status,result,web_url FROM ${NS}.build WHERE company_id=$1 AND lower(project_id)=lower($2) AND (source_branch=$3 OR source_branch=$4) ORDER BY build_id DESC LIMIT 5`, [run.companyId, snap.projectId, snap.sourceRef, `refs/pull/${snap.prId}/merge`]);
     const data: Record<string, unknown> = { ...prView(snap, cfg.review.publishStatus), linkedIssues: issues, builds: builds.map((b) => ({ buildId: Number(b.build_id), status: b.status, result: b.result, url: b.web_url })) };
     if (bool(a.includeDescription)) data.description = untrusted(snap.description, 4000);
     if (bool(a.includeThreads)) data.threads = await threadsOf(run, cfg, t, undefined);

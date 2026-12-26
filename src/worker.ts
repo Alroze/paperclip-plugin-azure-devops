@@ -235,7 +235,7 @@ const plugin = definePlugin({
           const pr = await svc.store.findPrById(companyId, l.projectId, l.repoId, Number(l.externalId));
           out.push(pr ? { kind: l.kind, confidence: l.confidence, source: l.source, prId: pr.prId, repository: pr.repoName, title: pr.title.slice(0, 200), url: pr.url, state: prChipStatus(pr, !!cfg?.review.publishStatus), sourceBranch: pr.sourceRef.replace('refs/heads/', ''), targetBranch: pr.targetRef.replace('refs/heads/', ''), reviewers: pr.reviewers, policies: pr.policies, reviewStatus: pr.reviewStatus, fetchedAt: pr.fetchedAt }
             : { kind: l.kind, confidence: l.confidence, source: l.source, prId: Number(l.externalId), state: null });
-          const builds = pr ? await db.query(`SELECT build_id, status, result, web_url FROM ${NS}.build WHERE company_id=$1 AND project_id=$2 AND (source_branch=$3 OR source_branch=$4) ORDER BY build_id DESC LIMIT 3`, [companyId, pr.projectId, pr.sourceRef, `refs/pull/${pr.prId}/merge`]) : [];
+          const builds = pr ? await db.query(`SELECT build_id, status, result, web_url FROM ${NS}.build WHERE company_id=$1 AND lower(project_id)=lower($2) AND (source_branch=$3 OR source_branch=$4) ORDER BY build_id DESC LIMIT 3`, [companyId, pr.projectId, pr.sourceRef, `refs/pull/${pr.prId}/merge`]) : [];
           for (const b of builds) out.push({ kind: 'build', ...b });
         } else if (l.kind === 'work_item') {
           const w = await svc.store.getWi(companyId, l.org, l.projectId, Number(l.externalId));

@@ -99,7 +99,7 @@ function blockingThreads(list: ThreadFact[]): number {
 }
 
 /** Everything the rules read, from live state, read only: no provider write and no automatic heal. Read failures become null or false (fail closed). */
-interface Observed { snap: PrSnap; evidence?: ChangedFilesEvidence; links: LinkRow[]; prAuthorId: string | null; problems: string[]; verdicts: VerdictFact[]; threads: number | null; labels: string[] | null; policiesReadable: boolean; issue: { status: string; assigneeAgentId: string | null } | null }
+interface Observed { snap: PrSnap; evidence?: ChangedFilesEvidence; links: LinkRow[]; prAuthorId: string | null; authors: string[]; problems: string[]; verdicts: VerdictFact[]; threads: number | null; labels: string[] | null; policiesReadable: boolean; issue: { status: string; assigneeAgentId: string | null } | null }
 async function observe(svc: Service, host: Host, companyId: string, cfg: Config, project: ProjectConfig, row: RequestRow): Promise<Observed | null> {
   const snap = await svc.snapshotReadOnly(companyId, cfg, project, REPO, row.pr_id).catch((e: unknown) => {
     if ((e as { code?: string })?.code === 'repo_not_in_scope') return null;
@@ -107,6 +107,7 @@ async function observe(svc: Service, host: Host, companyId: string, cfg: Config,
   });
   if (!snap) return null;
   const links = await svc.store.linksForObject(companyId, 'pull_request', snap.org, snap.projectId, snap.repoId, String(row.pr_id));
+  const authors = await svc.store.authorsForObject(companyId, snap.org, snap.projectId, snap.repoId, String(row.pr_id));
   // The recorded author is read directly: a failed read throws (fail closed), it is never taken for "no author recorded".
   const prAuthorId = (await svc.store.prAuthor(companyId, snap.org, snap.projectId, snap.repoId, String(row.pr_id)))?.agentId ?? null;
   const threads =await svc.read(companyId, cfg, (api) => api.threadsChecked(snap.projectId, snap.repoId, row.pr_id)).then(blockingThreads).catch(() => null);
@@ -122,7 +123,7 @@ async function observe(svc: Service, host: Host, companyId: string, cfg: Config,
   const evidence = stagingLightGateOf(cfg).enabled && !scopeOf(cfg, snap, row.repo_id)
     ? await observeChangedFiles(svc, companyId, cfg, snap)
     : undefined;
-  return { snap, evidence, links, prAuthorId, problems, verdicts, threads, labels, policiesReadable: evals !== null, issue };
+  return { snap, evidence, links, prAuthorId, authors, problems, verdicts, threads, labels, policiesReadable: evals !== null, issue };
 }
 
 /**
@@ -157,7 +158,7 @@ function readyOf(cfg: Config, row: RequestRow, o: Observed, nowMs: number, cap: 
     : o.problems;
   return {
     nowMs, expiresAtMs: ms(row.expires_at), armedHead: row.head_commit.toLowerCase(), headNow: o.snap.lastMergeSourceCommit,
-    completionProblems, verdicts: light ? independentVerdicts(o.verdicts, o.links, row.armed_by_agent_id, o.prAuthorId) : o.verdicts,
+    completionProblems, verdicts: light ? independentVerdicts(o.verdicts, o.links, row.armed_by_agent_id, o.prAuthorId, o.authors) : o.verdicts,
     approval: cfg.approval, requiredFunctions: policy.required, armedBy: row.armed_by_agent_id,
     evidenceUnavailable: policy.state === 'incomplete' || policy.state === 'unavailable',
     evidenceHeadMoved: o.evidence?.state === 'unavailable' && o.evidence.reason === 'head_changed', policy,
@@ -308,15 +309,14 @@ export async function settleAutoComplete(svc: Service, host: Host, companyId: st
 /**
  * A send-guard decision over the mutable facts, read after the provider and issue observation `o`. Read-only: it writes nothing, and the applying audit records
  * the evaluation it returns. The order is fixed: the link to the bound issue and the bound issue first, then the configuration, the stored claim (the same
- * claim, not dispatched), the scope, the clock, the daily reservation and the light-gate verdicts. Changes during earlier reads are visible to later reads.
+ * claim, not dispatched), the scope, the clock, the daily reservation, and last the scoped authorship and verdicts (one statement, one snapshot). Changes during earlier reads are visible to later reads.
  * Returns the refusal or the evaluation that authorizes the call.
  */
 async function decideAt(svc: Service, host: Host, companyId: string, row: RequestRow, day: string, claimedAt: string, store: AutoCompleteStore,
   o: Observed): Promise<{ refusal: Refusal | null; evaluation: Record<string, unknown> | null }> {
   const refuse = (code: string, terminal: boolean, reason: string): { refusal: Refusal; evaluation: null } => ({ refusal: { code, terminal, release: true, reasons: [reason] }, evaluation: null });
-  // 1. The authority facts, read first: the link to the bound issue, then the bound issue.
+  // 1. The link to the bound issue, then the bound issue. The scoped authorship and the verdicts are read in step 3, in one statement.
   const links = await svc.store.linksForObject(companyId, 'pull_request', o.snap.org, o.snap.projectId, o.snap.repoId, String(row.pr_id));
-  const prAuthorId = (await svc.store.prAuthor(companyId, o.snap.org, o.snap.projectId, o.snap.repoId, String(row.pr_id)))?.agentId ?? null;
   const issueRef = row.issue_id ? await host.issues.get(companyId, row.issue_id).catch(() => null) : null;
   // 2. Then the configuration, the stored claim, the scope, the clock and the reservation. A release, a role change or a pause made during step 1 is seen here.
   const after = await svc.cfg(companyId);
@@ -338,10 +338,12 @@ async function decideAt(svc: Service, host: Host, companyId: string, row: Reques
   if (used < 1) return refuse('reservation_lost', true, 'the daily slot of this claim is no longer counted');
   const cap = { used, max: autoCompleteOf(after).maxCompletionsPerDay };
   const policy = policyOf(after, cur, o);
-  // A same-head veto can arrive while changed files are being read or the applying audit is being written.
-  const verdicts = policy.state === 'legacy' ? o.verdicts
-    : latestVerdicts(await svc.store.verdictsFor(companyId, o.snap.projectId, o.snap.repoId, cur.pr_id, cur.head_commit));
-  const final: Observed = { ...o, verdicts, links, prAuthorId, issue: issueRef ? { status: issueRef.status, assigneeAgentId: issueRef.assigneeAgentId } : null };
+  // Scoped authorship and the verdicts on the armed head come from ONE statement (one snapshot), so the reviewer-independence decision compares them as they were at
+  // the same instant. The read is here, after the claim and the clock, so a new author or a same-head veto that arrives while changed files are read or the
+  // applying audit is written is seen. The links read above only binds the issue and feeds the display.
+  const authority = await svc.store.authorityAndVerdicts(companyId, o.snap.org, o.snap.projectId, o.snap.repoId, cur.pr_id, cur.head_commit);
+  const verdicts = policy.state === 'legacy' ? o.verdicts : latestVerdicts(authority.verdicts);
+  const final: Observed = { ...o, verdicts, links, prAuthorId: authority.prAuthorId, authors: authority.authors, issue: issueRef ? { status: issueRef.status, assigneeAgentId: issueRef.assigneeAgentId } : null };
   const facts = readyOf(after, cur, final, nowMs, { ...cap, check: false }, policy);
   const r = readiness(facts);
   const evaluation = evaluationOf(final, facts.policy, r, cap);

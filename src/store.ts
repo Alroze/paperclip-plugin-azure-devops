@@ -7,6 +7,9 @@ import type { PrSnapshot, WiSnapshot } from './ado/model.ts';
 export interface PrRow extends PrSnapshot { companyId: string; reviewRequestedAt: string | null; fetchedAt: string; changedAt: string; etag: string | null; nextReconcileAt: string | null }
 export interface LinkRow { id: string; companyId: string; issueId: string; kind: 'pull_request' | 'work_item' | 'build'; org: string; projectId: string; repoId: string; externalId: string; source: string; confidence: 'exact' | 'likely'; authorAgentId: string | null; createdByRunId: string | null; releasedAt: string | null }
 
+/** One read of a pull request's recorded authors, first ledger author and commit verdicts (Store.authorityAndVerdicts). */
+export interface AuthorityFacts { authors: string[]; prAuthorId: string | null; verdicts: Array<{ agentId: string; fn: string; vote: number; at: string }> }
+
 export interface ReleaseTuple { companyId: string; releaseIssueId: string; sourceCommit: string; imageDigest: string; buildId: number }
 export interface ReleaseVerdictRow extends ReleaseTuple { id: string; fn: string; agentId: string; vote: number; summaryRedacted: string; runId: string | null; createdAt: string }
 
@@ -32,7 +35,7 @@ export class Store {
   constructor(db: Db) { this.db = db; }
 
   async getPr(companyId: string, projectId: string, repoId: string, prId: number): Promise<PrRow | null> {
-    const rows = await this.db.query(`SELECT * FROM ${NS}.pull_request WHERE company_id=$1 AND project_id=$2 AND repo_id=$3 AND pr_id=$4`, [companyId, projectId, repoId, prId]);
+    const rows = await this.db.query(`SELECT * FROM ${NS}.pull_request WHERE company_id=$1 AND lower(project_id)=lower($2) AND repo_id=$3 AND pr_id=$4 ORDER BY terminal ASC, fetched_at DESC NULLS LAST, project_id ASC LIMIT 1`, [companyId, projectId, repoId, prId]);
     return rows[0] ? prFromRow(rows[0]) : null;
   }
   async findPrById(companyId: string, projectId: string, repoId: string, prId: number): Promise<PrRow | null> { return this.getPr(companyId, projectId, repoId, prId); }
@@ -41,6 +44,17 @@ export class Store {
     return rows[0] ? prFromRow(rows[0]) : null;
   }
   async upsertPr(companyId: string, s: PrSnapshot, o: { nowIso: string; changed: boolean; etag?: string | null; nextReconcileAt: string | null; reviewRequestedAt?: string | null }): Promise<void> {
+    const existing = await this.db.query<{ project_id: string; org: string }>(`SELECT project_id, org FROM ${NS}.pull_request WHERE company_id=$1 AND lower(project_id)=lower($2) AND repo_id=$3 AND pr_id=$4 AND lower(org)=lower($5) ORDER BY terminal ASC, fetched_at DESC NULLS LAST, project_id ASC`, [companyId, s.projectId, s.repoId, s.prId, s.org]);
+    if (existing.length) {
+      const kept = existing[0]!;
+      const result = await this.db.execute(
+        `UPDATE ${NS}.pull_request SET project_name=$6, url=$7, title=$8, status=$9, merge_status=$10, is_draft=$11, source_ref=$12, target_ref=$13, created_by_id=$14, last_merge_source_commit=$15, last_merge_commit=$16, iteration_count=$17, reviewers=$18::jsonb, policy_summary=$19::jsonb, review_status=$20::jsonb, review_requested_at=COALESCE($21::timestamptz, pull_request.review_requested_at), etag=$22, fetched_at=$23, changed_at=CASE WHEN $24::boolean THEN $23::timestamptz ELSE pull_request.changed_at END, terminal=$25, next_reconcile_at=$26, repo_name=$27 WHERE company_id=$1 AND org=$2 AND project_id=$3 AND repo_id=$4 AND pr_id=$5`,
+        [companyId, kept.org, kept.project_id, s.repoId, s.prId, s.projectName, s.url, s.title, s.status, s.mergeStatus, s.isDraft, s.sourceRef, s.targetRef, s.createdById, s.lastMergeSourceCommit, s.lastMergeCommit, s.iterationCount, JSON.stringify(s.reviewers), JSON.stringify(s.policies), JSON.stringify({ state: s.reviewStatus }), o.reviewRequestedAt ?? null, o.etag ?? null, o.nowIso, o.changed, s.terminal, o.nextReconcileAt, s.repoName]);
+      if (result.rowCount) {
+        if (existing.length > 1) await this.db.execute(`UPDATE ${NS}.pull_request SET terminal=true, next_reconcile_at=NULL WHERE company_id=$1 AND repo_id=$2 AND pr_id=$3 AND lower(project_id)=lower($4) AND lower(org)=lower($5) AND (project_id<>$6 OR org<>$7)`, [companyId, s.repoId, s.prId, kept.project_id, kept.org, kept.project_id, kept.org]);
+        return;
+      }
+    }
     await this.db.execute(
       `INSERT INTO ${NS}.pull_request (company_id,org,project_id,repo_id,pr_id,repo_name,project_name,url,title,status,merge_status,is_draft,source_ref,target_ref,created_by_id,last_merge_source_commit,last_merge_commit,iteration_count,reviewers,policy_summary,review_status,review_requested_at,etag,fetched_at,changed_at,terminal,next_reconcile_at)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20::jsonb,$21::jsonb,$22,$23,$24,$24,$25,$26)
@@ -50,11 +64,11 @@ export class Store {
          iteration_count=EXCLUDED.iteration_count, reviewers=EXCLUDED.reviewers, policy_summary=EXCLUDED.policy_summary, review_status=EXCLUDED.review_status,
          review_requested_at=COALESCE(EXCLUDED.review_requested_at, ${NS}.pull_request.review_requested_at), etag=EXCLUDED.etag, fetched_at=EXCLUDED.fetched_at,
          changed_at=CASE WHEN $27::boolean THEN EXCLUDED.fetched_at ELSE ${NS}.pull_request.changed_at END, terminal=EXCLUDED.terminal, next_reconcile_at=EXCLUDED.next_reconcile_at`,
-      [companyId, s.org, s.projectId, s.repoId, s.prId, s.repoName, s.projectName, s.url, s.title, s.status, s.mergeStatus, s.isDraft, s.sourceRef, s.targetRef, s.createdById, s.lastMergeSourceCommit, s.lastMergeCommit, s.iterationCount,
+      [companyId, s.org, s.projectId.toLowerCase(), s.repoId, s.prId, s.repoName, s.projectName, s.url, s.title, s.status, s.mergeStatus, s.isDraft, s.sourceRef, s.targetRef, s.createdById, s.lastMergeSourceCommit, s.lastMergeCommit, s.iterationCount,
         JSON.stringify(s.reviewers), JSON.stringify(s.policies), JSON.stringify({ state: s.reviewStatus }), o.reviewRequestedAt ?? null, o.etag ?? null, o.nowIso, s.terminal, o.nextReconcileAt, o.changed]);
   }
   async duePrs(companyId: string, nowIso: string, limit: number): Promise<PrRow[]> {
-    const rows = await this.db.query(`SELECT p.* FROM ${NS}.pull_request p WHERE p.company_id=$1 AND p.terminal=false AND (p.next_reconcile_at IS NULL OR p.next_reconcile_at<=$2) ORDER BY (EXISTS (SELECT 1 FROM ${NS}.link l WHERE l.company_id=p.company_id AND l.kind='pull_request' AND l.project_id=p.project_id AND l.repo_id=p.repo_id AND l.external_id=p.pr_id::text AND l.released_at IS NULL)) DESC, p.next_reconcile_at NULLS FIRST LIMIT $3`, [companyId, nowIso, limit]);
+    const rows = await this.db.query(`SELECT p.* FROM ${NS}.pull_request p WHERE p.company_id=$1 AND p.terminal=false AND (p.next_reconcile_at IS NULL OR p.next_reconcile_at<=$2) ORDER BY (EXISTS (SELECT 1 FROM ${NS}.link l WHERE l.company_id=p.company_id AND l.kind='pull_request' AND lower(l.org)=lower(p.org) AND lower(l.project_id)=lower(p.project_id) AND l.repo_id=p.repo_id AND l.external_id=p.pr_id::text AND l.released_at IS NULL)) DESC, p.next_reconcile_at NULLS FIRST LIMIT $3`, [companyId, nowIso, limit]);
     return rows.map(prFromRow);
   }
   /** An object that fell out of scope stops being refreshed. */
@@ -90,36 +104,70 @@ export class Store {
          source=CASE WHEN EXCLUDED.source='verified_created' THEN EXCLUDED.source ELSE ${NS}.link.source END,
          author_agent_id=CASE WHEN EXCLUDED.source='verified_created' THEN EXCLUDED.author_agent_id ELSE ${NS}.link.author_agent_id END,
          created_by_run_id=CASE WHEN EXCLUDED.source='verified_created' THEN EXCLUDED.created_by_run_id ELSE ${NS}.link.created_by_run_id END`,
-      [l.id, l.companyId, l.issueId, l.kind, l.org, l.projectId, l.repoId, l.externalId, l.source, l.confidence, l.authorAgentId ?? null, l.runId ?? null, nowIso]);
+      [l.id, l.companyId, l.issueId, l.kind, l.org, l.projectId.toLowerCase(), l.repoId, l.externalId, l.source, l.confidence, l.authorAgentId ?? null, l.runId ?? null, nowIso]);
     return r.rowCount > 0;
   }
   /** Record who wrote a pull request that was opened by hand. Only sets an author where none is recorded for the whole pull request. */
   async claimAuthor(companyId: string, issueId: string, org: string, projectId: string, repoId: string, prId: string, agentId: string): Promise<'claimed' | 'already_recorded'> {
-    const taken = await this.db.query<{ n: string }>(`SELECT count(*)::text n FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND lower(org)=lower($2) AND project_id=$3 AND repo_id=$4 AND external_id=$5 AND author_agent_id IS NOT NULL`, [companyId, org, projectId, repoId, prId]);
+    const taken = await this.db.query<{ n: string }>(`SELECT count(*)::text n FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND external_id=$5 AND author_agent_id IS NOT NULL`, [companyId, org, projectId, repoId, prId]);
     if (Number(taken[0]?.n ?? 0) > 0) return 'already_recorded';
-    const prTaken = await this.db.query<{ n: string }>(`SELECT count(*)::text n FROM ${NS}.pr_author WHERE company_id=$1 AND lower(org)=lower($2) AND project_id=$3 AND repo_id=$4 AND pr_id=$5 AND author_agent_id<>$6`, [companyId, org, projectId, repoId, prId, agentId]);
+    const prTaken = await this.db.query<{ n: string }>(`SELECT count(*)::text n FROM ${NS}.pr_author WHERE company_id=$1 AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND pr_id=$5 AND author_agent_id<>$6`, [companyId, org, projectId, repoId, prId, agentId]);
     if (Number(prTaken[0]?.n ?? 0) > 0) return 'already_recorded';
-    const r = await this.db.execute(`UPDATE ${NS}.link SET author_agent_id=$7, source='adopted' WHERE company_id=$1 AND issue_id=$2 AND kind='pull_request' AND lower(org)=lower($3) AND project_id=$4 AND repo_id=$5 AND external_id=$6 AND author_agent_id IS NULL`, [companyId, issueId, org, projectId, repoId, prId, agentId]);
+    const r = await this.db.execute(`UPDATE ${NS}.link SET author_agent_id=$7, source='adopted' WHERE company_id=$1 AND issue_id=$2 AND kind='pull_request' AND lower(org)=lower($3) AND lower(project_id)=lower($4) AND repo_id=$5 AND external_id=$6 AND author_agent_id IS NULL`, [companyId, issueId, org, projectId, repoId, prId, agentId]);
     return r.rowCount > 0 ? 'claimed' : 'already_recorded';
   }
   /** The first author recorded for a pull request, or null. Holds no task ID. */
   async prAuthor(companyId: string, org: string, projectId: string, repoId: string, prId: string): Promise<{ agentId: string; at: string } | null> {
-    const r = (await this.db.query<{ author_agent_id: string; recorded_at: Date | string }>(`SELECT author_agent_id,recorded_at FROM ${NS}.pr_author WHERE company_id=$1 AND lower(org)=lower($2) AND project_id=$3 AND repo_id=$4 AND pr_id=$5`, [companyId, org, projectId, repoId, prId]))[0];
+    const r = (await this.db.query<{ author_agent_id: string; recorded_at: Date | string }>(`SELECT author_agent_id,recorded_at FROM ${NS}.pr_author WHERE company_id=$1 AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND pr_id=$5 ORDER BY recorded_at LIMIT 1`, [companyId, org, projectId, repoId, prId]))[0];
     return r ? { agentId: String(r.author_agent_id), at: iso(r.recorded_at) ?? '' } : null;
+  }
+  /** All active recorded authors for the exact pull request scope, independent of display-link deduplication. */
+  async authorsForObject(companyId: string, org: string, projectId: string, repoId: string, prId: string): Promise<string[]> {
+    const rows = await this.db.query<{ author_agent_id: string }>(`SELECT DISTINCT author_agent_id FROM (SELECT author_agent_id FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND external_id=$5 AND released_at IS NULL AND author_agent_id IS NOT NULL UNION SELECT author_agent_id FROM ${NS}.pr_author WHERE company_id=$1 AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND pr_id=$5::integer) authors ORDER BY author_agent_id`, [companyId, org, projectId, repoId, prId]);
+    return rows.map((r) => r.author_agent_id);
+  }
+  /** Recorded authors held by active link rows only, for the exact pull request scope. Reads every case variant of the project id and never the deduplicated display view or the pr_author ledger. */
+  async linkAuthorsForObject(companyId: string, org: string, projectId: string, repoId: string, prId: string): Promise<string[]> {
+    const rows = await this.db.query<{ author_agent_id: string }>(`SELECT DISTINCT author_agent_id FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND external_id=$5 AND released_at IS NULL AND author_agent_id IS NOT NULL ORDER BY author_agent_id`, [companyId, org, projectId, repoId, prId]);
+    return rows.map((r) => r.author_agent_id);
+  }
+  /**
+   * The authority facts of one pull request and the verdicts on its exact commit, in ONE statement: one database snapshot, so the authors and the verdicts a
+   * decision compares were true at the same instant. Authors are the active link authors and the pr_author ledger for the exact scope (the same rule as
+   * authorsForObject); prAuthorId is the first ledger author (the rule of prAuthor); verdicts are every verdict on this commit, oldest first (verdictsFor).
+   * Two statements would not do: a write between them could leave a reviewer counted as independent after becoming an author.
+   */
+  async authorityAndVerdicts(companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string): Promise<AuthorityFacts> {
+    const rows = await this.db.query<{ authors: string[] | null; first_author: string | null; verdicts: Array<{ agent_id: string; verdict_function: string; vote: number; at: string }> | null }>(
+      `SELECT
+         (SELECT COALESCE(json_agg(a ORDER BY a), '[]'::json) FROM (
+            SELECT author_agent_id AS a FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND external_id=$5::text AND released_at IS NULL AND author_agent_id IS NOT NULL
+            UNION SELECT author_agent_id FROM ${NS}.pr_author WHERE company_id=$1 AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND pr_id=$6::integer
+          ) authors) AS authors,
+         (SELECT author_agent_id FROM ${NS}.pr_author WHERE company_id=$1 AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND pr_id=$6::integer ORDER BY recorded_at LIMIT 1) AS first_author,
+         (SELECT COALESCE(json_agg(json_build_object('agent_id', agent_id, 'verdict_function', verdict_function, 'vote', vote, 'at', to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')) ORDER BY at, id), '[]'::json)
+            FROM ${NS}.verdict WHERE company_id=$1 AND project_id=$7 AND repo_id=$4 AND pr_id=$6::integer AND commit_id=$8) AS verdicts`,
+      [companyId, org, projectId, repoId, String(prId), prId, projectId, commit]);
+    const r = rows[0];
+    return {
+      authors: (r?.authors ?? []).map(String),
+      prAuthorId: r?.first_author == null ? null : String(r.first_author),
+      verdicts: (r?.verdicts ?? []).map((v) => ({ agentId: v.agent_id, fn: v.verdict_function, vote: Number(v.vote), at: v.at })),
+    };
   }
   /** Record the author of a pull request. The first author stays; never overwrite. Returns whether this call recorded it. */
   async recordPrAuthor(companyId: string, org: string, projectId: string, repoId: string, prId: string, agentId: string, nowIso: string): Promise<'recorded' | 'already_recorded'> {
     const existing = await this.prAuthor(companyId, org, projectId, repoId, prId);
     if (existing) return 'already_recorded';
     const r = await this.db.execute(`INSERT INTO ${NS}.pr_author (company_id,org,project_id,repo_id,pr_id,author_agent_id,recorded_at) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (company_id,org,project_id,repo_id,pr_id) DO NOTHING`,
-      [companyId, org, projectId, repoId, prId, agentId, nowIso]);
+      [companyId, org.toLowerCase(), projectId.toLowerCase(), repoId, prId, agentId, nowIso]);
     return r.rowCount > 0 ? 'recorded' : 'already_recorded';
   }
   async linksForIssue(companyId: string, issueId: string): Promise<LinkRow[]> {
-    return (await this.db.query(`SELECT * FROM ${NS}.link WHERE company_id=$1 AND issue_id=$2 AND released_at IS NULL ORDER BY created_at`, [companyId, issueId])).map(linkFromRow);
+    return (await this.db.query(`WITH ranked AS (SELECT id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,author_agent_id,created_by_run_id,released_at,created_at,last_seen_at, ROW_NUMBER() OVER (PARTITION BY company_id, issue_id, kind, org, lower(project_id), repo_id, external_id ORDER BY (author_agent_id IS NOT NULL) DESC, (source='verified_created') DESC, (confidence='exact') DESC, (project_id=lower(project_id)) DESC, created_at, id) AS rn, MIN(created_at) OVER (PARTITION BY company_id, issue_id, kind, org, lower(project_id), repo_id, external_id) AS first_created, BOOL_OR(confidence='exact') OVER (PARTITION BY company_id, issue_id, kind, org, lower(project_id), repo_id, external_id) AS any_exact FROM ${NS}.link WHERE company_id=$1 AND issue_id=$2 AND released_at IS NULL) SELECT id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,CASE WHEN any_exact THEN 'exact' ELSE confidence END AS confidence,author_agent_id,created_by_run_id,released_at,created_at,last_seen_at FROM ranked WHERE rn=1 ORDER BY first_created, id`, [companyId, issueId])).map(linkFromRow);
   }
   async linksForObject(companyId: string, kind: LinkRow['kind'], org: string, projectId: string, repoId: string, externalId: string): Promise<LinkRow[]> {
-    return (await this.db.query(`SELECT * FROM ${NS}.link WHERE company_id=$1 AND kind=$2 AND lower(org)=lower($3) AND project_id=$4 AND repo_id=$5 AND external_id=$6 AND released_at IS NULL`, [companyId, kind, org, projectId, repoId, externalId])).map(linkFromRow);
+    return (await this.db.query(`WITH ranked AS (SELECT id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,author_agent_id,created_by_run_id,released_at,created_at,last_seen_at, ROW_NUMBER() OVER (PARTITION BY company_id, issue_id, kind, org, repo_id, external_id ORDER BY (author_agent_id IS NOT NULL) DESC, (source='verified_created') DESC, (confidence='exact') DESC, (project_id=lower(project_id)) DESC, created_at, id) AS rn, MIN(created_at) OVER (PARTITION BY company_id, issue_id, kind, org, repo_id, external_id) AS first_created, BOOL_OR(confidence='exact') OVER (PARTITION BY company_id, issue_id, kind, org, repo_id, external_id) AS any_exact FROM ${NS}.link WHERE company_id=$1 AND kind=$2 AND lower(org)=lower($3) AND lower(project_id)=lower($4) AND repo_id=$5 AND external_id=$6 AND released_at IS NULL) SELECT id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,CASE WHEN any_exact THEN 'exact' ELSE confidence END AS confidence,author_agent_id,created_by_run_id,released_at,created_at,last_seen_at FROM ranked WHERE rn=1 ORDER BY first_created, id`, [companyId, kind, org, projectId, repoId, externalId])).map(linkFromRow);
   }
 
   /** The applied ado_pipeline_run_create action that queued this Azure DevOps run, if exactly one did. Reads the ledger only. */
@@ -257,8 +305,8 @@ export class Store {
 export async function prsForBuild(db: Db, companyId: string, projectId: string, sourceBranch: string): Promise<Array<{ repoId: string; prId: number }>> {
   const m = /^refs\/pull\/(\d+)\/(?:merge|head)$/.exec(sourceBranch);
   const rows = m
-    ? await db.query<{ repo_id: string; pr_id: number }>(`SELECT repo_id, pr_id FROM ${NS}.pull_request WHERE company_id=$1 AND project_id=$2 AND pr_id=$3 AND terminal=false`, [companyId, projectId, Number(m[1])])
-    : await db.query<{ repo_id: string; pr_id: number }>(`SELECT repo_id, pr_id FROM ${NS}.pull_request WHERE company_id=$1 AND project_id=$2 AND source_ref=$3 AND terminal=false`, [companyId, projectId, sourceBranch]);
+    ? await db.query<{ repo_id: string; pr_id: number }>(`SELECT repo_id, pr_id FROM ${NS}.pull_request WHERE company_id=$1 AND lower(project_id)=lower($2) AND pr_id=$3 AND terminal=false`, [companyId, projectId, Number(m[1])])
+    : await db.query<{ repo_id: string; pr_id: number }>(`SELECT repo_id, pr_id FROM ${NS}.pull_request WHERE company_id=$1 AND lower(project_id)=lower($2) AND source_ref=$3 AND terminal=false`, [companyId, projectId, sourceBranch]);
   return rows.map((r) => ({ repoId: r.repo_id, prId: Number(r.pr_id) }));
 }
 

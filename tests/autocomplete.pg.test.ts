@@ -1307,6 +1307,75 @@ test('light gate: the send guard re-reads verdicts and does not count the record
   assert.ok(await guardRefusal('verdict_missing'), 'the refusal at the guard is recorded as unsent');
 });
 
+// ALR-688 (synthetic fixtures, fake provider): the last send check re-reads complete scoped authorship. The reviewer's verdict is counted by the first decision,
+// which writes the applying evaluation. Only then does the reviewer become an author (a link on another issue, so not the binding link). The last check must
+// not count the verdict: nothing is sent, and the refusal is recorded as unsent.
+test('final send check: a reviewer who becomes an author after the applying evaluation is not counted, so nothing is sent', async t => {
+  if (skip(t)) return;
+  const f = await lightPr('ALRAA-9302');
+  await f.vote(REVIEWER_AGENT, 10);
+  assert.equal(f.armed.error, undefined, JSON.stringify(f.armed));
+  const realSet = AutoCompleteStore.prototype.setEvaluation;
+  const realFacts = svc.store.authorityAndVerdicts.bind(svc.store);
+  let applying = false; let landed = false;
+  AutoCompleteStore.prototype.setEvaluation = async function (this: AutoCompleteStore, ...args: Parameters<AutoCompleteStore['setEvaluation']>) {
+    await realSet.apply(this, args);
+    if (args[5].includes('applying')) applying = true;
+  };
+  svc.store.authorityAndVerdicts = async (...args: Parameters<typeof realFacts>) => {
+    if (applying && !landed) {
+      landed = true;
+      const other = addIssue(h!, 'ALRAA-9303');
+      await svc.store.addLink({ id: randomUUID(), companyId: COMPANY, issueId: other.id, kind: 'pull_request', org: fake.org, projectId: fake.project.id, repoId: 'rk',
+        externalId: String(PR), source: 'verified_created', confidence: 'exact', authorAgentId: REVIEWER_AGENT }, new Date(h!.now.t).toISOString());
+    }
+    return realFacts(...args);
+  };
+  try { await tick(); } finally { AutoCompleteStore.prototype.setEvaluation = realSet; svc.store.authorityAndVerdicts = realFacts; }
+  assert.equal(applying, true, 'fixture: the first decision counted the reviewer, so the applying evaluation was written');
+  assert.equal(landed, true, 'fixture: the reviewer became an author before the last check');
+  assert.equal(patches().length, 0, 'nothing was sent on the reviewer verdict');
+  assert.equal((await stateOf()).state, 'armed');
+  assert.equal((await stateOf()).reason_code, 'verdict_missing');
+  assert.ok(await guardRefusal('verdict_missing'), 'the refusal at the guard is recorded as unsent');
+});
+
+// ALR-688 (synthetic fixtures, fake provider): the same final check, when the late author is recorded only in the pr_author ledger (no link carries it). The
+// reviewer's verdict is counted by the first decision; the ledger record lands before the last read, and the one scoped read must already see it.
+test('final send check: a reviewer recorded only in pr_author after the applying evaluation is not counted, so nothing is sent', async t => {
+  if (skip(t)) return;
+  h!.configs.set(COMPANY, lightCfg());
+  pr(PR); build(PR); green(PR);
+  const issue = addIssue(h!, 'ALRAA-9305', { status: 'in_progress', assigneeAgentId: OPERATOR_AGENT });
+  const linked = await run('ado_link_create', { issueId: issue.id, kind: 'pull_request', externalId: PR, repository: 'KippiOwl' }, ctx(OPERATOR_AGENT));
+  assert.equal(linked.error, undefined, JSON.stringify(linked));
+  await svc.store.addVerdict({ id: randomUUID(), companyId: COMPANY, org: 'alroze', projectId: fake.project.id, repoId: 'rk', prId: PR,
+    commit: H0, iteration: 1, agentId: REVIEWER_AGENT, fn: 'techlead', vote: 10, runId: randomUUID(), at: new Date(h!.now.t).toISOString() });
+  const armed = await run(ARM, { prId: PR, repository: 'KippiOwl', issueId: issue.id, reason: 'staging' }, ctx(OPERATOR_AGENT));
+  assert.equal(armed.error, undefined, JSON.stringify(armed));
+  const realSet = AutoCompleteStore.prototype.setEvaluation;
+  const realFacts = svc.store.authorityAndVerdicts.bind(svc.store);
+  let applying = false; let landed = false;
+  AutoCompleteStore.prototype.setEvaluation = async function (this: AutoCompleteStore, ...args: Parameters<AutoCompleteStore['setEvaluation']>) {
+    await realSet.apply(this, args);
+    if (args[5].includes('applying')) applying = true;
+  };
+  svc.store.authorityAndVerdicts = async (...args: Parameters<typeof realFacts>) => {
+    if (applying && !landed) {
+      landed = true;
+      await svc.store.recordPrAuthor(COMPANY, 'alroze', fake.project.id, 'rk', String(PR), REVIEWER_AGENT, new Date(h!.now.t).toISOString());
+    }
+    return realFacts(...args);
+  };
+  try { await tick(); } finally { AutoCompleteStore.prototype.setEvaluation = realSet; svc.store.authorityAndVerdicts = realFacts; }
+  assert.equal(applying, true, 'fixture: the first decision counted the reviewer, so the applying evaluation was written');
+  assert.equal(landed, true, 'fixture: the reviewer was recorded as author before the last check');
+  assert.equal(patches().length, 0, 'nothing was sent on the reviewer verdict');
+  assert.equal((await stateOf()).state, 'armed');
+  assert.equal((await stateOf()).reason_code, 'verdict_missing');
+  assert.ok(await guardRefusal('verdict_missing'), 'the refusal at the guard is recorded as unsent');
+});
+
 // ALR-687: the recorded PR author (pr_author) is an author for auto-complete authority, not only the binding link's author. A pull request opened from a
 // private checkout has the author recorded there even when no exact link carries one.
 test('authority: a PR whose author is recorded only in pr_author, with an exact link that carries no author, arms and completes', async t => {

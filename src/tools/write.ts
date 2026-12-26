@@ -91,7 +91,7 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
   }
 
   async function ownPr(run: RunCtx, projectId: string, repoId: string, prId: number): Promise<boolean> {
-    const rows = await host.db.query<{ n: string }>(`SELECT count(*)::text n FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND project_id=$2 AND repo_id=$3 AND external_id=$4 AND source IN ('created','verified_created','adopted')`, [run.companyId, projectId, repoId, String(prId)]);
+    const rows = await host.db.query<{ n: string }>(`SELECT count(*)::text n FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND lower(project_id)=lower($2) AND repo_id=$3 AND external_id=$4 AND source IN ('created','verified_created','adopted')`, [run.companyId, projectId, repoId, String(prId)]);
     return Number(rows[0]?.n ?? 0) > 0;
   }
 
@@ -166,10 +166,8 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
     if (cfg.review.requireIndependentReviewer) {
       const reviewerId = await identityId(svc, run.companyId, cfg, 'reviewer');
       if (snap.createdById && snap.createdById === reviewerId) await refuse('self_review', 'The reviewer identity opened this pull request');
-      const links = await svc.store.linksForObject(run.companyId, 'pull_request', snap.org, snap.projectId, snap.repoId, String(snap.prId));
-      const prAuthor = await svc.store.prAuthor(run.companyId, snap.org, snap.projectId, snap.repoId, String(snap.prId));
-      const authorIds = new Set([...links.map((l) => l.authorAgentId), prAuthor?.agentId].filter((x): x is string => !!x).map((x) => x.toLowerCase()));
-      if (authorIds.has(run.agentId.toLowerCase())) await refuse('self_review', 'You authored this pull request and cannot review it');
+      const authors = await svc.store.authorsForObject(run.companyId, snap.org, snap.projectId, snap.repoId, String(snap.prId));
+      if (authors.some((id) => id.toLowerCase() === run.agentId.toLowerCase())) await refuse('self_review', 'You authored this pull request and cannot review it');
     }
     if (!verdictFunctions.length) await refuse('not_a_verdict_function', 'No vote was posted because you are not registered in an approval verdict function. Use ado_pr_comment_post to leave review feedback');
     // Persist the current iteration first: the iteration effect (status pending) must happen BEFORE our verdict, never overwrite it.
