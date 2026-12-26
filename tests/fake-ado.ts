@@ -90,7 +90,9 @@ export class FakeAdo {
   queueGate: Promise<void> | null = null;
   permBits = new Map<string, number>();
   nextId = 1000; tokenIssued = 0; org = 'acme';
-  project = { id: '11111111-1111-4111-8111-111111111111', name: 'Platform' };
+  // With letters, unlike an all-digit id, so a case mismatch between a configured project id and the one ADO
+  // reports is visible; kept lower-case, the canonical form every comparison in the code base assumes.
+  project = { id: 'abcdefab-cdef-4cde-8cde-abcdefabcdef', name: 'Platform' };
   states: Record<string, Record<string, string>> = { Task: { New: 'Proposed', Active: 'InProgress', Resolved: 'Resolved', Closed: 'Completed', Removed: 'Removed' } };
 
   async start(): Promise<this> {
@@ -129,9 +131,11 @@ export class FakeAdo {
     const path = url.pathname;
     this.calls.push({ method: req.method ?? 'GET', path, query: url.searchParams, auth, body });
     const send = (status: number, data?: unknown, headers: Record<string, string> = {}) => {
-      res.statusCode = status; for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
-      if (Buffer.isBuffer(data)) { res.setHeader('content-type', 'application/zip'); res.end(data); }
-      else if (typeof data === 'string') { res.setHeader('content-type', 'text/plain'); res.end(data); } else { res.setHeader('content-type', 'application/json'); res.end(data === undefined ? '' : JSON.stringify(data)); }
+      res.statusCode = status;
+      const hasType = Object.prototype.hasOwnProperty.call(headers, 'content-type');
+      for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
+      if (Buffer.isBuffer(data)) { if (!hasType) res.setHeader('content-type', 'application/zip'); res.end(data); }
+      else if (typeof data === 'string') { if (!hasType) res.setHeader('content-type', 'text/plain'); res.end(data); } else { if (!hasType) res.setHeader('content-type', 'application/json'); res.end(data === undefined ? '' : JSON.stringify(data)); }
     };
     const m = /^\/login\/([^/]+)\/oauth2\/v2\.0\/token$/.exec(path);
     if (m) {

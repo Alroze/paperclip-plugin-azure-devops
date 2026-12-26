@@ -43,6 +43,7 @@ export function makeReadTools(svc: Service) {
     const issue = await svc.issueForRun(run.companyId, run.agentId, str(a.issueId), run.runId);
     if (!issue) throw new ToolError('no_issue', 'Give issueId: this run has no single in-progress issue');
     const links = await svc.store.linksForIssue(run.companyId, issue.id);
+    const name = 'hidden' in issue ? issue.id : issue.identifier;
     const out: unknown[] = []; const steps: unknown[] = [];
     for (const l of links) {
       if (l.kind === 'pull_request') {
@@ -55,7 +56,7 @@ export function makeReadTools(svc: Service) {
         out.push({ kind: l.kind, id: Number(l.externalId), state: w?.state ?? 'not_synced', stateCategory: w?.stateCategory ?? null, confidence: l.confidence });
       } else out.push({ kind: l.kind, id: Number(l.externalId) });
     }
-    return { content: `${links.length} Azure DevOps object(s) linked to ${issue.identifier}.`, data: { issue: issue.identifier, links: out, nextSteps: steps } };
+    return { content: `${links.length} Azure DevOps object(s) linked to ${name}.`, data: { issue: name, links: out, nextSteps: steps } };
   }
 
   async function prGet(a: A, run: RunCtx): Promise<ToolOut> {

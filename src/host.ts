@@ -10,6 +10,8 @@ export interface Db {
 export class ChildCreateNotSent extends Error {}
 
 export interface IssueRef { id: string; identifier: string; status: string; assigneeAgentId: string | null; title?: string; description?: string; parentId?: string | null }
+/** A task this run checked out that the host hides or cannot read: only its id, for internal binding. Never a key or a title. */
+export interface HiddenCheckout { id: string; hidden: true }
 export interface InteractionState { id: string; status: string; outcome: string | null; resolvedByUserId: string | null; resolvedByAgentId: string | null }
 export interface Logger { info(m: string, meta?: Record<string, unknown>): void; warn(m: string, meta?: Record<string, unknown>): void; error(m: string, meta?: Record<string, unknown>): void }
 
@@ -37,8 +39,8 @@ export interface Host {
     /** Issues that block this issue (blocked-by relations). Throws when they cannot be read: callers must fail closed. Needs the issue.relations.read capability. */
     blockers(companyId: string, issueId: string): Promise<Array<{ id: string; identifier: string; status: string }>>;
     inProgressFor(companyId: string, agentId: string): Promise<IssueRef[]>;
-    /** The issue this heartbeat run has checked out (an in-progress issue of the agent), if any. */
-    checkedOutBy(companyId: string, agentId: string, runId: string): Promise<IssueRef | null>;
+    /** The issue this heartbeat run has checked out (an in-progress issue of the agent), if any. A hidden one is returned as its id only, not as null: the run still has a checkout. */
+    checkedOutBy(companyId: string, agentId: string, runId: string): Promise<IssueRef | HiddenCheckout | null>;
     comment(companyId: string, issueId: string, body: string): Promise<void>;
     setStatus(companyId: string, issueId: string, status: string): Promise<void>;
     wake(companyId: string, issueId: string, reason: string, idempotencyKey: string): Promise<void>;

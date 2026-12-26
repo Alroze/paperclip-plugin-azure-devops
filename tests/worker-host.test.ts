@@ -37,3 +37,14 @@ test('readCard: every way the host can answer has its own reason, and a readable
   assert.deepEqual(await read(open, async () => [{ ...row, id: 'other' }]), { problem: 'card_not_found' });
   assert.deepEqual(await read(open, async () => [row], null), { problem: 'card_not_found' });
 });
+
+test('checkedOutBy: the database only finds the id; a task the host hides or cannot read comes back as its id alone', async () => {
+  const query = async () => [{ id: T, identifier: 'KEY-1', status: 'in_progress', assignee_agent_id: 'a', title: 'Private title' }];
+  const checkedOut = (get: unknown, rows: typeof query = query) => createHost({ issues: { get } } as never, { query: rows } as never).issues.checkedOutBy(C, 'a', 'r');
+  assert.deepEqual(await checkedOut(async () => null), { id: T, hidden: true });
+  assert.deepEqual(await checkedOut(fails), { id: T, hidden: true });
+  const shown = await checkedOut(async () => ({ id: T, identifier: 'KEY-1', status: 'in_progress', title: 'From the host' }));
+  assert.ok(shown && !('hidden' in shown));
+  assert.equal(shown.title, 'From the host');
+  assert.equal(await checkedOut(fails, async () => []), null);
+});

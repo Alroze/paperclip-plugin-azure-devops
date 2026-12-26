@@ -192,3 +192,43 @@ check('an issue named by the branch or title is used only when the host lets the
     assert.ok(reads.length > 0 && reads.every(([id, company]) => id === NAMED && company === COMPANY), 'the host was asked');
   }
 });
+
+// The run checked out a task the host does not show. The same agent also has an open task in progress, and the branch names another one.
+async function hiddenCheckout(fn: (hidden: string, context: ReturnType<typeof run>) => Promise<void>): Promise<void> {
+  const hidden = randomUUID(); const context = run();
+  await database!.pg.query('ALTER TABLE public.issues ADD COLUMN IF NOT EXISTS checkout_run_id uuid, ADD COLUMN IF NOT EXISTS execution_run_id uuid');
+  await database!.pg.query(`INSERT INTO public.issues (id, company_id, identifier, status, assignee_agent_id, title, checkout_run_id) VALUES ($1,$2,'PRIV-7','in_progress',$3,'Hidden title',$4)`, [hidden, COMPANY, AUTHOR_AGENT, context.runId]);
+  try { await fn(hidden, context); } finally { await database!.pg.query('DELETE FROM public.issues WHERE id=$1', [hidden]); }
+}
+
+check('a hidden checked-out task: the pull request is opened without it, and no other task takes its place', () => hiddenCheckout(async (hidden, context) => {
+  const before = await store.linksForIssue(COMPANY, ISSUE);
+  const result = await worker.executeTool('ado_pr_create', { repository: 'KippiOwl', sourceBranch: 'alice/test-16-hidden-checkout', title: 'Checkout privacy' }, context);
+  assert.equal(result.error, undefined, JSON.stringify(result));
+  const data = result.data as { prId: number; created: boolean; linkedIssue: string | null; warning?: string };
+  assert.equal(data.created, true);
+  assert.equal(data.linkedIssue, null);
+  assert.equal(data.warning, 'no_issue_link');
+  const written = `${fake.prs.get(data.prId)!.title}\n${fake.prs.get(data.prId)!.description}`;
+  assert.doesNotMatch(written, /PRIV-7|Hidden title|TEST-15|TEST-16/);
+  assert.ok(!written.includes(hidden) && !written.includes(ISSUE) && !written.includes(NAMED));
+  assert.doesNotMatch(JSON.stringify(result), /PRIV-7|Hidden title/);
+  assert.deepEqual(await store.linksForIssue(COMPANY, hidden), []);
+  assert.deepEqual(await store.linksForIssue(COMPANY, ISSUE), before);
+  // Pull request sync still links an open task that the branch itself names, for every pull request; PR creation adds nothing to it.
+  assert.ok((await store.linksForIssue(COMPANY, NAMED)).filter((link) => link.externalId === String(data.prId)).every((link) => link.source === 'branch'));
+}));
+
+check('a hidden checked-out task: linking is refused, and its links are still listed by id', () => hiddenCheckout(async (hidden, context) => {
+  const before = await store.linksForIssue(COMPANY, ISSUE);
+  const refused = await worker.executeTool('ado_link_create', { kind: 'pull_request', externalId: 923, repository: 'KippiOwl' }, context);
+  assert.equal(refused.error, 'no_issue', JSON.stringify(refused));
+  assert.deepEqual(await store.linksForIssue(COMPANY, hidden), []);
+  assert.deepEqual(await store.linksForIssue(COMPANY, ISSUE), before);
+  await store.addLink({ id: randomUUID(), companyId: COMPANY, issueId: hidden, kind: 'build', org: fake.org, projectId: fake.project.id, repoId: '', externalId: '77', source: 'tool', confidence: 'exact' }, new Date().toISOString());
+  const listed = await worker.executeTool('ado_link_list', {}, context);
+  assert.equal(listed.error, undefined, JSON.stringify(listed));
+  assert.deepEqual((listed.data as { issue: string; links: unknown[] }).links, [{ kind: 'build', id: 77 }]);
+  assert.equal((listed.data as { issue: string }).issue, hidden);
+  assert.doesNotMatch(JSON.stringify(listed), /PRIV-7|Hidden title|TEST-15/);
+}));

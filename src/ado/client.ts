@@ -173,8 +173,8 @@ export class AdoClient {
       if (res.status === 203 || (res.status >= 300 && res.status < 500 && res.status !== 408)) refused?.();
       this.gate.record(res.headers);
       if (res.status === 304 && opts.allowNotModified) return { status: 304, data: undefined as T, etag: opts.etag ?? null, headers: res.headers };
-      // ADO answers a bad credential with 401, or with a 203/302 sign-in page. Never follow it.
-      if (res.status === 401 || res.status === 203 || res.status === 302 || (!opts.raw && (res.headers.get('content-type') ?? '').includes('text/html'))) {
+      // ADO answers a bad credential with 401, or with a 203/3xx sign-in page. Never follow it.
+      if (res.status === 401 || res.status === 203 || res.status >= 300 && res.status < 400 || (!opts.raw && (res.headers.get('content-type') ?? '').includes('text/html') && res.status < 500 && res.status !== 408)) {
         if (this.deps.authHeader || this.identity.kind === 'entra') this.invalidateToken();
         throw new AdoError('ado_auth', 401, `${this.role}: Azure DevOps rejected the credential`);
       }

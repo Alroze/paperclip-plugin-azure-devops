@@ -110,7 +110,7 @@ ok('ALR-688: scoped author attribution includes every case-variant author while 
   const authors = await svc.store.authorsForObject(COMPANY, fake.org, fake.project.id.toUpperCase(), 'r1', '9889');
   assert.equal(display.length, 1);
   assert.deepEqual(new Set(authors.map((id) => id.toLowerCase())), new Set([AUTHOR_AGENT, secondAuthor].map((id) => id.toLowerCase())));
-  const eligibleVerdicts = independentVerdicts([{ fn: 'review', agentId: secondAuthor, vote: 10, at: now }], display, undefined, authors);
+  const eligibleVerdicts = independentVerdicts([{ fn: 'review', agentId: secondAuthor, vote: 10, at: now }], display, undefined, null, authors);
   assert.deepEqual(eligibleVerdicts, [], 'a case-variant author cannot supply an independent approval verdict');
 });
 

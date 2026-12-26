@@ -8,10 +8,8 @@
 //   but those agents are NOT registered in the live verdictFunctions config (history: CEO decision ALR-230/231/232
 //   registered QA Engineer/Security Engineer instead).
 //
-// Fix scope: make the silent skip visible in prReview — when the posting agent is registered in NO verdictFunctions
-// list, the tool response carries verdictRegistered:false. When vote >= 5, a short sentence is also appended to the
-// content string. Gate semantics unchanged, no rows recorded for unregistered agents, functionSatisfied untouched.
-// Live config alignment is NOT our scope.
+// Current safeguard: an agent registered in no verdictFunctions list is refused before any review mutation.
+// The exact-head ledger and gate behavior for registered agents remains unchanged.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -73,9 +71,9 @@ ok('ALR-595 T1: registered agents verdict on exact head -> gate ready:true with 
   assert.ok(factsData.verdicts.length >= 2, `Expected >= 2 verdicts, got ${factsData.verdicts.length}: ${JSON.stringify(factsData.verdicts)}`);
 });
 
-// T2: unregistered agent posts vote 10 -> verdictRegistered:false, content warning, gate still ready:false
+// T2: unregistered agent's vote is refused and no review mutation occurs
 // verdictFunctions lists are populated with OTHER agents (per-agent attribution), matching the reported incident.
-ok('ALR-595 T2: unregistered agent verdict -> verdictRegistered:false, content warning, gate still ready:false', async () => {
+ok('ALR-595 T2: unregistered agent verdict is refused before any write', async () => {
   // Lists populated with other agents; REVIEWER_AGENT and SECURITY are NOT registered anywhere.
   setMode({
     mode: 'approvers',
@@ -86,17 +84,16 @@ ok('ALR-595 T2: unregistered agent verdict -> verdictRegistered:false, content w
 
   const { prId } = await readyPr('ENG-595-t2', 'alice/eng-595-t2');
 
-  const r1 = await review(prId, REVIEWER_AGENT);
-  assert.equal(r1.error, undefined, JSON.stringify(r1));
-  assert.ok(data(r1).verdictRegistered === false, `unregistered agent should set verdictRegistered:false, got ${JSON.stringify(data(r1))}`);
-  assert.ok(String(r1.content).includes('not registered in any verdict function'),
-    `content should warn about unregistered reviewer, got: ${r1.content}`);
-
-  const r2 = await review(prId, SECURITY, 5);
-  assert.equal(r2.error, undefined, JSON.stringify(r2));
-  assert.ok(data(r2).verdictRegistered === false, `unregistered agent should set verdictRegistered:false, got ${JSON.stringify(data(r2))}`);
-  assert.ok(String(r2.content).includes('not registered in any verdict function'),
-    `content should warn about unregistered reviewer, got: ${r2.content}`);
+  for (const agent of [REVIEWER_AGENT, SECURITY]) {
+    const before = fake.calls.length;
+    const result = await review(prId, agent);
+    assert.equal(result.error, 'not_a_verdict_function', JSON.stringify(result));
+    assert.match(String(result.content), /No vote was posted/);
+    assert.match(String(result.content), /ado_pr_comment_post/);
+    assert.equal(fake.calls.slice(before).filter((call) => ['PUT', 'POST', 'PATCH'].includes(call.method)).length, 0);
+  }
+  assert.equal(fake.prs.get(prId)!.reviewers.length, 0);
+  assert.equal(fake.prs.get(prId)!.threads.length, 0);
 
   // Gate still reports ready:false, verdicts:[] — no weakening of gate semantics
   const facts = await run('ado_pr_approval_get', { prId, repository: 'widgets' }, ctx(CEO));
