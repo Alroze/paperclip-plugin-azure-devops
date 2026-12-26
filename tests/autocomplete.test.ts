@@ -1,9 +1,15 @@
 // Scoped head-bound auto-complete (ALRAA-3157): the pure rules, the scope, the configuration. No database, no Azure DevOps.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import type { AdoApi } from '../src/ado/api.ts';
+import type { PrSnapshot } from '../src/ado/model.ts';
+import { settleAutoComplete } from '../src/autocomplete/engine.ts';
+import { AutoCompleteStore, type RequestRow } from '../src/autocomplete/store.ts';
 import { AUTOCOMPLETE_FIXED, autoCompleteOf, parseConfig, validateConfig, type Config } from '../src/config.ts';
 import { argsScopeRefusal, readiness, RETIRING_CODES, RESOLVED_THREAD_STATUSES, scopeRefusal, utcDayBounds, type ReadyFacts, type ScopeFacts } from '../src/autocomplete/model.ts';
 import { BOARD_ACCEPTED_INTERVAL, WITHDRAWN_TARGET_CONTROL } from '../src/autocomplete/target-control.ts';
+import type { Host } from '../src/host.ts';
+import type { Service } from '../src/service.ts';
 import { baseConfig } from './test-host.ts';
 import { FakeAdo } from './fake-ado.ts';
 
@@ -116,6 +122,84 @@ const cfgWith = (ac: Record<string, unknown>, roles: Record<string, string[]> = 
   approval: { mode: 'board', verdictFunctions: { security: [SECURITY] }, requiredVerdictFunctions: ['security'] },
   platformAdmin: { autoComplete: { ...ac } },
 }));
+
+for (const phase of ['readiness', 'send guard'] as const) {
+  for (const { label, recorded, votes, ready } of [
+    { label: 'author approval alone does not count', recorded: true, votes: [[AUTHOR, 10]], ready: false },
+    { label: 'author rejection does not block independent approval', recorded: false, votes: [[SECURITY, 10], [AUTHOR, -5]], ready: true },
+    { label: 'independent rejection still blocks approval', recorded: true, votes: [[SECURITY, 10], [REVIEWER, -5]], ready: false },
+  ] satisfies Array<{ label: string; recorded: boolean; votes: Array<[string, number]>; ready: boolean }>) {
+    test(`legacy ${phase}: ${label}`, async (t) => {
+      const cfg = cfgWith({ enabled: true });
+      cfg.approval.verdictFunctions.security = [AUTHOR, SECURITY, REVIEWER];
+      const snap: PrSnapshot = {
+        org: cfg.organization.name, projectId: cfg.projects[0]!.projectId, projectName: cfg.projects[0]!.name,
+        repoId: 'test-repo', repoName: AUTOCOMPLETE_FIXED.repository, prId: 1, url: 'https://example.invalid/pr/1',
+        title: 'Test PR', status: 'active', mergeStatus: 'succeeded', isDraft: false,
+        sourceRef: 'refs/heads/test', targetRef: AUTOCOMPLETE_FIXED.targetRef, createdById: 'test-identity',
+        lastMergeSourceCommit: H0, lastMergeCommit: '', iterationCount: 1, reviewers: [], policies: [],
+        reviewStatus: 'succeeded', terminal: false,
+      };
+      const row = {
+        id: 'test-request', repo_id: snap.repoId, pr_id: snap.prId, head_commit: H0, armed_by_agent_id: OPERATOR,
+        issue_id: 'test-issue', state: 'armed', reason_code: null, expires_at: new Date(NOW + 3600_000), dispatched_at: null,
+      } satisfies Partial<RequestRow>;
+      const initialVotes: Array<[string, number]> = [[SECURITY, 10]];
+      let ledger = phase === 'readiness' ? votes : initialVotes;
+      let recordedAuthor = phase === 'readiness' && recorded ? AUTHOR : null;
+      const asVerdicts = () => ledger.map(([agentId, vote], index) => ({
+        agentId, fn: 'security', vote, at: new Date(NOW - 1000 + index).toISOString(),
+      }));
+      const host = {
+        now: () => NOW, uuid: () => 'test-audit',
+        issues: { get: async () => ({ status: 'in_progress', assigneeAgentId: OPERATOR }) },
+        log: { warn: () => {} },
+      } as unknown as Host;
+      const startGuard = t.mock.fn(async (...[, , , , , beforeSend]: Parameters<AdoApi['completePr']>) => {
+        ledger = votes;
+        await beforeSend?.();
+        throw new Error('test completion cannot send');
+      });
+      const api = {
+        threadsChecked: async () => [], prLabelsChecked: async () => [], policyEvaluationsChecked: async () => [],
+        completePr: startGuard,
+      } as unknown as AdoApi;
+      const svc = {
+        targetControl: BOARD_ACCEPTED_INTERVAL, cfg: async () => cfg, snapshotReadOnly: async () => snap,
+        read: async (...[, , operation]: Parameters<Service['read']>) => operation(api), api: () => api,
+        store: {
+          linksForObject: async () => [{ kind: 'pull_request', confidence: 'exact', issueId: row.issue_id, authorAgentId: recorded ? null : AUTHOR }],
+          prAuthor: async () => recordedAuthor ? { agentId: recordedAuthor } : null,
+          verdictsFor: async () => asVerdicts(),
+          audit: async ({ action }: { action: string }) => {
+            if (action === 'autocomplete:applying' && recorded) recordedAuthor = AUTHOR;
+          },
+        },
+      } as unknown as Service;
+      const store = AutoCompleteStore.prototype;
+      t.mock.method(store, 'listOpen', async () => [row]);
+      t.mock.method(store, 'claimedOn', async () => 1);
+      const claim = t.mock.method(store, 'claim', async () => phase === 'send guard');
+      t.mock.method(store, 'byId', async () => ({
+        ...row, state: 'applying', claimed_at: new Date(NOW), claim_day: utcDayBounds(NOW).day,
+      }));
+      const setEvaluation = t.mock.method(store, 'setEvaluation', async () => {});
+      const release = t.mock.method(store, 'releaseUndispatched', async () => true);
+      const dispatch = t.mock.method(store, 'markDispatched', async () => false);
+
+      await settleAutoComplete(svc, host, 'test-company');
+
+      if (phase === 'readiness') {
+        assert.equal(claim.mock.callCount(), ready ? 1 : 0);
+        if (!ready) assert.equal(setEvaluation.mock.calls[0]?.arguments[3], 'verdict_missing');
+      } else {
+        assert.equal(startGuard.mock.callCount(), 1);
+        assert.equal(dispatch.mock.callCount(), ready ? 1 : 0);
+        if (!ready) assert.equal(release.mock.calls[0]?.arguments[4], 'verdict_missing');
+      }
+    });
+  }
+}
 
 test('configuration: the block is off by default and refuses unknown keys', () => {
   assert.equal(autoCompleteOf(cfgWith({})).enabled, false);

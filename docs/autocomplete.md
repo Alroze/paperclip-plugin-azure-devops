@@ -60,6 +60,8 @@ A saved `targetRetargetingOffVerified` key is refused by the strict parser: an a
 8. Authority, through the **binding**: the pull request has one **exact** link to the bound issue (a title-inferred link is never a binding). An author arm needs that same link to name the arming agent as the author; an operator arm needs the exact link. Otherwise `authority_revoked` or `unlinked`.
 9. The daily cap of the UTC day is not reached, and the request has not expired.
 
+With the staging light gate off, legacy readiness and the final pre-send check use the governed approval path’s PR-author exclusion for required verdicts. A PR author’s approval cannot satisfy a required role, and their rejection cannot block an otherwise qualifying independent verdict. Independent verdicts still follow the existing rules.
+
 A not-ready result keeps the request armed and records the evaluation. It is retried on each observation. These codes retire a request: `head_changed`, `expired`, `disabled`, `out_of_scope`, `not_active`, `authority_revoked`, `unlinked`. The others (`not_ready`, `verdict_missing`, `evidence_unavailable`, `threads_active`, `threads_unreadable`, `policies_unreadable`, `hold`, `hold_unreadable`, `daily_cap`, `paused`, `day_rolled`, `guard_unreadable`) keep it armed.
 
 ## Arm, hold and read
