@@ -540,8 +540,9 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         }
         // An author-role agent may ask for approval of its own pull request only; operators may ask for any.
         const isOperator = cfg.roles.operatorAgentIds.some((x) => x.toLowerCase() === run.agentId.toLowerCase());
-        const authors = await svc.store.authorsForObject(run.companyId, snap.org, snap.projectId, snap.repoId, String(snap.prId));
-        if (!isOperator && !authors.some((id) => id.toLowerCase() === run.agentId.toLowerCase())) throw new ToolError('role_denied', 'Only an operator, or the agent that authored this pull request, may propose completing it');
+        // Legacy proposals need a recorded author link, never the pr_author ledger alone.
+        const linkAuthors = await svc.store.linkAuthorsForObject(run.companyId, snap.org, snap.projectId, snap.repoId, String(snap.prId));
+        if (!isOperator && !linkAuthors.some((id) => id.toLowerCase() === run.agentId.toLowerCase())) throw new ToolError('role_denied', 'Only an operator, or the agent that authored this pull request, may propose completing it');
         const problems = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
         if (problems.length) throw new ToolError('not_ready', `Not ready to complete: ${problems.join('; ')}.`);
         const hashed = approvedFields(snap);

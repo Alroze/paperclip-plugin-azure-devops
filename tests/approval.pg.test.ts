@@ -211,6 +211,42 @@ ok('an author-role agent may ask for approval of its own pull request only', asy
   assert.equal((await run('ado_pr_complete_apply', { prId, repository: 'widgets', mergeStrategy: 'squash' }, ctx(AUTHOR_AGENT))).error, undefined);
 });
 
+// ALR-688 (synthetic fixtures, fake provider): legacy proposal authority is a recorded author LINK. The pr_author ledger alone never authorizes it.
+const LEDGER_ONLY = 'a0000000-0000-4000-8000-00000000000a';
+const CASE_AUTHOR = 'a0000000-0000-4000-8000-00000000000b';
+const authoredRoles = (ids: string[]) => ({ roles: { authorAgentIds: ids, reviewerAgentIds: [REVIEWER_AGENT, SECURITY], operatorAgentIds: [OPERATOR_AGENT] } });
+
+ok('legacy proposal: an agent recorded only in the pr_author ledger, with no author link, is denied; the link author is still allowed', async () => {
+  setMode(approval(), authoredRoles([AUTHOR_AGENT, LEDGER_ONLY]));
+  const { prId } = await readyPr('ENG-9401', 'alice/eng-9401-ledger');
+  await review(prId, REVIEWER_AGENT); await review(prId, SECURITY);
+  // Fixture: no link carries an author; the only recorded author of the pull request is the ledger row, naming LEDGER_ONLY.
+  await h!.pg.execute(`UPDATE ${NS}.link SET author_agent_id = NULL WHERE company_id = $1 AND kind = 'pull_request' AND external_id = $2`, [COMPANY, String(prId)]);
+  await h!.pg.execute(`UPDATE ${NS}.pr_author SET author_agent_id = $3 WHERE company_id = $1 AND pr_id = $2`, [COMPANY, prId, LEDGER_ONLY]);
+  assert.deepEqual(await store.linkAuthorsForObject(COMPANY, fake.org, fake.project.id, 'r1', String(prId)), [], 'fixture: no link author');
+  assert.equal((await store.prAuthor(COMPANY, fake.org, fake.project.id, 'r1', String(prId)))?.agentId, LEDGER_ONLY, 'fixture: the ledger names the agent');
+  assert.equal((await run('ado_pr_complete_apply', { prId, repository: 'widgets', mergeStrategy: 'squash' }, ctx(LEDGER_ONLY))).error, 'role_denied');
+  // Control: once the link carries the author, the same agent path is the legacy author path and it is not denied for authorship.
+  await h!.pg.execute(`UPDATE ${NS}.link SET author_agent_id = $3 WHERE company_id = $1 AND kind = 'pull_request' AND external_id = $2`, [COMPANY, String(prId), AUTHOR_AGENT]);
+  assert.equal((await run('ado_pr_complete_apply', { prId, repository: 'widgets', mergeStrategy: 'squash' }, ctx(AUTHOR_AGENT))).error, undefined);
+});
+
+ok('legacy proposal: a link author is found across project-id case variants and is scoped to the company, repository and pull request', async () => {
+  setMode(approval(), authoredRoles([AUTHOR_AGENT, CASE_AUTHOR]));
+  const { prId } = await readyPr('ENG-9402', 'alice/eng-9402-case');
+  await review(prId, REVIEWER_AGENT); await review(prId, SECURITY);
+  // Fixture: a second link row for the same pull request, stored with the upper-case project id and carrying CASE_AUTHOR.
+  const other = addIssue(h!, 'ENG-9403');
+  await h!.pg.execute(`INSERT INTO ${NS}.link (id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,author_agent_id,created_by_run_id,created_at,last_seen_at) VALUES (gen_random_uuid(),$1,$2,'pull_request',$3,$4,'r1',$5,'tool','exact',$6,NULL,now(),now())`,
+    [COMPANY, other.id, fake.org, fake.project.id.toUpperCase(), String(prId), CASE_AUTHOR]);
+  assert.deepEqual(await store.linkAuthorsForObject(COMPANY, fake.org, fake.project.id, 'r1', String(prId)), [AUTHOR_AGENT, CASE_AUTHOR].sort());
+  assert.deepEqual(await store.linkAuthorsForObject(COMPANY, fake.org, fake.project.id.toUpperCase(), 'r1', String(prId)), [AUTHOR_AGENT, CASE_AUTHOR].sort());
+  assert.deepEqual(await store.linkAuthorsForObject('00000000-0000-4000-8000-000000000099', fake.org, fake.project.id, 'r1', String(prId)), []);
+  assert.deepEqual(await store.linkAuthorsForObject(COMPANY, fake.org, fake.project.id, 'other-repo', String(prId)), []);
+  assert.deepEqual(await store.linkAuthorsForObject(COMPANY, fake.org, fake.project.id, 'r1', String(prId + 1)), []);
+  assert.notEqual((await run('ado_pr_complete_apply', { prId, repository: 'widgets', mergeStrategy: 'squash' }, ctx(CASE_AUTHOR))).error, 'role_denied');
+});
+
 ok('an approver who tries to propose is told who to ask instead of the board', async () => {
   setMode(approval());
   const { prId } = await readyPr('ENG-310', 'alice/eng-310-ask');

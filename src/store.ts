@@ -123,6 +123,11 @@ export class Store {
     const rows = await this.db.query<{ author_agent_id: string }>(`SELECT DISTINCT author_agent_id FROM (SELECT author_agent_id FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND external_id=$5 AND released_at IS NULL AND author_agent_id IS NOT NULL UNION SELECT author_agent_id FROM ${NS}.pr_author WHERE company_id=$1 AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND pr_id=$5::integer) authors ORDER BY author_agent_id`, [companyId, org, projectId, repoId, prId]);
     return rows.map((r) => r.author_agent_id);
   }
+  /** Recorded authors held by active link rows only, for the exact pull request scope. Reads every case variant of the project id and never the deduplicated display view or the pr_author ledger. */
+  async linkAuthorsForObject(companyId: string, org: string, projectId: string, repoId: string, prId: string): Promise<string[]> {
+    const rows = await this.db.query<{ author_agent_id: string }>(`SELECT DISTINCT author_agent_id FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND external_id=$5 AND released_at IS NULL AND author_agent_id IS NOT NULL ORDER BY author_agent_id`, [companyId, org, projectId, repoId, prId]);
+    return rows.map((r) => r.author_agent_id);
+  }
   /** Record the author of a pull request. The first author stays; never overwrite. Returns whether this call recorded it. */
   async recordPrAuthor(companyId: string, org: string, projectId: string, repoId: string, prId: string, agentId: string, nowIso: string): Promise<'recorded' | 'already_recorded'> {
     const existing = await this.prAuthor(companyId, org, projectId, repoId, prId);
