@@ -30,14 +30,14 @@ ok('ALR-688: ado_pr_get dedupes build rows with same build_id across project-id 
   try {
     fake.addPr({ pullRequestId: 7777, sourceRefName: 'refs/heads/alice/topic' });
     const sourceBranch = 'refs/heads/alice/topic';
-    const nowIso = new Date().toISOString();
-
-    // Same build_id (6888) with different project_id case spellings.
-    await svc.store.upsertBuild(COMPANY, { org: fake.org, projectId: mixed(), buildId: 6888, status: 'completed', result: 'succeeded', sourceBranch }, nowIso);
-    // Lowercase project_id stored later → newer fetched_at → should win dedup
-    await svc.store.upsertBuild(COMPANY, { org: fake.org, projectId: lower(), buildId: 6888, status: 'completed', result: 'failed', sourceBranch }, nowIso);
+    const oldIso = new Date().toISOString();
+    // Old uppercase project_id stored first → older fetched_at
+    await svc.store.upsertBuild(COMPANY, { org: fake.org, projectId: mixed(), buildId: 6888, status: 'completed', result: 'succeeded', sourceBranch }, oldIso);
+    // Newer lowercase project_id stored later → newer fetched_at → should win dedup
+    const newIso = new Date(Date.now() + 1000).toISOString();
+    await svc.store.upsertBuild(COMPANY, { org: fake.org, projectId: lower(), buildId: 6888, status: 'completed', result: 'failed', sourceBranch }, newIso);
     // Other project same build_id — must not appear
-    await svc.store.upsertBuild(COMPANY, { org: fake.org, projectId: 'totally-different-project-id', buildId: 6888, status: 'completed', result: 'succeeded', sourceBranch }, nowIso);
+    await svc.store.upsertBuild(COMPANY, { org: fake.org, projectId: 'totally-different-project-id', buildId: 6888, status: 'completed', result: 'succeeded', sourceBranch }, oldIso);
 
     const result = await run('ado_pr_get', { prId: 7777, repository: 'widgets' }, ctx(AUTHOR_AGENT));
     assert.equal(result.error, undefined, JSON.stringify(result));
@@ -56,16 +56,17 @@ ok('ALR-688: worker data path dedupes build rows with same build_id across proje
   try {
     fake.addPr({ pullRequestId: 8888, sourceRefName: 'refs/heads/bob/topic' });
     const sourceBranch = 'refs/heads/bob/topic';
-    const nowIso = new Date().toISOString();
-
-    // Same build_id (7777) with project_id case variants
-    await svc.store.upsertBuild(COMPANY, { org: fake.org, projectId: mixed(), buildId: 7777, status: 'completed', result: 'succeeded', sourceBranch }, nowIso);
-    await svc.store.upsertBuild(COMPANY, { org: fake.org, projectId: lower(), buildId: 7777, status: 'completed', result: 'failed', sourceBranch }, nowIso);
+    const oldIso = new Date().toISOString();
+    // Old uppercase project_id stored first → older fetched_at
+    await svc.store.upsertBuild(COMPANY, { org: fake.org, projectId: mixed(), buildId: 7777, status: 'completed', result: 'succeeded', sourceBranch }, oldIso);
+    // Newer lowercase project_id stored later → newer fetched_at → should win dedup
+    const newIso = new Date(Date.now() + 1000).toISOString();
+    await svc.store.upsertBuild(COMPANY, { org: fake.org, projectId: lower(), buildId: 7777, status: 'completed', result: 'failed', sourceBranch }, newIso);
 
     // Worker issue-links queries builds for a PR via the scoped deduped query path.
     const rows = await svc.store.db.query<{ build_id: number; status: string; result: string | null; web_url: string | null }>(
-      `SELECT build_id,status,result,web_url FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY build_id ORDER BY fetched_at DESC, project_id ASC) as rn FROM ${NS}.build WHERE company_id=$1 AND lower(project_id)=lower($2) AND (source_branch=$3 OR source_branch=$4)) sub WHERE rn = 1 ORDER BY build_id DESC LIMIT 3`,
-      [COMPANY, mixed(), sourceBranch, `refs/pull/8888/merge`]
+      `SELECT build_id,status,result,web_url FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY build_id ORDER BY fetched_at DESC, project_id ASC) as rn FROM ${NS}.build WHERE company_id=$1 AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND (source_branch=$4 OR source_branch=$5)) sub WHERE rn = 1 ORDER BY build_id DESC LIMIT 3`,
+      [COMPANY, fake.org, mixed(), sourceBranch, `refs/pull/8888/merge`]
     );
     assert.equal(rows.length, 1, `expected 1 deduped build row in worker path, got ${JSON.stringify(rows)}`);
     assert.equal(rows[0]!.result, 'failed', 'dedup should keep newest fetched_at');
@@ -78,8 +79,8 @@ ok('ALR-688: company isolation prevents cross-company build leakage', async () =
   const cfg = parseConfig(baseConfig(fake));
   h!.configs.set(COMPANY, cfg);
   try {
-    fake.addPr({ pullRequestId: 9999, sourceRefName: 'refs/heads/alice/topic' });
-    const sourceBranch = 'refs/heads/alice/topic';
+    fake.addPr({ pullRequestId: 9999, sourceRefName: 'refs/heads/other/topic' });
+    const sourceBranch = 'refs/heads/other/topic';
     const nowIso = new Date().toISOString();
 
     await svc.store.upsertBuild(COMPANY, { org: fake.org, projectId: lower(), buildId: 5555, status: 'completed', result: 'succeeded', sourceBranch }, nowIso);
@@ -98,11 +99,12 @@ ok('ALR-688: deterministic tie-breaking on project_id ASC when fetched_at is ide
   const cfg = parseConfig(baseConfig(fake));
   h!.configs.set(COMPANY, cfg);
   try {
-    fake.addPr({ pullRequestId: 1111, sourceRefName: 'refs/heads/alice/topic' });
-    const sourceBranch = 'refs/heads/alice/topic';
+    fake.addPr({ pullRequestId: 1111, sourceRefName: 'refs/heads/alice/tie-break' });
+    const sourceBranch = 'refs/heads/alice/tie-break';
     const nowIso = new Date().toISOString();
 
-    // Same build_id, same fetched_at → tie-break by project_id ASC (lowercase first)
+    // Same build_id, same fetched_at → tie-break by project_id ASC.
+    // ASCII sorts uppercase before lowercase, so the UPPERCASE project_id row wins the ROW_NUMBER=1 slot.
     await svc.store.upsertBuild(COMPANY, { org: fake.org, projectId: mixed(), buildId: 2222, status: 'completed', result: 'succeeded', sourceBranch }, nowIso);
     await svc.store.upsertBuild(COMPANY, { org: fake.org, projectId: lower(), buildId: 2222, status: 'completed', result: 'failed', sourceBranch }, nowIso);
 
@@ -110,7 +112,30 @@ ok('ALR-688: deterministic tie-breaking on project_id ASC when fetched_at is ide
     assert.equal(result.error, undefined, JSON.stringify(result));
     const builds = data(result).builds;
     assert.equal(builds.length, 1, `expected 1 deduped build row, got ${JSON.stringify(builds)}`);
-    assert.equal(builds[0]!.result, 'failed', 'ASC project_id tie-break should pick lowercase');
+    // Deterministic per the implemented ORDER BY fetched_at DESC, project_id ASC: uppercase project_id sorts first.
+    assert.equal(builds[0]!.result, 'succeeded', 'project_id ASC tie-break picks the uppercase project variant');
+  } finally {
+    h!.configs.set(COMPANY, parseConfig(baseConfig(fake)));
+  }
+});
+
+ok('ALR-688: org isolation keeps builds of another org from appearing in ado_pr_get', async () => {
+  const cfg = parseConfig(baseConfig(fake));
+  h!.configs.set(COMPANY, cfg);
+  try {
+    fake.addPr({ pullRequestId: 5555, sourceRefName: 'refs/heads/alice/org-iso' });
+    const sourceBranch = 'refs/heads/alice/org-iso';
+    const nowIso = new Date().toISOString();
+    // Same company, same project id, but a different org → must not appear.
+    await svc.store.upsertBuild(COMPANY, { org: `${fake.org}-other`, projectId: lower(), buildId: 4444, status: 'completed', result: 'succeeded', sourceBranch }, nowIso);
+    // Same org/project as configured PR → must appear.
+    await svc.store.upsertBuild(COMPANY, { org: fake.org, projectId: lower(), buildId: 4444, status: 'completed', result: 'failed', sourceBranch }, nowIso);
+
+    const result = await run('ado_pr_get', { prId: 5555, repository: 'widgets' }, ctx(AUTHOR_AGENT));
+    assert.equal(result.error, undefined, JSON.stringify(result));
+    const builds = data(result).builds;
+    assert.equal(builds.length, 1, `expected 1 org-scoped build row, got ${JSON.stringify(builds)}`);
+    assert.equal(builds[0]!.result, 'failed', 'org isolation: only the configured org row appears');
   } finally {
     h!.configs.set(COMPANY, parseConfig(baseConfig(fake)));
   }
