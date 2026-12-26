@@ -3,7 +3,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FakeAdo } from './fake-ado.ts';
 import { randomUUID } from 'node:crypto';
-import { addIssue, AUTHOR_AGENT, COMPANY, makeHarness, OPERATOR_AGENT, REVIEWER_AGENT, type Harness, unknownOutcome } from './test-host.ts';
+import { addIssue, AUTHOR_AGENT, baseConfig, COMPANY, makeHarness, OPERATOR_AGENT, REVIEWER_AGENT, type Harness, unknownOutcome } from './test-host.ts';
+import { parseConfig } from '../src/config.ts';
 import { NS } from '../src/namespace.ts';
 import { hashArgs } from '../src/tools/gate.ts';
 import { Service } from '../src/service.ts';
@@ -17,6 +18,7 @@ test.before(async () => {
   fake = await new FakeAdo().start();
   h = await makeHarness(fake);
   if (!h) return;
+  h.configs.set(COMPANY, parseConfig(baseConfig(fake, { approval: { verdictFunctions: { qa: [REVIEWER_AGENT] } } })));
   const real = h.host.fetch;
   h.host.fetch = (u, i) => wire?.(i?.method ?? 'GET', u, () => real(u, i)) ?? real(u, i);
   svc = new Service(h.host);
