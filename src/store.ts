@@ -32,7 +32,8 @@ export class Store {
   constructor(db: Db) { this.db = db; }
 
   async getPr(companyId: string, projectId: string, repoId: string, prId: number): Promise<PrRow | null> {
-    const rows = await this.db.query(`SELECT * FROM ${NS}.pull_request WHERE company_id=$1 AND lower(project_id)=lower($2) AND repo_id=$3 AND pr_id=$4`, [companyId, projectId, repoId, prId]);
+    // Deterministic choice: one logical snapshot per PR. Prefer the live (non-terminal) row, then the most recently fetched.
+    const rows = await this.db.query(`SELECT * FROM ${NS}.pull_request WHERE company_id=$1 AND lower(project_id)=lower($2) AND repo_id=$3 AND pr_id=$4 ORDER BY terminal ASC, fetched_at DESC NULLS LAST, project_id ASC LIMIT 1`, [companyId, projectId, repoId, prId]);
     return rows[0] ? prFromRow(rows[0]) : null;
   }
   async findPrById(companyId: string, projectId: string, repoId: string, prId: number): Promise<PrRow | null> { return this.getPr(companyId, projectId, repoId, prId); }
@@ -41,6 +42,27 @@ export class Store {
     return rows[0] ? prFromRow(rows[0]) : null;
   }
   async upsertPr(companyId: string, s: PrSnapshot, o: { nowIso: string; changed: boolean; etag?: string | null; nextReconcileAt: string | null; reviewRequestedAt?: string | null }): Promise<void> {
+    // Match an existing row case-insensitively on write so a mixed-case snapshot never inserts a case-only twin.
+    const existing = await this.db.query<{ project_id: string; org: string }>(`SELECT project_id, org FROM ${NS}.pull_request WHERE company_id=$1 AND lower(project_id)=lower($2) AND repo_id=$3 AND pr_id=$4 ORDER BY terminal ASC, fetched_at DESC NULLS LAST, project_id ASC`, [companyId, s.projectId, s.repoId, s.prId]);
+    const nowIso = o.nowIso;
+    if (existing.length > 0) {
+      const kept = existing[0]!;
+      // Update exactly one row by its full existing key (company_id, org, project_id, repo_id, pr_id).
+      // Never rewrite project_id or org on update; include repo_name so renames refresh.
+      const result = await this.db.execute(
+        `UPDATE ${NS}.pull_request SET project_name=$6, url=$7, title=$8, status=$9, merge_status=$10, is_draft=$11, source_ref=$12, target_ref=$13, created_by_id=$14, last_merge_source_commit=$15, last_merge_commit=$16, iteration_count=$17, reviewers=$18::jsonb, policy_summary=$19::jsonb, review_status=$20::jsonb, review_requested_at=COALESCE($21::timestamptz, pull_request.review_requested_at), etag=$22, fetched_at=$23, changed_at=CASE WHEN $24::boolean THEN $23::timestamptz ELSE pull_request.changed_at END, terminal=$25, next_reconcile_at=$26, repo_name=$27 WHERE company_id=$1 AND org=$2 AND project_id=$3 AND repo_id=$4 AND pr_id=$5`,
+        [companyId, kept.org, kept.project_id, s.repoId, s.prId, s.projectName, s.url, s.title, s.status, s.mergeStatus, s.isDraft, s.sourceRef, s.targetRef, s.createdById, s.lastMergeSourceCommit, s.lastMergeCommit, s.iterationCount, JSON.stringify(s.reviewers), JSON.stringify(s.policies), JSON.stringify({ state: s.reviewStatus }), o.reviewRequestedAt ?? null, o.etag ?? null, nowIso, o.changed, s.terminal, o.nextReconcileAt, s.repoName]);
+      if (result.rowCount > 0) {
+        // Stale copies stop consuming reconcile slots; future reads/updates target the kept logical snapshot.
+        // Retire every case-only twin (project_id and/or org spelling variants) of the kept row.
+        if (existing.length > 1) {
+          await this.db.execute(`UPDATE ${NS}.pull_request SET terminal=true, next_reconcile_at=NULL WHERE company_id=$1 AND repo_id=$2 AND pr_id=$3 AND lower(project_id)=lower($4) AND lower(org)=lower($5) AND (project_id<>$6 OR org<>$7)`, [companyId, s.repoId, s.prId, kept.project_id, kept.org, kept.project_id, kept.org]);
+        }
+        return;
+      }
+      // RowCount 0: another transaction removed this exact key between SELECT and UPDATE.
+      // Fall through to the INSERT path (ON CONFLICT handles a re-inserted twin).
+    }
     await this.db.execute(
       `INSERT INTO ${NS}.pull_request (company_id,org,project_id,repo_id,pr_id,repo_name,project_name,url,title,status,merge_status,is_draft,source_ref,target_ref,created_by_id,last_merge_source_commit,last_merge_commit,iteration_count,reviewers,policy_summary,review_status,review_requested_at,etag,fetched_at,changed_at,terminal,next_reconcile_at)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20::jsonb,$21::jsonb,$22,$23,$24,$24,$25,$26)
@@ -50,7 +72,7 @@ export class Store {
          iteration_count=EXCLUDED.iteration_count, reviewers=EXCLUDED.reviewers, policy_summary=EXCLUDED.policy_summary, review_status=EXCLUDED.review_status,
          review_requested_at=COALESCE(EXCLUDED.review_requested_at, ${NS}.pull_request.review_requested_at), etag=EXCLUDED.etag, fetched_at=EXCLUDED.fetched_at,
          changed_at=CASE WHEN $27::boolean THEN EXCLUDED.fetched_at ELSE ${NS}.pull_request.changed_at END, terminal=EXCLUDED.terminal, next_reconcile_at=EXCLUDED.next_reconcile_at`,
-      [companyId, s.org, s.projectId, s.repoId, s.prId, s.repoName, s.projectName, s.url, s.title, s.status, s.mergeStatus, s.isDraft, s.sourceRef, s.targetRef, s.createdById, s.lastMergeSourceCommit, s.lastMergeCommit, s.iterationCount,
+      [companyId, s.org, s.projectId.toLowerCase(), s.repoId, s.prId, s.repoName, s.projectName, s.url, s.title, s.status, s.mergeStatus, s.isDraft, s.sourceRef, s.targetRef, s.createdById, s.lastMergeSourceCommit, s.lastMergeCommit, s.iterationCount,
         JSON.stringify(s.reviewers), JSON.stringify(s.policies), JSON.stringify({ state: s.reviewStatus }), o.reviewRequestedAt ?? null, o.etag ?? null, o.nowIso, s.terminal, o.nextReconcileAt, o.changed]);
   }
   async duePrs(companyId: string, nowIso: string, limit: number): Promise<PrRow[]> {
@@ -106,10 +128,10 @@ export class Store {
    * Rows that differ only in the case of the project id are one link; rows that differ in any other key are still listed separately.
    */
   async linksForIssue(companyId: string, issueId: string): Promise<LinkRow[]> {
-    return (await this.db.query(`SELECT * FROM (SELECT DISTINCT ON (company_id, issue_id, kind, org, repo_id, external_id) * FROM ${NS}.link WHERE company_id=$1 AND issue_id=$2 AND released_at IS NULL ORDER BY company_id, issue_id, kind, org, repo_id, external_id, (project_id=lower(project_id)) DESC, created_at) l ORDER BY created_at`, [companyId, issueId])).map(linkFromRow);
+    return (await this.db.query(`WITH ranked AS (SELECT id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,author_agent_id,created_by_run_id,released_at,created_at,last_seen_at, ROW_NUMBER() OVER (PARTITION BY company_id, issue_id, kind, org, lower(project_id), repo_id, external_id ORDER BY (author_agent_id IS NOT NULL) DESC, (source='verified_created') DESC, (confidence='exact') DESC, (project_id=lower(project_id)) DESC, created_at, id) AS rn, MIN(created_at) OVER (PARTITION BY company_id, issue_id, kind, org, lower(project_id), repo_id, external_id) AS first_created, BOOL_OR(confidence='exact') OVER (PARTITION BY company_id, issue_id, kind, org, lower(project_id), repo_id, external_id) AS any_exact FROM ${NS}.link WHERE company_id=$1 AND issue_id=$2 AND released_at IS NULL) SELECT id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,CASE WHEN any_exact THEN 'exact' ELSE confidence END AS confidence,author_agent_id,created_by_run_id,released_at,created_at,last_seen_at FROM ranked WHERE rn=1 ORDER BY first_created, id`, [companyId, issueId])).map(linkFromRow);
   }
   async linksForObject(companyId: string, kind: LinkRow['kind'], org: string, projectId: string, repoId: string, externalId: string): Promise<LinkRow[]> {
-    return (await this.db.query(`SELECT * FROM (SELECT DISTINCT ON (company_id, issue_id, kind, org, repo_id, external_id) * FROM ${NS}.link WHERE company_id=$1 AND kind=$2 AND lower(org)=lower($3) AND lower(project_id)=lower($4) AND repo_id=$5 AND external_id=$6 AND released_at IS NULL ORDER BY company_id, issue_id, kind, org, repo_id, external_id, (project_id=lower(project_id)) DESC, created_at) l`, [companyId, kind, org, projectId, repoId, externalId])).map(linkFromRow);
+    return (await this.db.query(`WITH ranked AS (SELECT id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,author_agent_id,created_by_run_id,released_at,created_at,last_seen_at, ROW_NUMBER() OVER (PARTITION BY company_id, issue_id, kind, org, repo_id, external_id ORDER BY (author_agent_id IS NOT NULL) DESC, (source='verified_created') DESC, (confidence='exact') DESC, (project_id=lower(project_id)) DESC, created_at, id) AS rn, MIN(created_at) OVER (PARTITION BY company_id, issue_id, kind, org, repo_id, external_id) AS first_created, BOOL_OR(confidence='exact') OVER (PARTITION BY company_id, issue_id, kind, org, repo_id, external_id) AS any_exact FROM ${NS}.link WHERE company_id=$1 AND kind=$2 AND lower(org)=lower($3) AND lower(project_id)=lower($4) AND repo_id=$5 AND external_id=$6 AND released_at IS NULL) SELECT id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,CASE WHEN any_exact THEN 'exact' ELSE confidence END AS confidence,author_agent_id,created_by_run_id,released_at,created_at,last_seen_at FROM ranked WHERE rn=1 ORDER BY first_created, id`, [companyId, kind, org, projectId, repoId, externalId])).map(linkFromRow);
   }
 
   /** The applied ado_pipeline_run_create action that queued this Azure DevOps run, if exactly one did. Reads the ledger only. */
@@ -247,8 +269,8 @@ export class Store {
 export async function prsForBuild(db: Db, companyId: string, projectId: string, sourceBranch: string): Promise<Array<{ repoId: string; prId: number }>> {
   const m = /^refs\/pull\/(\d+)\/(?:merge|head)$/.exec(sourceBranch);
   const rows = m
-    ? await db.query<{ repo_id: string; pr_id: number }>(`SELECT repo_id, pr_id FROM ${NS}.pull_request WHERE company_id=$1 AND project_id=$2 AND pr_id=$3 AND terminal=false`, [companyId, projectId, Number(m[1])])
-    : await db.query<{ repo_id: string; pr_id: number }>(`SELECT repo_id, pr_id FROM ${NS}.pull_request WHERE company_id=$1 AND project_id=$2 AND source_ref=$3 AND terminal=false`, [companyId, projectId, sourceBranch]);
+    ? await db.query<{ repo_id: string; pr_id: number }>(`SELECT repo_id, pr_id FROM ${NS}.pull_request WHERE company_id=$1 AND lower(project_id)=lower($2) AND pr_id=$3 AND terminal=false`, [companyId, projectId, Number(m[1])])
+    : await db.query<{ repo_id: string; pr_id: number }>(`SELECT repo_id, pr_id FROM ${NS}.pull_request WHERE company_id=$1 AND lower(project_id)=lower($2) AND source_ref=$3 AND terminal=false`, [companyId, projectId, sourceBranch]);
   return rows.map((r) => ({ repoId: r.repo_id, prId: Number(r.pr_id) }));
 }
 

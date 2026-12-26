@@ -7,6 +7,7 @@ import { FakeAdo } from './fake-ado.ts';
 import { addIssue, AUTHOR_AGENT, baseConfig, COMPANY, makeHarness, type Harness } from './test-host.ts';
 import { Service } from '../src/service.ts';
 import { makeToolRunner } from '../src/tools/index.ts';
+import { prsForBuild } from '../src/store.ts';
 import { parseConfig } from '../src/config.ts';
 import { NS } from '../src/namespace.ts';
 
@@ -74,4 +75,147 @@ ok('ALR-688: a link stored before the fix in the configured spelling is listed o
   assert.equal(forObject[0]!.projectId, fake.project.id);
   const forIssue = (await svc.store.linksForIssue(COMPANY, issue.id)).filter((l) => l.externalId === '9883');
   assert.equal(forIssue.length, 1, JSON.stringify(forIssue));
+});
+
+ok('ALR-688: dedupe keeps recorded authorship, verification provenance and stronger confidence over lowercase spelling', async () => {
+  const issue = addIssue(h!, 'ENG-884');
+  const now = new Date().toISOString();
+  // Legacy mixed-case row carrying an agent-author ID and exact confidence; newer lowercase twin with no author.
+  const legacyId = randomUUID();
+  await svc.store.db.execute(`INSERT INTO ${NS}.link (id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,author_agent_id,created_by_run_id,created_at,last_seen_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13)`, [legacyId, COMPANY, issue.id, 'pull_request', fake.org, fake.project.id.toUpperCase(), 'r1', '9884', 'verified_created', 'exact', AUTHOR_AGENT, '00000000-0000-4000-8000-000000000009', now]);
+  const twinId = randomUUID();
+  await svc.store.addLink({ id: twinId, companyId: COMPANY, issueId: issue.id, kind: 'pull_request', org: fake.org, projectId: fake.project.id, repoId: 'r1', externalId: '9884', source: 'tool', confidence: 'likely' }, now);
+  const listed = (await svc.store.linksForIssue(COMPANY, issue.id)).filter((l) => l.externalId === '9884');
+  assert.equal(listed.length, 1, JSON.stringify(listed));
+  assert.equal(listed[0]!.id, legacyId, `legacy row must win: ${JSON.stringify(listed)}`);
+  assert.equal(listed[0]!.authorAgentId, AUTHOR_AGENT);
+  assert.equal(listed[0]!.source, 'verified_created');
+  assert.equal(listed[0]!.confidence, 'exact');
+});
+
+ok('ALR-688: the existing-author guard prevents claiming an already-recorded author across case spellings', async () => {
+  const issue = addIssue(h!, 'ENG-885');
+  await svc.store.db.execute(`INSERT INTO ${NS}.link (id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,author_agent_id,created_by_run_id,created_at,last_seen_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13)`, [randomUUID(), COMPANY, issue.id, 'pull_request', fake.org, fake.project.id.toUpperCase(), 'r1', '9885', 'verified_created', 'exact', AUTHOR_AGENT, '00000000-0000-4000-8000-000000000009', new Date().toISOString()]);
+  assert.equal(await svc.store.claimAuthor(COMPANY, issue.id, fake.org, fake.project.id, 'r1', '9885', AUTHOR_AGENT), 'already_recorded');
+});
+
+ok('ALR-688: linksForIssue keeps project-scoped links distinct (same object id, blank repo id)', async () => {
+  const issue = addIssue(h!, 'ENG-886');
+  const now = new Date().toISOString();
+  await svc.store.db.execute(`INSERT INTO ${NS}.link (id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,created_at,last_seen_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, [randomUUID(), COMPANY, issue.id, 'build', fake.org, 'proj-A', '', 'b1', 'tool', 'exact', now, now]);
+  await svc.store.db.execute(`INSERT INTO ${NS}.link (id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,created_at,last_seen_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, [randomUUID(), COMPANY, issue.id, 'build', fake.org, 'proj-B', '', 'b1', 'tool', 'exact', now, now]);
+  const listed = await svc.store.linksForIssue(COMPANY, issue.id);
+  assert.equal(listed.filter((l) => l.externalId === 'b1' && l.kind === 'build').length, 2, JSON.stringify(listed));
+});
+
+ok('ALR-688: issue ordering uses earliest creation time of the logical link', async () => {
+  const issue = addIssue(h!, 'ENG-887');
+  const now = new Date('2026-01-01T00:00:00Z').toISOString();
+  const hour = (n: number) => new Date(Date.parse(now) + n * 3_600_000).toISOString();
+  // legacy link to PR 992, then PR 993, then a later lowercase twin of PR 992 -> PR 992 stays first.
+  await svc.store.db.execute(`INSERT INTO ${NS}.link (id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,created_at,last_seen_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, [randomUUID(), COMPANY, issue.id, 'pull_request', fake.org, 'proj-X', 'r1', '992', 'tool', 'exact', hour(0), hour(0)]);
+  await svc.store.db.execute(`INSERT INTO ${NS}.link (id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,created_at,last_seen_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, [randomUUID(), COMPANY, issue.id, 'pull_request', fake.org, 'proj-X', 'r1', '993', 'tool', 'exact', hour(1), hour(1)]);
+  await svc.store.db.execute(`INSERT INTO ${NS}.link (id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,created_at,last_seen_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, [randomUUID(), COMPANY, issue.id, 'pull_request', fake.org, 'proj-x', 'r1', '992', 'tool', 'likely', hour(2), hour(2)]);
+  const listed = await svc.store.linksForIssue(COMPANY, issue.id);
+  assert.equal(listed.length, 2, JSON.stringify(listed));
+  assert.equal(listed[0]!.externalId, '992');
+  assert.equal(listed[0]!.confidence, 'exact');
+  assert.equal(listed[1]!.externalId, '993');
+});
+
+ok('ALR-688: upsertPr and getPr share one case-normalized key so a mixed-case update is read back, not duplicated', async () => {
+  const issue = addIssue(h!, 'ENG-888');
+  const snap: any = { org: fake.org, projectId: fake.project.id.toUpperCase(), repoId: 'r1', prId: 9988, repoName: 'widgets', projectName: fake.project.name, url: 'u', title: 'T', status: 'active', mergeStatus: 'notSet', isDraft: false, sourceRef: 'refs/heads/main', targetRef: 'refs/heads/main', createdById: '', lastMergeSourceCommit: 'a'.repeat(40), lastMergeCommit: 'b'.repeat(40), iterationCount: 1, reviewers: [], policies: [], reviewStatus: 'none', terminal: false };
+  await svc.store.upsertPr(COMPANY, snap, { nowIso: new Date().toISOString(), changed: true, nextReconcileAt: null });
+  const got = await svc.store.getPr(COMPANY, fake.project.id, 'r1', 9988);
+  assert.ok(got, 'getPr found no row after upsert with mixed-case project id');
+  assert.equal(got.projectId, fake.project.id.toLowerCase());
+  assert.equal(got.prId, 9988);
+});
+
+const prSnap = (over: Partial<{ projectId: string; title: string; status: string; reviewRequestedAt: string | null; terminal: boolean; prId: number }> = {}): any => ({
+  org: fake.org, projectId: fake.project.id.toUpperCase(), repoId: 'r1', prId: 9989, repoName: 'widgets', projectName: fake.project.name, url: 'u', title: 'T', status: 'active', mergeStatus: 'notSet', isDraft: false, sourceRef: 'refs/heads/main', targetRef: 'refs/heads/main', createdById: '', lastMergeSourceCommit: 'a'.repeat(40), lastMergeCommit: 'b'.repeat(40), iterationCount: 1, reviewers: [], policies: [], reviewStatus: 'none', terminal: false, ...over,
+});
+
+ok('ALR-688: upsertPr against an existing mixed-case snapshot does not insert a case-only twin or drop review_requested_at', async () => {
+  const issue = addIssue(h!, 'ENG-890');
+  const mixed = fake.project.id.toUpperCase();
+  const lower = fake.project.id;
+  const requested = new Date(Date.UTC(2026, 0, 1, 10, 0, 0)).toISOString();
+  // Existing mixed-case snapshot carrying review_requested_at.
+  await svc.store.db.execute(`INSERT INTO ${NS}.pull_request (company_id,org,project_id,repo_id,pr_id,repo_name,project_name,url,title,status,merge_status,is_draft,source_ref,target_ref,created_by_id,last_merge_source_commit,last_merge_commit,iteration_count,reviewers,policy_summary,review_status,review_requested_at,etag,fetched_at,changed_at,terminal,next_reconcile_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20::jsonb,$21::jsonb,$22,$23,$24,$25,$26,$27)`, [COMPANY, fake.org, mixed, 'r1', 9989, 'widgets', fake.project.name, 'u', 'old title', 'active', 'notSet', false, 'refs/heads/main', 'refs/heads/main', '', 'a'.repeat(40), 'b'.repeat(40), 1, '[]', '[]', '{}', requested, 'old-etag', new Date().toISOString(), new Date().toISOString(), false, null]);
+  // New sync in mixed-case spelling (mixed-to-mixed).
+  await svc.store.upsertPr(COMPANY, prSnap({ projectId: mixed, title: 'new title', reviewRequestedAt: requested }), { nowIso: new Date().toISOString(), changed: true, nextReconcileAt: null });
+  const rows = await svc.store.db.query(`SELECT project_id,title,review_requested_at,next_reconcile_at,terminal FROM ${NS}.pull_request WHERE company_id=$1 AND lower(project_id)=lower($2) AND repo_id=$3 AND pr_id=$4`, [COMPANY, lower, 'r1', 9989]);
+  assert.equal(rows.length, 1, `expected one row, got ${rows.length}: ${JSON.stringify(rows)}`);
+  assert.equal(rows[0]!.project_id, mixed, 'stored project id keeps the existing physical key (mixed case)');
+  assert.equal(rows[0]!.title, 'new title');
+  assert.equal((rows[0]!.review_requested_at as Date).toISOString(), requested);
+  assert.equal(rows[0]!.next_reconcile_at, null);
+  assert.equal(rows[0]!.terminal, false);
+  const got = await svc.store.getPr(COMPANY, lower, 'r1', 9989);
+  assert.ok(got);
+  assert.equal(got.projectId, mixed, 'getPr returns the stored physical key (mixed case)');
+  assert.equal(got.title, 'new title');
+  assert.equal(got.reviewRequestedAt, requested);
+  // Second sync with lowercase spelling: still one row, nothing stale.
+  await svc.store.upsertPr(COMPANY, prSnap({ projectId: lower, title: 'newer title' }), { nowIso: new Date().toISOString(), changed: true, nextReconcileAt: null });
+  const rows2 = await svc.store.db.query(`SELECT project_id,title,terminal FROM ${NS}.pull_request WHERE company_id=$1 AND lower(project_id)=lower($2) AND repo_id=$3 AND pr_id=$4`, [COMPANY, lower, 'r1', 9989]);
+  assert.equal(rows2.length, 1, `expected one row after lowercase sync, got ${rows2.length}: ${JSON.stringify(rows2)}`);
+  assert.equal(rows2[0]!.terminal, false);
+});
+
+ok('ALR-688: upsertPr retires stale case-only twins so they do not consume reconcile slots', async () => {
+  const issue = addIssue(h!, 'ENG-891');
+  const mixed = fake.project.id.toUpperCase();
+  const lower = fake.project.id;
+  // Pre-existing twin: one mixed-case, one lower-case, both active/due.
+  await svc.store.db.execute(`INSERT INTO ${NS}.pull_request (company_id,org,project_id,repo_id,pr_id,repo_name,project_name,url,title,status,merge_status,is_draft,source_ref,target_ref,created_by_id,last_merge_source_commit,last_merge_commit,iteration_count,reviewers,policy_summary,review_status,review_requested_at,etag,fetched_at,changed_at,terminal,next_reconcile_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20::jsonb,$21::jsonb,$22,$23,$24,$25,$26,$27)`, [COMPANY, fake.org, mixed, 'r1', 9990, 'widgets', fake.project.name, 'u', 'mixed', 'active', 'notSet', false, 'refs/heads/main', 'refs/heads/main', '', 'a'.repeat(40), 'b'.repeat(40), 1, '[]', '[]', '{}', null, 'mixed-etag', '2026-01-01T10:00:00Z', '2026-01-01T10:00:00Z', false, new Date(Date.now() - 60_000).toISOString()]);
+  await svc.store.db.execute(`INSERT INTO ${NS}.pull_request (company_id,org,project_id,repo_id,pr_id,repo_name,project_name,url,title,status,merge_status,is_draft,source_ref,target_ref,created_by_id,last_merge_source_commit,last_merge_commit,iteration_count,reviewers,policy_summary,review_status,review_requested_at,etag,fetched_at,changed_at,terminal,next_reconcile_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20::jsonb,$21::jsonb,$22,$23,$24,$25,$26,$27)`, [COMPANY, fake.org, lower, 'r1', 9990, 'widgets', fake.project.name, 'u', 'lower', 'active', 'notSet', false, 'refs/heads/main', 'refs/heads/main', '', 'a'.repeat(40), 'b'.repeat(40), 1, '[]', '[]', '{}', null, 'lower-etag', '2026-01-01T11:00:00Z', '2026-01-01T11:00:00Z', false, null]);
+  // Sync against the mixed-case twin: keep one logical snapshot, retire the other.
+  await svc.store.upsertPr(COMPANY, prSnap({ projectId: mixed, prId: 9990, title: 'synced' }), { nowIso: new Date().toISOString(), changed: true, nextReconcileAt: null });
+  const rows = await svc.store.db.query(`SELECT project_id,title,terminal,next_reconcile_at FROM ${NS}.pull_request WHERE company_id=$1 AND lower(project_id)=lower($2) AND repo_id=$3 AND pr_id=$4 ORDER BY terminal ASC, fetched_at DESC NULLS LAST`, [COMPANY, lower, 'r1', 9990]);
+  assert.equal(rows.length, 2, `expected two rows (one active, one retired), got ${rows.length}: ${JSON.stringify(rows)}`);
+  const active = rows.find((r) => r.terminal === false)!;
+  assert.equal(active.title, 'synced');
+  const retired = rows.find((r) => r.terminal === true)!;
+  assert.ok(retired, 'stale twin must be terminal');
+  assert.equal(retired.next_reconcile_at, null);
+  // Future reads target the kept logical snapshot.
+  const got = await svc.store.getPr(COMPANY, lower, 'r1', 9990);
+  assert.ok(got);
+  assert.equal(got.title, 'synced');
+});
+
+ok('ALR-688: prsForBuild matches project ids case-insensitively and keeps repo/project isolation', async () => {
+  const issue = addIssue(h!, 'ENG-892');
+  const mixed = fake.project.id.toUpperCase();
+  // Lowercase-stored snapshot matching a configured mixed-case project id.
+  await svc.store.db.execute(`INSERT INTO ${NS}.pull_request (company_id,org,project_id,repo_id,pr_id,repo_name,project_name,url,title,status,merge_status,is_draft,source_ref,target_ref,created_by_id,last_merge_source_commit,last_merge_commit,iteration_count,reviewers,policy_summary,review_status,review_requested_at,etag,fetched_at,changed_at,terminal,next_reconcile_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20::jsonb,$21::jsonb,$22,$23,$24,$25,$26,$27)`, [COMPANY, fake.org, fake.project.id, 'r1', 9991, 'widgets', fake.project.name, 'u', 'T', 'active', 'notSet', false, 'refs/heads/main', 'refs/heads/main', '', 'a'.repeat(40), 'b'.repeat(40), 1, '[]', '[]', '{}', null, 'etag', new Date().toISOString(), new Date().toISOString(), false, null]);
+  // Same project id but a different repo / different PR number must not match.
+  await svc.store.db.execute(`INSERT INTO ${NS}.pull_request (company_id,org,project_id,repo_id,pr_id,repo_name,project_name,url,title,status,merge_status,is_draft,source_ref,target_ref,created_by_id,last_merge_source_commit,last_merge_commit,iteration_count,reviewers,policy_summary,review_status,review_requested_at,etag,fetched_at,changed_at,terminal,next_reconcile_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20::jsonb,$21::jsonb,$22,$23,$24,$25,$26,$27)`, [COMPANY, fake.org, fake.project.id, 'r2', 9992, 'other', fake.project.name, 'u', 'T', 'active', 'notSet', false, 'refs/heads/main', 'refs/heads/main', '', 'a'.repeat(40), 'b'.repeat(40), 1, '[]', '[]', '{}', null, 'etag', new Date().toISOString(), new Date().toISOString(), false, null]);
+  // A truly different project id must not match.
+  await svc.store.db.execute(`INSERT INTO ${NS}.pull_request (company_id,org,project_id,repo_id,pr_id,repo_name,project_name,url,title,status,merge_status,is_draft,source_ref,target_ref,created_by_id,last_merge_source_commit,last_merge_commit,iteration_count,reviewers,policy_summary,review_status,review_requested_at,etag,fetched_at,changed_at,terminal,next_reconcile_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20::jsonb,$21::jsonb,$22,$23,$24,$25,$26,$27)`, [COMPANY, fake.org, 'totally-different-project-id', 'r1', 9991, 'widgets', fake.project.name, 'u', 'T', 'active', 'notSet', false, 'refs/heads/main', 'refs/heads/main', '', 'a'.repeat(40), 'b'.repeat(40), 1, '[]', '[]', '{}', null, 'etag', new Date().toISOString(), new Date().toISOString(), false, null]);
+  const byPr = await prsForBuild(svc.store.db, COMPANY, mixed, 'refs/pull/9991/merge');
+  assert.equal(byPr.length, 1, `expected 1 PR for configured mixed-case project id, got ${byPr.length}: ${JSON.stringify(byPr)}`);
+  assert.equal(byPr[0]!.repoId, 'r1');
+  assert.equal(byPr[0]!.prId, 9991);
+  const byRepo = await prsForBuild(svc.store.db, COMPANY, mixed, 'refs/heads/other');
+  assert.equal(byRepo.length, 0, `repo isolation: expected 0 for unmatched source ref, got ${byRepo.length}`);
+});
+
+ok('ALR-688: link readers preserve exact confidence when any row in a logical link is exact, even if the authored representative is likely', async () => {
+  const issue = addIssue(h!, 'ENG-893');
+  const now = new Date().toISOString();
+  // Authored representative row is `likely`; an unauthored twin in the same logical link is `exact`.
+  const authoredId = randomUUID();
+  await svc.store.db.execute(`INSERT INTO ${NS}.link (id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,author_agent_id,created_by_run_id,created_at,last_seen_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13)`, [authoredId, COMPANY, issue.id, 'pull_request', fake.org, fake.project.id, 'r1', '9893', 'tool', 'likely', AUTHOR_AGENT, '00000000-0000-4000-8000-00000000000a', now]);
+  const exactId = randomUUID();
+  await svc.store.db.execute(`INSERT INTO ${NS}.link (id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,author_agent_id,created_by_run_id,created_at,last_seen_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13)`, [exactId, COMPANY, issue.id, 'pull_request', fake.org, fake.project.id.toUpperCase(), 'r1', '9893', 'verified_created', 'exact', null, null, now]);
+  const forIssue = (await svc.store.linksForIssue(COMPANY, issue.id)).filter((l) => l.externalId === '9893');
+  assert.equal(forIssue.length, 1, JSON.stringify(forIssue));
+  assert.equal(forIssue[0]!.confidence, 'exact', `exact confidence must be preserved, got ${JSON.stringify(forIssue)}`);
+  const forObject = await svc.store.linksForObject(COMPANY, 'pull_request', fake.org, fake.project.id.toUpperCase(), 'r1', '9893');
+  assert.equal(forObject.length, 1, JSON.stringify(forObject));
+  assert.equal(forObject[0]!.confidence, 'exact');
 });
