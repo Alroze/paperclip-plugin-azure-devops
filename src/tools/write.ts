@@ -30,7 +30,8 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
       return i;
     }
     const mine = await svc.issueForRun(run.companyId, run.agentId, undefined, run.runId);
-    if (mine) return mine;
+    // A hidden checkout is not linked and not named, and the branch name may not put another issue in its place.
+    if (mine) return 'hidden' in mine ? null : mine;
     const key = branch ? issueKeyFromBranch(branch)?.key : undefined;
     return key ? host.issues.findByIdentifier(run.companyId, key) : null;
   }
@@ -62,6 +63,12 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
       }
     }
     const prId = existing.pullRequestId;
+    // The pull request's author is recorded on creation, with or without a task link: a private checkout has no link,
+    // so without this the author is unknown and independence treats a missing author as "not the author".
+    // Recorded immediately after the create returns, before the link and the sync: a failure in either must not lose it,
+    // and stagingReviews.observe (inside syncPr) reads it. Written under the repository and project ids ADO reports
+    // (the ids every reader resolves from the snapshot), not the configured ids the tool was called with.
+    if (created) await svc.store.recordPrAuthor(run.companyId, cfg.organization.name, existing.repository?.project?.id ?? project.projectId, existing.repository?.id ?? '', String(prId), run.agentId, nowIso());
     // Only a create by the issue's assignee or an operator establishes producer authority.
     // An existing PR, a branch match and a readable issue ID can still supply a normal link.
     if (issue) {
@@ -160,7 +167,9 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
       const reviewerId = await identityId(svc, run.companyId, cfg, 'reviewer');
       if (snap.createdById && snap.createdById === reviewerId) await refuse('self_review', 'The reviewer identity opened this pull request');
       const links = await svc.store.linksForObject(run.companyId, 'pull_request', snap.org, snap.projectId, snap.repoId, String(snap.prId));
-      if (links.some((l) => l.authorAgentId && l.authorAgentId.toLowerCase() === run.agentId.toLowerCase())) await refuse('self_review', 'You authored this pull request and cannot review it');
+      const prAuthor = await svc.store.prAuthor(run.companyId, snap.org, snap.projectId, snap.repoId, String(snap.prId));
+      const authorIds = new Set([...links.map((l) => l.authorAgentId), prAuthor?.agentId].filter((x): x is string => !!x).map((x) => x.toLowerCase()));
+      if (authorIds.has(run.agentId.toLowerCase())) await refuse('self_review', 'You authored this pull request and cannot review it');
     }
     if (!verdictFunctions.length) await refuse('not_a_verdict_function', 'No vote was posted because you are not registered in an approval verdict function. Use ado_pr_comment_post to leave review feedback');
     // Persist the current iteration first: the iteration effect (status pending) must happen BEFORE our verdict, never overwrite it.

@@ -10,7 +10,7 @@ import { BOARD_ACCEPTED_INTERVAL, type TargetControl } from './autocomplete/targ
 import type { Config, ProjectConfig, Role } from './config.ts';
 import { deltaEvents, prKey, snapshotChanged, type PrEvent } from './delta.ts';
 import { StagingReviewRequests } from './gate/staging-review-requests.ts';
-import { ChildCreateNotSent, type Host, type IssueRef } from './host.ts';
+import { ChildCreateNotSent, type HiddenCheckout, type Host, type IssueRef } from './host.ts';
 import { issueKeyFromBranch, issueKeyFromTitle } from './links.ts';
 import { neutralize } from './sanitize.ts';
 import { alertPayload, decideEvent, failedTasks, qaPayload, verifyDeploy } from './pipeline-events.ts';
@@ -747,8 +747,11 @@ export class Service {
     await this.store.audit({ id: this.host.uuid(), companyId, at: new Date(this.host.now()).toISOString(), action: 'pipeline_event', target: { pipelineId, runId, result }, outcome, detail: { reason, ...(issue ? { issueId: issue.issueId.slice(0, 100), issueIdentifier: issue.identifier.slice(0, 40) } : {}) } });
   }
 
-  /** Resolve an issue the run is working on: explicit id, else the issue this run checked out, else the agent's single in-progress issue. */
-  async issueForRun(companyId: string, agentId: string, issueId?: string, runId?: string): Promise<IssueRef | null> {
+  /**
+   * Resolve an issue the run is working on: explicit id, else the issue this run checked out, else the agent's single in-progress issue.
+   * A hidden checkout is the answer too, so no other issue ever takes its place.
+   */
+  async issueForRun(companyId: string, agentId: string, issueId?: string, runId?: string): Promise<IssueRef | HiddenCheckout | null> {
     if (issueId) return this.host.issues.get(companyId, issueId);
     if (runId) { const co = await this.host.issues.checkedOutBy(companyId, agentId, runId); if (co) return co; }
     const mine = await this.host.issues.inProgressFor(companyId, agentId);

@@ -2,6 +2,7 @@
 // was sent, and that a refusal was recorded. The positive case asserts both audit rows, zero approval rows and zero new issues.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { FakeAdo, type FakePr } from './fake-ado.ts';
 import { addIssue, AUTHOR_AGENT, COMPANY, makeHarness, OPERATOR_AGENT, REVIEWER_AGENT, type Harness, type TestIssue } from './test-host.ts';
 import { Service } from '../src/service.ts';
@@ -169,6 +170,20 @@ test('no bound issue: the issue must exist, be yours and be in progress or in re
   const other = addIssue(h!, 'ALRAA-9101', { status: 'in_progress', assigneeAgentId: OPERATOR_AGENT });
   assert.equal((await arm(other)).error, 'no_bound_issue', 'an issue assigned to someone else');
   assert.equal((await run(ARM, { prId: PR, repository: 'KippiOwl', reason: 'x' }, ctx(AUTHOR_AGENT))).error, undefined, 'without issueId the single in-progress issue of the caller is used');
+});
+
+test('a private checked-out task arms by its id; the completion check cannot read it, so nothing is completed', async t => {
+  if (skip(t)) return;
+  const issue = await eligible(PR, { isPrivate: false });
+  issue.isPrivate = true;
+  const context = ctx(AUTHOR_AGENT); h!.checkouts.set(context.runId, issue.id);
+  const armed = await run(ARM, { prId: PR, repository: 'KippiOwl', reason: 'staging' }, context);
+  assert.equal(armed.error, undefined, JSON.stringify(armed));
+  assert.equal((await h!.pg.query<{ issue_id: string }>(`SELECT issue_id FROM ${NS}.autocomplete_request`))[0]!.issue_id, issue.id);
+  await tick();
+  assert.equal((await stateOf()).state, 'armed');
+  assert.equal((await stateOf()).reason_code, 'issue_unbound');
+  assert.equal(patches().length, 0);
 });
 
 test('a new head after arming retires the request; re-arming at the new head is the only way forward', async t => {
@@ -1234,4 +1249,119 @@ test('attribution: an immediate answer recorded while a readback decides is not 
   assert.equal((await audits('autocomplete:applied')).length, 1);
   assert.equal((await audits('autocomplete:unattributed')).length, 0);
   assert.equal(patches().length, 0, 'this request never sent a completion: the answer was recorded by the call that did');
+});
+
+// ALR-697: under the staging light gate the recorded PR author is excluded from the techlead verdict, the same as the approval path does. The author is
+// known only through pr_author (the binding link carries no author), and the armer is an operator, so the proposer exclusion cannot cover for it.
+const lightCfg = (): Config => parseConfig(baseConfig(fake, {
+  organization: { name: 'alroze' }, projects: [{ projectId: fake.project.id, name: 'alroze-technologies', protectedBranches: ['refs/heads/main'] }],
+  roles: { authorAgentIds: [AUTHOR_AGENT], reviewerAgentIds: [REVIEWER_AGENT, SECURITY], operatorAgentIds: [OPERATOR_AGENT] },
+  approval: { mode: 'board', verdictFunctions: { techlead: [AUTHOR_AGENT, REVIEWER_AGENT], security: [SECURITY] }, requiredVerdictFunctions: ['techlead', 'security'], stagingLightGate: { enabled: true, sensitiveGlobs: ['auth/**'] } },
+  review: { requireIndependentReviewer: false },
+  platformAdmin: { autoComplete: { enabled: true, proposerAgentIds: [AUTHOR_AGENT], requiredVerdictFunctions: ['security'] } },
+}));
+async function lightPr(issueIdentifier: string) {
+  h!.configs.set(COMPANY, lightCfg());
+  pr(PR); build(PR); green(PR);
+  const issue = addIssue(h!, issueIdentifier, { status: 'in_progress', assigneeAgentId: OPERATOR_AGENT });
+  const linked = await run('ado_link_create', { issueId: issue.id, kind: 'pull_request', externalId: PR, repository: 'KippiOwl' }, ctx(OPERATOR_AGENT));
+  assert.equal(linked.error, undefined, JSON.stringify(linked));
+  await svc.store.recordPrAuthor(COMPANY, 'alroze', fake.project.id, 'rk', String(PR), AUTHOR_AGENT, new Date(h!.now.t).toISOString());
+  const vote = (agentId: string, v: number) => svc.store.addVerdict({ id: randomUUID(), companyId: COMPANY, org: 'alroze', projectId: fake.project.id, repoId: 'rk', prId: PR,
+    commit: H0, iteration: 1, agentId, fn: 'techlead', vote: v, runId: randomUUID(), at: new Date(h!.now.t).toISOString() });
+  const armed = await run(ARM, { prId: PR, repository: 'KippiOwl', issueId: issue.id, reason: 'staging' }, ctx(OPERATOR_AGENT));
+  return { issue, vote, armed };
+}
+
+test('light gate: the PR author recorded only in pr_author does not count toward the techlead verdict in the armed path', async t => {
+  if (skip(t)) return;
+  const f = await lightPr('ALRAA-9300');
+  await f.vote(AUTHOR_AGENT, 10);
+  assert.equal(f.armed.error, undefined, JSON.stringify(f.armed));
+  await tick();
+  assert.equal((await stateOf()).state, 'armed', 'the author vote alone does not complete');
+  assert.equal((await stateOf()).reason_code, 'verdict_missing');
+  assert.equal(patches().length, 0);
+  // Control: a techlead verdict by someone else is what the gate asks for, and it completes the request.
+  await f.vote(REVIEWER_AGENT, 10);
+  await tick();
+  assert.equal((await stateOf()).state, 'applied');
+  assert.equal(patches().length, 1);
+});
+
+test('light gate: the send guard re-reads verdicts and does not count the recorded author either', async t => {
+  if (skip(t)) return;
+  const f = await lightPr('ALRAA-9301');
+  await f.vote(AUTHOR_AGENT, 10);
+  await f.vote(REVIEWER_AGENT, 10);
+  assert.equal(f.armed.error, undefined, JSON.stringify(f.armed));
+  // After the pre-call read the reviewer leaves the techlead list (the configuration is read again at the guard). Only the author's +10 is left,
+  // and it must not satisfy the gate at the send guard.
+  const restore = beforeConfigRead(3, () => {
+    const next = lightCfg(); next.approval.verdictFunctions.techlead = [AUTHOR_AGENT]; h!.configs.set(COMPANY, next);
+  });
+  try { await tick(); } finally { restore(); }
+  assert.equal(patches().length, 0, 'nothing was sent on the author vote');
+  assert.equal((await stateOf()).state, 'armed');
+  assert.equal((await stateOf()).reason_code, 'verdict_missing');
+  assert.ok(await guardRefusal('verdict_missing'), 'the refusal at the guard is recorded as unsent');
+});
+
+// ALR-687: the recorded PR author (pr_author) is an author for auto-complete authority, not only the binding link's author. A pull request opened from a
+// private checkout has the author recorded there even when no exact link carries one.
+test('authority: a PR whose author is recorded only in pr_author, with an exact link that carries no author, arms and completes', async t => {
+  if (skip(t)) return;
+  pr(PR); build(PR); green(PR);
+  const issue = addIssue(h!, 'ALRAA-9400', { status: 'in_progress', assigneeAgentId: AUTHOR_AGENT });
+  const linked = await run('ado_link_create', { issueId: issue.id, kind: 'pull_request', externalId: PR, repository: 'KippiOwl' }, ctx(AUTHOR_AGENT));
+  assert.equal(linked.error, undefined, JSON.stringify(linked));
+  await svc.store.recordPrAuthor(COMPANY, 'alroze', fake.project.id, 'rk', String(PR), AUTHOR_AGENT, iso(h!.now.t));
+  const v = await verdict(PR); assert.equal(v.error, undefined, JSON.stringify(v));
+  green(PR);
+  const armed = await arm(issue);
+  assert.equal(armed.error, undefined, `the recorded author may arm: ${JSON.stringify(armed)}`);
+  assert.equal((await audits(ARM)).filter((a) => a.outcome.startsWith('refused')).length, 0, 'the arm was not refused');
+  await tick();
+  assert.equal((await stateOf()).state, 'applied', 'settle does not retire the request for authority reasons');
+  assert.notEqual((await stateOf()).reason_code, 'authority_revoked');
+  assert.equal(patches().length, 1);
+});
+
+test('authority: with the author only in pr_author and no link, arm stops at no_bound_issue, not role_denied; the armed request retires as unlinked, not authority_revoked', async t => {
+  if (skip(t)) return;
+  pr(PR); build(PR); green(PR);
+  const issue = addIssue(h!, 'ALRAA-9401', { status: 'in_progress', assigneeAgentId: AUTHOR_AGENT });
+  await svc.store.recordPrAuthor(COMPANY, 'alroze', fake.project.id, 'rk', String(PR), AUTHOR_AGENT, iso(h!.now.t));
+  const v = await verdict(PR); assert.equal(v.error, undefined, JSON.stringify(v));
+  green(PR);
+  // Arming still needs an exact binding link (no_bound_issue), so the author gate passes and the arm stops at the link check.
+  assert.equal((await arm(issue)).error, 'no_bound_issue', 'the recorded author passes the author gate; the missing link is the refusal');
+});
+
+test('authority: an armed request whose author is recorded only in pr_author is retired as unlinked, not authority_revoked, when its link is missing', async t => {
+  if (skip(t)) return;
+  pr(PR); build(PR); green(PR);
+  const issue = addIssue(h!, 'ALRAA-9403', { status: 'in_progress', assigneeAgentId: AUTHOR_AGENT });
+  await svc.store.recordPrAuthor(COMPANY, 'alroze', fake.project.id, 'rk', String(PR), AUTHOR_AGENT, iso(h!.now.t));
+  const v = await verdict(PR); assert.equal(v.error, undefined, JSON.stringify(v));
+  green(PR);
+  // The armed request is inserted directly, since arming needs a link. Authority follows from pr_author, so the settle retires it for the missing link.
+  await new AutoCompleteStore(h!.host.db).insertArmed({ id: randomUUID(), companyId: COMPANY, org: 'alroze', projectId: fake.project.id, repoId: 'rk', repoName: 'KippiOwl',
+    prId: PR, head: H0, targetRef: 'refs/heads/main', armedBy: AUTHOR_AGENT, issueId: issue.id, armedAt: iso(h!.now.t), expiresAt: iso(h!.now.t + 3_600_000) });
+  await tick();
+  assert.equal(patches().length, 0);
+  assert.equal((await stateOf()).state, 'retired');
+  assert.equal((await stateOf()).reason_code, 'unlinked', 'authority holds through pr_author; only the missing link retires it');
+});
+
+test('authority: a pr_author record naming someone else does not make the proposer the author, and the arm stays role_denied', async t => {
+  if (skip(t)) return;
+  pr(PR); build(PR); green(PR);
+  const issue = addIssue(h!, 'ALRAA-9402', { status: 'in_progress', assigneeAgentId: AUTHOR_AGENT });
+  const linked = await run('ado_link_create', { issueId: issue.id, kind: 'pull_request', externalId: PR, repository: 'KippiOwl' }, ctx(AUTHOR_AGENT));
+  assert.equal(linked.error, undefined, JSON.stringify(linked));
+  await svc.store.recordPrAuthor(COMPANY, 'alroze', fake.project.id, 'rk', String(PR), REVIEWER_AGENT, iso(h!.now.t));
+  assert.equal((await arm(issue)).error, 'role_denied');
+  assert.equal((await audits(ARM)).filter((a) => a.outcome === 'refused:role_denied').length, 1, 'the refusal is recorded');
+  assert.equal((await rows()).length, 0);
 });

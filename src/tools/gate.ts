@@ -12,6 +12,7 @@ import { NS } from '../namespace.ts';
 import { pgTextArray } from '../pg-array.ts';
 import { neutralize } from '../sanitize.ts';
 import type { Service } from '../service.ts';
+import type { IssueRef } from '../host.ts';
 import { audit, CARD_PROBLEMS, identityId, readCard, requireReadableTask, requireRepo, roleAllowed, toRef, ToolError, workProductStep, type RunCtx, type ToolOut } from './common.ts';
 import { markUnsure } from '../write-outcome.ts';
 import { evaluateApproval, type ApprovalFacts } from './approval.ts';
@@ -310,7 +311,9 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (!project.stagingGateRepositories.some((r) => lc(r) === lc(repo))) throw new ToolError('gate_not_required', 'No staging gate is configured for this repository');
     const prId = num(a.prId); if (!prId) throw new ToolError('bad_request', 'prId is required');
     const { snap, links } = await svc.syncPr(run.companyId, cfg, project, repo, prId, 'gate:ado_pr_gate_post');
-    if (links.some((l) => l.authorAgentId && lc(l.authorAgentId) === lc(run.agentId))) throw new ToolError('self_review', 'You authored this pull request and cannot post its gate result');
+    const prAuthor = await svc.store.prAuthor(run.companyId, snap.org, snap.projectId, snap.repoId, String(snap.prId));
+    const authorIds = new Set([...links.map((l) => l.authorAgentId), prAuthor?.agentId].filter((x): x is string => !!x).map(lc));
+    if (authorIds.has(lc(run.agentId))) throw new ToolError('self_review', 'You authored this pull request and cannot post its gate result');
     await svc.store.addGate({ id: host.uuid(), companyId: run.companyId, org: snap.org, projectId: snap.projectId, repoId: snap.repoId, prId: snap.prId, commit: snap.lastMergeSourceCommit, iteration: snap.iterationCount, state, agentId: run.agentId, runId: run.runId, evidenceUrl: evidence, at: nowIso() });
     await audit(svc, host, run, 'ado_pr_gate_post', { prId: snap.prId, repo: snap.repoName }, 'ok', links[0]?.issueId, { state, commit: snap.lastMergeSourceCommit.slice(0, 7) });
     return { content: `Staging gate ${state} recorded for !${snap.prId} at ${snap.lastMergeSourceCommit.slice(0, 7)}.`, data: { state, commit: snap.lastMergeSourceCommit } };
@@ -481,12 +484,14 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     const exact = links.filter((l) => l.confidence === 'exact');
     const mine = await svc.issueForRun(run.companyId, run.agentId, undefined, run.runId);
     // A confirmation card cannot be put on a closed issue, so prefer the caller's own linked issue, then any open linked issue.
-    if (mine && exact.some((l) => l.issueId === mine.id) && !CLOSED_ISSUE.has(mine.status)) return mine.id;
+    // A hidden checkout is open: only an in-progress task counts as one.
+    const mineOpen = !!mine && ('hidden' in mine || !CLOSED_ISSUE.has(mine.status));
+    if (mine && mineOpen && exact.some((l) => l.issueId === mine.id)) return mine.id;
     for (const l of exact) {
       const issue = await host.issues.get(run.companyId, l.issueId).catch(() => null);
       if (issue && !CLOSED_ISSUE.has(issue.status)) return l.issueId;
     }
-    if (mine && !CLOSED_ISSUE.has(mine.status)) return mine.id;
+    if (mine && mineOpen) return mine.id;
     if (exact.length) throw new ToolError('no_open_issue_for_confirmation', 'Every issue linked to this object is closed, and the caller has no open issue of its own. Run this from an open issue (or link one with ado_link_create) so the confirmation has a place to appear.');
     throw new ToolError('no_issue_for_confirmation', 'No issue is linked to this object; link one with ado_link_create so the confirmation has a place to appear');
   }
@@ -634,7 +639,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       const approverIds = [...cfg.approval.approverAgentIds, ...cfg.platformAdmin.deployApproval.approverAgentIds];
       const given = str(a.issueId);
       const issue = await svc.issueForRun(run.companyId, run.agentId, given, run.runId).catch(() => null);
-      const standing = await proposeStanding(svc, host, run, { projectId: project.projectId, projectName: project.name, pipelineId, branch, commit: commit ?? undefined, parameters: a.parameters, initiatorIsApprover: approverIds.some((x) => lc(x) === lc(run.agentId)), issue: issue ? { id: issue.id, assigneeAgentId: issue.assigneeAgentId, status: issue.status } : null });
+      const standing = await proposeStanding(svc, host, run, { projectId: project.projectId, projectName: project.name, pipelineId, branch, commit: commit ?? undefined, parameters: a.parameters, initiatorIsApprover: approverIds.some((x) => lc(x) === lc(run.agentId)), issue: issue && !('hidden' in issue) ? { id: issue.id, assigneeAgentId: issue.assigneeAgentId, status: issue.status } : null });
       if (standing) return standing;
     }
     const approved = { projectId: project.projectId, pipelineId, branch, parameters: params ?? null, commit: commit ?? null };
@@ -644,7 +649,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         if (given && !/^[0-9a-f-]{36}$/i.test(given)) throw new ToolError('bad_request', 'issueId must be a UUID');
         const issue = await svc.issueForRun(run.companyId, run.agentId, given, run.runId);
         if (!issue) throw new ToolError('no_issue_for_confirmation', 'A protected pipeline run needs an issue to ask on: this run has no single checked-out issue. Pass issueId (an issue assigned to you and in progress).');
-        if (given && (issue.assigneeAgentId !== run.agentId || issue.status !== 'in_progress')) throw new ToolError('issue_not_yours', 'issueId must be an in-progress issue assigned to you');
+        if (given && ((issue as IssueRef).assigneeAgentId !== run.agentId || (issue as IssueRef).status !== 'in_progress')) throw new ToolError('issue_not_yours', 'issueId must be an in-progress issue assigned to you');
         const reason = neutralize(String(a.reason ?? '').slice(0, 500));
         if (cfg.approval.mode !== 'board' && cfg.approval.pipelineRunsByApprovers && !reason.trim()) throw new ToolError('bad_request', 'A protected pipeline run needs a reason: the approver decides on it');
         return { issueId: issue.id, hash: hashArgs(approved), args: { ...approved, project: project.name, reason }, prompt: `Run pipeline ${pipelineId} in ${project.name} on ${branch}? (protected)`, details: `Project **${project.name}**, pipeline **${pipelineId}**, branch \`${branch}\`.\n\nReason: ${reason || 'not given'}\n\nA run on a protected pipeline or branch can deploy.` };
@@ -726,7 +731,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         if (given && !/^[0-9a-f-]{36}$/i.test(given)) throw new ToolError('bad_request', 'issueId must be a UUID');
         const issue = await svc.issueForRun(run.companyId, run.agentId, given, run.runId);
         if (!issue) throw new ToolError('no_issue_for_confirmation', 'Queueing a build policy needs an issue to ask on: this run has no single checked-out issue. Pass issueId (an issue assigned to you and in progress).');
-        if (given && (issue.assigneeAgentId !== run.agentId || issue.status !== 'in_progress')) throw new ToolError('issue_not_yours', 'issueId must be an in-progress issue assigned to you');
+        if (given && ((issue as IssueRef).assigneeAgentId !== run.agentId || (issue as IssueRef).status !== 'in_progress')) throw new ToolError('issue_not_yours', 'issueId must be an in-progress issue assigned to you');
         const reason = neutralize(String(a.reason ?? '').slice(0, 500));
         if (cfg.approval.mode !== 'board' && cfg.approval.pipelineRunsByApprovers && !reason.trim()) throw new ToolError('bad_request', 'Queueing a build policy needs a reason: the approver decides on it');
         const l = await live();

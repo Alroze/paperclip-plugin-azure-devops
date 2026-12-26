@@ -87,10 +87,11 @@ export function createHost(ctx: PluginContext, db: Db): Host {
       async get(companyId, issueId) { try { const i = await ctx.issues.get(issueId, companyId); return i ? toRef(i as never) : null; } catch { return null; } },
       async readable(companyId, issueId) { return !!(await ctx.issues.get(issueId, companyId)); },
       async blockers(companyId, issueId) { const r = await ctx.issues.relations.get(issueId, companyId); return r.blockedBy.map((b) => ({ id: b.id, identifier: b.identifier ?? '', status: b.status })); },
+      // As findByIdentifier: the SQL only finds the id. A checkout the host will not show stays a checkout, with nothing but that id.
       async checkedOutBy(companyId, agentId, runId) {
         try {
-          const r = await db.query<{ id: string; identifier: string; status: string; assignee_agent_id: string | null; title: string }>(`SELECT i.id, i.identifier, i.status, i.assignee_agent_id, i.title FROM public.issues i WHERE i.company_id=$1 AND i.assignee_agent_id=$2 AND i.status='in_progress' AND (i.checkout_run_id=$3::uuid OR i.execution_run_id=$3::uuid) LIMIT 2`, [companyId, agentId, runId]);
-          return r.length === 1 ? { id: r[0]!.id, identifier: r[0]!.identifier, status: r[0]!.status, assigneeAgentId: r[0]!.assignee_agent_id, title: r[0]!.title } : null;
+          const r = await db.query<{ id: string }>(`SELECT i.id FROM public.issues i WHERE i.company_id=$1 AND i.assignee_agent_id=$2 AND i.status='in_progress' AND (i.checkout_run_id=$3::uuid OR i.execution_run_id=$3::uuid) LIMIT 2`, [companyId, agentId, runId]);
+          return r.length === 1 ? await this.get(companyId, r[0]!.id) ?? { id: r[0]!.id, hidden: true } : null;
         } catch { return null; }
       },
       async inProgressFor(companyId, agentId) { try { return (await ctx.issues.list({ companyId, assigneeAgentId: agentId, status: 'in_progress', limit: 5 })).map((i) => toRef(i as never)); } catch { return []; } },

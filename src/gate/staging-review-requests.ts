@@ -87,7 +87,8 @@ export class StagingReviewRequests {
       if (!supports(current) || scopeOf(cfg, current, snap.repoId) || current.lastMergeSourceCommit.toLowerCase() !== head) return;
 
       const policy = requiredFunctions(true, evidence, stagingLightGateOf(cfg), []);
-      const authorIds = new Set([producer.assigneeAgentId, ...links.map((item) => item.authorAgentId)].map((id) => id?.toLowerCase()));
+      const prAuthor = await svc.store.prAuthor(companyId, snap.org, snap.projectId, snap.repoId, String(snap.prId));
+      const authorIds = new Set([producer.assigneeAgentId, ...links.map((item) => item.authorAgentId), prAuthor?.agentId].map((id) => id?.toLowerCase()));
       for (const fn of Object.keys(roles) as ReviewFunction[]) {
         if (!policy.required.includes(fn)) continue;
         const key = forHead(fn);

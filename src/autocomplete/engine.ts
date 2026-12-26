@@ -99,7 +99,7 @@ function blockingThreads(list: ThreadFact[]): number {
 }
 
 /** Everything the rules read, from live state, read only: no provider write and no automatic heal. Read failures become null or false (fail closed). */
-interface Observed { snap: PrSnap; evidence?: ChangedFilesEvidence; links: LinkRow[]; problems: string[]; verdicts: VerdictFact[]; threads: number | null; labels: string[] | null; policiesReadable: boolean; issue: { status: string; assigneeAgentId: string | null } | null }
+interface Observed { snap: PrSnap; evidence?: ChangedFilesEvidence; links: LinkRow[]; prAuthorId: string | null; problems: string[]; verdicts: VerdictFact[]; threads: number | null; labels: string[] | null; policiesReadable: boolean; issue: { status: string; assigneeAgentId: string | null } | null }
 async function observe(svc: Service, host: Host, companyId: string, cfg: Config, project: ProjectConfig, row: RequestRow): Promise<Observed | null> {
   const snap = await svc.snapshotReadOnly(companyId, cfg, project, REPO, row.pr_id).catch((e: unknown) => {
     if ((e as { code?: string })?.code === 'repo_not_in_scope') return null;
@@ -107,7 +107,9 @@ async function observe(svc: Service, host: Host, companyId: string, cfg: Config,
   });
   if (!snap) return null;
   const links = await svc.store.linksForObject(companyId, 'pull_request', snap.org, snap.projectId, snap.repoId, String(row.pr_id));
-  const threads = await svc.read(companyId, cfg, (api) => api.threadsChecked(snap.projectId, snap.repoId, row.pr_id)).then(blockingThreads).catch(() => null);
+  // The recorded author is read directly: a failed read throws (fail closed), it is never taken for "no author recorded".
+  const prAuthorId = (await svc.store.prAuthor(companyId, snap.org, snap.projectId, snap.repoId, String(row.pr_id)))?.agentId ?? null;
+  const threads =await svc.read(companyId, cfg, (api) => api.threadsChecked(snap.projectId, snap.repoId, row.pr_id)).then(blockingThreads).catch(() => null);
   const labels = await svc.read(companyId, cfg, (api) => api.prLabelsChecked(snap.projectId, snap.repoId, row.pr_id)).then((ls) => ls.filter((l) => l.active).map((l) => l.name)).catch(() => null);
   // One validated policy read decides readiness and is what the audit records: its entries replace the snapshot's policy list, so the two never disagree.
   const evals = await svc.read(companyId, cfg, (api) => api.policyEvaluationsChecked(snap.projectId, snap.projectId, row.pr_id)).catch(() => null);
@@ -120,7 +122,7 @@ async function observe(svc: Service, host: Host, companyId: string, cfg: Config,
   const evidence = stagingLightGateOf(cfg).enabled && !scopeOf(cfg, snap, row.repo_id)
     ? await observeChangedFiles(svc, companyId, cfg, snap)
     : undefined;
-  return { snap, evidence, links, problems, verdicts, threads, labels, policiesReadable: evals !== null, issue };
+  return { snap, evidence, links, prAuthorId, problems, verdicts, threads, labels, policiesReadable: evals !== null, issue };
 }
 
 /**
@@ -132,12 +134,13 @@ function bindingOf(links: LinkRow[], issueId: string | null): LinkRow | null {
   return links.find((l) => l.kind === 'pull_request' && lc(l.issueId) === lc(issueId) && l.confidence === 'exact') ?? null;
 }
 
-/** Who may still have this completion sent: an operator, or the proposer that is the recorded author through the same binding link. */
-function authorityOf(cfg: Config, caller: string, links: LinkRow[], issueId: string | null): { authorized: boolean; linked: boolean } {
+/** Who may still have this completion sent: an operator, or the proposer that is the recorded author (the binding link, or pr_author). */
+function authorityOf(cfg: Config, caller: string, links: LinkRow[], issueId: string | null, prAuthorId: string | null): { authorized: boolean; linked: boolean } {
   const operator = has(cfg.roles.operatorAgentIds, caller);
   const proposer = has(autoCompleteOf(cfg).proposerAgentIds, caller);
   const binding = bindingOf(links, issueId);
-  const author = !!binding?.authorAgentId && lc(binding.authorAgentId) === lc(caller);
+  // The recorded author is the binding link's author or the author recorded for the pull request (pr_author), whichever the caller matches.
+  const author = (!!binding?.authorAgentId && lc(binding.authorAgentId) === lc(caller)) || (!!prAuthorId && lc(prAuthorId) === lc(caller));
   return { authorized: operator || (proposer && author), linked: !!binding };
 }
 
@@ -147,14 +150,14 @@ function policyOf(cfg: Config, row: RequestRow, o: Observed): StagingPolicy {
 
 function readyOf(cfg: Config, row: RequestRow, o: Observed, nowMs: number, cap: { used: number; max: number; check: boolean },
   policy = policyOf(cfg, row, o)): ReadyFacts & { policy: StagingPolicy } {
-  const auth = authorityOf(cfg, row.armed_by_agent_id, o.links, row.issue_id);
+  const auth = authorityOf(cfg, row.armed_by_agent_id, o.links, row.issue_id, o.prAuthorId);
   const light = policy.state !== 'legacy';
   const completionProblems = light && !o.snap.policies.some((p) => p.blocking && /build/i.test(p.name) && p.status === 'approved')
     ? [...o.problems, 'no blocking Build policy is approved on the target branch']
     : o.problems;
   return {
     nowMs, expiresAtMs: ms(row.expires_at), armedHead: row.head_commit.toLowerCase(), headNow: o.snap.lastMergeSourceCommit,
-    completionProblems, verdicts: light ? independentVerdicts(o.verdicts, o.links, row.armed_by_agent_id) : o.verdicts,
+    completionProblems, verdicts: light ? independentVerdicts(o.verdicts, o.links, row.armed_by_agent_id, o.prAuthorId) : o.verdicts,
     approval: cfg.approval, requiredFunctions: policy.required, armedBy: row.armed_by_agent_id,
     evidenceUnavailable: policy.state === 'incomplete' || policy.state === 'unavailable',
     evidenceHeadMoved: o.evidence?.state === 'unavailable' && o.evidence.reason === 'head_changed', policy,
@@ -198,7 +201,8 @@ export async function armAutoComplete(svc: Service, host: Host, run: RunCtx, a: 
   if (!isOperator && !has(ac.proposerAgentIds, caller)) return refuse('role_denied', null, 'Only an author agent listed for auto-complete, or an operator, may arm a completion.');
   // The caller must work on a bound issue: in progress or in review, assigned to the caller (the same binding as the standing policy).
   const issue = await svc.issueForRun(run.companyId, caller, str(a.issueId), run.runId).catch(() => null);
-  if (!issue || !has([caller], issue.assigneeAgentId) || !BOUND_ISSUE.includes(issue.status)) return refuse('no_bound_issue', issue?.id ?? null, 'Arm from an issue you own that is in progress or in review. The issue must be assigned to you.');
+  // A hidden checkout is the caller's own in-progress task by the way it is found; only its id is bound.
+  if (!issue || (!('hidden' in issue) && (!has([caller], issue.assigneeAgentId) || !BOUND_ISSUE.includes(issue.status)))) return refuse('no_bound_issue', issue?.id ?? null, 'Arm from an issue you own that is in progress or in review. The issue must be assigned to you.');
   // Admission reads only: a read-only snapshot and the ledger. Nothing is written to Azure DevOps before the scope and the authority are known.
   const snap = await svc.snapshotReadOnly(run.companyId, cfg, project, REPO, prId).catch((e: unknown) => {
     if ((e as { code?: string })?.code === 'repo_not_in_scope') return null;
@@ -212,9 +216,12 @@ export async function armAutoComplete(svc: Service, host: Host, run: RunCtx, a: 
   if (named.length !== 1) return refuse('out_of_scope', issue.id, `Repository ${REPO} is not unique in the project.`);
   const scope = scopeRefusal({ org: cfg.organization.name, projectName: snap.projectName, repoName: snap.repoName, repoId: snap.repoId, pinnedRepoId: named[0]!.id, targetRef: snap.targetRef, sourceRef: snap.sourceRef, forked: !!snap.forked });
   if (scope) return refuse(scope, issue.id, 'The pull request is outside the auto-complete scope.');
-  // The author is verified through the exact link to this issue; a title match is not a link, so it cannot establish authorship either.
+  // The author is the author of the exact link to this issue or the recorded PR author; a title match is not a link, so it cannot establish authorship.
   const binding = bindingOf(links, issue.id);
-  if (!isOperator && !(binding?.authorAgentId && lc(binding.authorAgentId) === lc(caller))) return refuse('role_denied', issue.id, 'Only the recorded author agent of this pull request, linked to this issue with an exact link, or an operator, may arm it.');
+  // The recorded author is read directly (a read error throws, so the arm is refused) and counts whether or not the exact link carries an author.
+  const prAuthor = await svc.store.prAuthor(run.companyId, snap.org, snap.projectId, snap.repoId, String(prId));
+  const isAuthor = (id: string | null | undefined): boolean => !!id && lc(id) === lc(caller);
+  if (!isOperator && !isAuthor(binding?.authorAgentId) && !isAuthor(prAuthor?.agentId)) return refuse('role_denied', issue.id, 'Only the recorded author agent of this pull request, or an operator, may arm it.');
   if (!binding) return refuse('no_bound_issue', issue.id, 'Link this pull request to the issue you work on (ado_link_create). A title match is not a link.');
   if (snap.status !== 'active') return refuse('not_active', issue.id, `The pull request is ${snap.status}, so there is nothing to complete.`);
   const head = snap.lastMergeSourceCommit.toLowerCase();
@@ -309,6 +316,7 @@ async function decideAt(svc: Service, host: Host, companyId: string, row: Reques
   const refuse = (code: string, terminal: boolean, reason: string): { refusal: Refusal; evaluation: null } => ({ refusal: { code, terminal, release: true, reasons: [reason] }, evaluation: null });
   // 1. The authority facts, read first: the link to the bound issue, then the bound issue.
   const links = await svc.store.linksForObject(companyId, 'pull_request', o.snap.org, o.snap.projectId, o.snap.repoId, String(row.pr_id));
+  const prAuthorId = (await svc.store.prAuthor(companyId, o.snap.org, o.snap.projectId, o.snap.repoId, String(row.pr_id)))?.agentId ?? null;
   const issueRef = row.issue_id ? await host.issues.get(companyId, row.issue_id).catch(() => null) : null;
   // 2. Then the configuration, the stored claim, the scope, the clock and the reservation. A release, a role change or a pause made during step 1 is seen here.
   const after = await svc.cfg(companyId);
@@ -333,7 +341,7 @@ async function decideAt(svc: Service, host: Host, companyId: string, row: Reques
   // A same-head veto can arrive while changed files are being read or the applying audit is being written.
   const verdicts = policy.state === 'legacy' ? o.verdicts
     : latestVerdicts(await svc.store.verdictsFor(companyId, o.snap.projectId, o.snap.repoId, cur.pr_id, cur.head_commit));
-  const final: Observed = { ...o, verdicts, links, issue: issueRef ? { status: issueRef.status, assigneeAgentId: issueRef.assigneeAgentId } : null };
+  const final: Observed = { ...o, verdicts, links, prAuthorId, issue: issueRef ? { status: issueRef.status, assigneeAgentId: issueRef.assigneeAgentId } : null };
   const facts = readyOf(after, cur, final, nowMs, { ...cap, check: false }, policy);
   const r = readiness(facts);
   const evaluation = evaluationOf(final, facts.policy, r, cap);

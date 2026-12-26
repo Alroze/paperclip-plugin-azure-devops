@@ -67,6 +67,7 @@ export async function makeHarness(fake: FakeAdo, configOver: Record<string, unkn
   for (let i = 0; i < 2; i++) await pg.query(readFileSync(new URL('../migrations/007_standing_policy.sql', import.meta.url), 'utf8'));
   for (let i = 0; i < 2; i++)   await pg.query(readFileSync(new URL('../migrations/008_autocomplete.sql', import.meta.url), 'utf8'));
   await pg.query(readFileSync(new URL('../migrations/009_effect_owner_outcome.sql', import.meta.url), 'utf8'));
+  await pg.query(readFileSync(new URL('../migrations/010_pr_author.sql', import.meta.url), 'utf8'));
   const now = { t: Date.parse('2026-10-25T10:00:00Z') };
   const issues = new Map<string, TestIssue>();
   const interactions = new Map<string, InteractionState & { issueId: string; prompt: string }>();
@@ -92,7 +93,7 @@ export async function makeHarness(fake: FakeAdo, configOver: Record<string, unkn
       readable,
       interactions: cards,
       blockers: async (c, id) => { const i = issues.get(id); if (!i || i.companyId !== c || i.blockersUnreadable) throw new Error('blockers unreadable'); return (i.blockedBy ?? []).map((b) => { const x = issues.get(b); if (!x) throw new Error('unknown blocker'); return { id: x.id, identifier: x.identifier, status: x.status }; }); },
-      checkedOutBy: async (c, _agent, runId) => { const id = checkouts.get(runId); const i = id ? issues.get(id) : undefined; return i && i.companyId === c ? i : null; },
+      checkedOutBy: async (c, _agent, runId) => { const id = checkouts.get(runId); const i = id ? issues.get(id) : undefined; return !i || i.companyId !== c ? null : (await readable(c, i.id).catch(() => false)) ? i : { id: i.id, hidden: true as const }; },
       inProgressFor: async (c, agent) => [...issues.values()].filter((x) => x.companyId === c && x.assigneeAgentId === agent && x.status === 'in_progress'),
       comment: async (_c, id, body) => { issues.get(id)!.comments.push(body); },
       setStatus: async (_c, id, status) => { issues.get(id)!.status = status; },
