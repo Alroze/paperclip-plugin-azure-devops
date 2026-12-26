@@ -4,6 +4,7 @@ import { FakeAdo } from './fake-ado.ts';
 import { AdoClient, AdoError } from '../src/ado/client.ts';
 import { AdoApi } from '../src/ado/api.ts';
 import { parseConfig } from '../src/config.ts';
+import { trackWrites, UnknownWriteOutcome } from '../src/write-outcome.ts';
 
 const REF = (id: string) => ({ type: 'secret_ref' as const, secretId: id });
 const cfgFor = (fake: FakeAdo, kind: 'pat' | 'entra' = 'pat') => parseConfig({
@@ -152,6 +153,104 @@ test('signed artifact downloads: default guard, no authorization header, no redi
     const big = Buffer.alloc(2000, 1);
     const bounded = new AdoClient('author', cfgFor(fake), { ...deps(fake), binaryFetch: async () => new Response(big) });
     await assert.rejects(() => bounded.downloadAnonymous('https://dev.azure.com/x.zip', 1000), (e: unknown) => e instanceof SendRefused && e.code === 'signed_download_too_large');
+  } finally { await fake.stop(); }
+});
+
+test('HTML 502 write: ado_unavailable, claim stays open -> UnknownWriteOutcome', async () => {
+  const toolOut = async (p: Promise<unknown>): Promise<{ error?: string }> => {
+    try { await p; return {}; } catch (e) { return { error: (e as AdoError).code }; }
+  };
+  const fake = await new FakeAdo().start();
+  try {
+    fake.addPr({ pullRequestId: 1 });
+    fake.fail(/^POST .*\/threads$/, 502, 2, { 'content-type': 'text/html' }, '<html>unavailable 502</html>');
+    const client = new AdoClient('author', cfgFor(fake), deps(fake));
+    const api = new AdoApi(client);
+    // Real text/html 5xx is not a definite refusal: the raw write throws ado_unavailable and the claim stays open.
+    await assert.rejects(() => api.createThread(fake.project.id, 'widgets', 1, { content: 'hello' }), (e: unknown) => (e as AdoError).code === 'ado_unavailable', 'HTTP 502 write throws ado_unavailable');
+    // Inside a tracked action the handler's returned error becomes UnknownWriteOutcome because the claim was never released.
+    await assert.rejects(() => trackWrites(true, () => toolOut(api.createThread(fake.project.id, 'widgets', 1, { content: 'hello' }))), (e: unknown) => e instanceof UnknownWriteOutcome, 'HTTP 502 tracked write returns UnknownWriteOutcome, not {error}');
+  } finally { await fake.stop(); }
+});
+
+test('HTML 503 write: ado_unavailable, claim stays open -> UnknownWriteOutcome', async () => {
+  const toolOut = async (p: Promise<unknown>): Promise<{ error?: string }> => {
+    try { await p; return {}; } catch (e) { return { error: (e as AdoError).code }; }
+  };
+  const fake = await new FakeAdo().start();
+  try {
+    fake.addPr({ pullRequestId: 1 });
+    fake.fail(/^POST .*\/threads$/, 503, 2, { 'content-type': 'text/html' }, '<html>unavailable 503</html>');
+    const client = new AdoClient('author', cfgFor(fake), deps(fake));
+    const api = new AdoApi(client);
+    // Real text/html 5xx is not a definite refusal: the raw write throws ado_unavailable and the claim stays open.
+    await assert.rejects(() => api.createThread(fake.project.id, 'widgets', 1, { content: 'hello' }), (e: unknown) => (e as AdoError).code === 'ado_unavailable', 'HTTP 503 write throws ado_unavailable');
+    // Inside a tracked action the handler's returned error becomes UnknownWriteOutcome because the claim was never released.
+    await assert.rejects(() => trackWrites(true, () => toolOut(api.createThread(fake.project.id, 'widgets', 1, { content: 'hello' }))), (e: unknown) => e instanceof UnknownWriteOutcome, 'HTTP 503 tracked write returns UnknownWriteOutcome, not {error}');
+  } finally { await fake.stop(); }
+});
+
+test('Entra token cached across two HTML 5xx writes: ado_unavailable each time, token requested once', async () => {
+  for (const status of [502, 503] as const) {
+    const fake = await new FakeAdo().start();
+    fake.clients.set('cid-a:author-pat', 'author-bot');
+    try {
+      fake.addPr({ pullRequestId: 1 });
+      fake.fail(/^POST .*\/threads$/, status, 2, { 'content-type': 'text/html' }, `<html>unavailable ${status}</html>`);
+      const client = new AdoClient('author', cfgFor(fake, 'entra'), { ...deps(fake), loginBase: fake.login });
+      const api = new AdoApi(client);
+      // Real text/html 5xx writes are not definite refusals: both throw ado_unavailable.
+      for (let i = 0; i < 2; i++) {
+        await assert.rejects(() => api.createThread(fake.project.id, 'widgets', 1, { content: 'hello' }), (e: unknown) => (e as AdoError).code === 'ado_unavailable', `HTTP ${status} write #${i + 1} throws ado_unavailable`);
+      }
+      // The token is requested once and reused across both HTML 5xx writes (invalidated only on credential rejection, not on 5xx).
+      assert.equal(fake.tokenIssued, 1, `HTTP ${status}: Entra token requested once across two HTML 5xx writes`);
+    } finally { await fake.stop(); }
+  }
+});
+
+test('read-only POST skips the write claim; a normal write POST 5xx does not', async () => {
+  const fake = await new FakeAdo().start();
+  try {
+    const client = new AdoClient('author', cfgFor(fake), deps(fake));
+    const api = new AdoApi(client);
+    const toolOut = async (p: Promise<unknown>): Promise<{ error?: string }> => {
+      try { await p; return {}; } catch (e) { return { error: (e as AdoError).code }; }
+    };
+    // readOnly POST 503: no write claim is taken -> returns ado_unavailable, never UnknownWriteOutcome.
+    fake.fail(/^POST .*\/pullrequestquery/, 503, 1);
+    const ro = await trackWrites(true, () => toolOut(api.prsByMergeCommit(fake.project.id, 'widgets', 'c'.repeat(40))));
+    assert.equal(ro.error, 'ado_unavailable', 'readOnly POST 5xx returns ado_unavailable');
+    fake.failures.length = 0;
+    // A normal write POST 503: a claim is taken -> UnknownWriteOutcome.
+    fake.fail(/^POST .*\/threads$/, 503, 1);
+    await assert.rejects(() => trackWrites(true, () => toolOut(api.createThread(fake.project.id, 'widgets', 1, { content: 'hello' }))), (e: unknown) => e instanceof UnknownWriteOutcome, 'a normal write 5xx opens a claim');
+  } finally { await fake.stop(); }
+});
+
+test('203 and 3xx on a write release the write claim (definite refusal: ado_auth, retry allowed)', async () => {
+  const fake = await new FakeAdo().start();
+  try {
+    // Add a PR first so createThread has a valid target
+    fake.addPr({ pullRequestId: 1 });
+    const client = new AdoClient('author', cfgFor(fake), deps(fake));
+    const api = new AdoApi(client);
+    const toolOut = async (p: Promise<unknown>): Promise<{ error?: string }> => {
+      try { await p; return {}; } catch (e) { return { error: (e as AdoError).code }; }
+    };
+    for (const status of [203, 302, 307] as const) {
+      // One 3xx without an HTML header so the status path itself (not an HTML header) drives the refusal.
+      const headers = status === 307 ? undefined : { 'content-type': 'text/html' };
+      const body = status === 203 ? '<html>sign in</html>' : '';
+      fake.fail(/^POST .*\/threads$/, status, 1, headers, body);
+      // 203/3xx are definite refusals: the client classifies them as ado_auth and releases the claim.
+      const out = await trackWrites(true, () => toolOut(api.createThread(fake.project.id, 'widgets', 1, { content: 'hello' })));
+      assert.deepEqual(out, { error: 'ado_auth' }, `HTTP ${status}: tracked write returns a definite refusal, not UnknownWriteOutcome`);
+      // The claim was released: the identical call may run again.
+      fake.failures.length = 0;
+      const retried = await api.createThread(fake.project.id, 'widgets', 1, { content: 'hello' });
+      assert.ok(retried && typeof retried.id === 'number', `HTTP ${status}: retry after a definite refusal succeeds`);
+    }
   } finally { await fake.stop(); }
 });
 
