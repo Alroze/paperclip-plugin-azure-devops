@@ -123,6 +123,11 @@ export class Store {
     const r = await this.db.execute(`UPDATE ${NS}.link SET author_agent_id=$7, source='adopted' WHERE company_id=$1 AND issue_id=$2 AND kind='pull_request' AND lower(org)=lower($3) AND lower(project_id)=lower($4) AND repo_id=$5 AND external_id=$6 AND author_agent_id IS NULL`, [companyId, issueId, org, projectId, repoId, prId, agentId]);
     return r.rowCount > 0 ? 'claimed' : 'already_recorded';
   }
+  /** All active recorded authors for the exact pull request scope, independent of display-link deduplication. */
+  async authorsForObject(companyId: string, org: string, projectId: string, repoId: string, prId: string): Promise<string[]> {
+    const rows = await this.db.query<{ author_agent_id: string }>(`SELECT DISTINCT author_agent_id FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND external_id=$5 AND released_at IS NULL AND author_agent_id IS NOT NULL ORDER BY author_agent_id`, [companyId, org, projectId, repoId, prId]);
+    return rows.map((r) => r.author_agent_id);
+  }
   /**
    * Active links of an issue. A link written before ALR-688 may sit beside its lower-case twin; the twin in lower case is kept, so each link is listed once.
    * Rows that differ only in the case of the project id are one link; rows that differ in any other key are still listed separately.

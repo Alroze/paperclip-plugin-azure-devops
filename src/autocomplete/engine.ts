@@ -99,7 +99,7 @@ function blockingThreads(list: ThreadFact[]): number {
 }
 
 /** Everything the rules read, from live state, read only: no provider write and no automatic heal. Read failures become null or false (fail closed). */
-interface Observed { snap: PrSnap; evidence?: ChangedFilesEvidence; links: LinkRow[]; problems: string[]; verdicts: VerdictFact[]; threads: number | null; labels: string[] | null; policiesReadable: boolean; issue: { status: string; assigneeAgentId: string | null } | null }
+interface Observed { snap: PrSnap; evidence?: ChangedFilesEvidence; links: LinkRow[]; authors: string[]; problems: string[]; verdicts: VerdictFact[]; threads: number | null; labels: string[] | null; policiesReadable: boolean; issue: { status: string; assigneeAgentId: string | null } | null }
 async function observe(svc: Service, host: Host, companyId: string, cfg: Config, project: ProjectConfig, row: RequestRow): Promise<Observed | null> {
   const snap = await svc.snapshotReadOnly(companyId, cfg, project, REPO, row.pr_id).catch((e: unknown) => {
     if ((e as { code?: string })?.code === 'repo_not_in_scope') return null;
@@ -107,6 +107,7 @@ async function observe(svc: Service, host: Host, companyId: string, cfg: Config,
   });
   if (!snap) return null;
   const links = await svc.store.linksForObject(companyId, 'pull_request', snap.org, snap.projectId, snap.repoId, String(row.pr_id));
+  const authors = await svc.store.authorsForObject(companyId, snap.org, snap.projectId, snap.repoId, String(row.pr_id));
   const threads = await svc.read(companyId, cfg, (api) => api.threadsChecked(snap.projectId, snap.repoId, row.pr_id)).then(blockingThreads).catch(() => null);
   const labels = await svc.read(companyId, cfg, (api) => api.prLabelsChecked(snap.projectId, snap.repoId, row.pr_id)).then((ls) => ls.filter((l) => l.active).map((l) => l.name)).catch(() => null);
   // One validated policy read decides readiness and is what the audit records: its entries replace the snapshot's policy list, so the two never disagree.
@@ -120,7 +121,7 @@ async function observe(svc: Service, host: Host, companyId: string, cfg: Config,
   const evidence = stagingLightGateOf(cfg).enabled && !scopeOf(cfg, snap, row.repo_id)
     ? await observeChangedFiles(svc, companyId, cfg, snap)
     : undefined;
-  return { snap, evidence, links, problems, verdicts, threads, labels, policiesReadable: evals !== null, issue };
+  return { snap, evidence, links, authors, problems, verdicts, threads, labels, policiesReadable: evals !== null, issue };
 }
 
 /**
@@ -154,7 +155,7 @@ function readyOf(cfg: Config, row: RequestRow, o: Observed, nowMs: number, cap: 
     : o.problems;
   return {
     nowMs, expiresAtMs: ms(row.expires_at), armedHead: row.head_commit.toLowerCase(), headNow: o.snap.lastMergeSourceCommit,
-    completionProblems, verdicts: light ? independentVerdicts(o.verdicts, o.links, row.armed_by_agent_id) : o.verdicts,
+    completionProblems, verdicts: light ? independentVerdicts(o.verdicts, o.links, row.armed_by_agent_id, o.authors) : o.verdicts,
     approval: cfg.approval, requiredFunctions: policy.required, armedBy: row.armed_by_agent_id,
     evidenceUnavailable: policy.state === 'incomplete' || policy.state === 'unavailable',
     evidenceHeadMoved: o.evidence?.state === 'unavailable' && o.evidence.reason === 'head_changed', policy,

@@ -29,8 +29,8 @@ export async function observeChangedFiles(svc: Service, companyId: string, cfg: 
   }
 }
 
-export function independentVerdicts(verdicts: VerdictFact[], links: LinkRow[], proposer?: string): VerdictFact[] {
-  const excluded = new Set([proposer, ...links.map((l) => l.authorAgentId)].map((id) => id?.toLowerCase()));
+export function independentVerdicts(verdicts: VerdictFact[], links: LinkRow[], proposer?: string, authors = links.map((l) => l.authorAgentId)): VerdictFact[] {
+  const excluded = new Set([proposer, ...authors].map((id) => id?.toLowerCase()));
   return verdicts.filter((v) => !excluded.has(v.agentId.toLowerCase()));
 }
 

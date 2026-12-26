@@ -36,13 +36,14 @@ export function functionSatisfied(fn: string, verdicts: VerdictFact[], ap: Appro
 
 export async function evaluateApproval(svc: Service, companyId: string, cfg: Config, project: ProjectConfig, snap: PrSnapshot, links: LinkRow[], who?: { approverId?: string; proposerId?: string }): Promise<ApprovalFacts> {
   const ap = cfg.approval; const missing: string[] = [];
+  const authors = await svc.store.authorsForObject(companyId, snap.org, snap.projectId, snap.repoId, String(snap.prId));
   const commit = snap.lastMergeSourceCommit;
   const verdicts = latestVerdicts(await svc.store.verdictsFor(companyId, snap.projectId, snap.repoId, snap.prId, commit));
   const scoped = await inStagingLightScope(svc, companyId, cfg, project, snap);
   const evidence = scoped ? await observeChangedFiles(svc, companyId, cfg, snap) : undefined;
   const policy = requiredFunctions(scoped, evidence, stagingLightGateOf(cfg), ap.requiredVerdictFunctions);
   if (evidence?.state === 'unavailable' && evidence.reason === 'head_changed') missing.push('the head changed while reading the changed files');
-  const independent = scoped ? independentVerdicts(verdicts, links, who?.proposerId) : verdicts;
+  const independent = scoped ? independentVerdicts(verdicts, links, who?.proposerId, authors) : verdicts;
   for (const fn of policy.required) if (!functionSatisfied(fn, independent, ap)) missing.push(`no ${fn} verdict of ${ap.minVerdictVote === 10 ? 'approved' : 'approved or approved with suggestions'} on commit ${commit.slice(0, 7)}`);
   // A status policy (such as the review status) can be satisfied without any build running, so only a Build policy shows a passing pipeline.
   if ((scoped || (ap.requirePipelinePolicy && !ap.pipelineOptionalRepositories.some((r) => lc(r) === lc(snap.repoName)))) && !snap.policies.some((p) => p.blocking && /build/i.test(p.name) && p.status === 'approved')) missing.push('no blocking Build policy is approved on the target branch, so a passing pipeline cannot be shown');
@@ -68,11 +69,10 @@ export async function evaluateApproval(svc: Service, companyId: string, cfg: Con
     if (verdicts.some((v) => lc(v.agentId) === lc(a))) missing.push('you gave a verdict on this commit and cannot also approve it');
     if (gateAgent && lc(gateAgent) === lc(a)) missing.push('you posted the staging gate result on this commit and cannot also approve it');
     if (who.proposerId && lc(who.proposerId) === lc(a)) missing.push('you proposed this action and cannot also approve it');
-    if (links.some((l) => l.authorAgentId && lc(l.authorAgentId) === lc(a))) missing.push('you authored this pull request and cannot approve it');
+    if (authors.some((id) => lc(id) === lc(a))) missing.push('you authored this pull request and cannot approve it');
   }
-  const authorKnown = links.some((l) => l.authorAgentId);
+  const authorKnown = authors.length > 0;
   if (!authorKnown && !ap.allowUnknownAuthor) missing.push('the author agent of this pull request is not recorded, so independence cannot be shown');
-  const authors = links.map((l) => l.authorAgentId).filter((x): x is string => !!x);
   const eligibleApprovers = ap.approverAgentIds.filter((a) => !authors.some((x) => lc(x) === lc(a)) && !(who?.proposerId && lc(who.proposerId) === lc(a)) && !verdicts.some((v) => lc(v.agentId) === lc(a)) && !(gateAgent && lc(gateAgent) === lc(a)));
   return { commit, ready: missing.length === 0, missing, eligibleApprovers, verdicts, stagingGate, policies: snap.policies, activeThreads,
     ...(scoped ? { lightGate: { requiredFunctions: policy.required, classification: stagingPolicyDetails(policy) } } : {}) };

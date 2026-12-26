@@ -9,6 +9,7 @@ import { makeToolRunner } from '../src/tools/index.ts';
 import { prsForBuild } from '../src/store.ts';
 import { parseConfig } from '../src/config.ts';
 import { NS } from '../src/namespace.ts';
+import { independentVerdicts } from '../src/gate/staging-observation.ts';
 
 let fake: FakeAdo; let h: Harness | null; let svc: Service; let run: ReturnType<typeof makeToolRunner>;
 test.before(async () => {
@@ -96,6 +97,34 @@ ok('ALR-688: the existing-author guard prevents claiming an already-recorded aut
   const issue = addIssue(h!, 'ENG-885');
   await svc.store.db.execute(`INSERT INTO ${NS}.link (id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,author_agent_id,created_by_run_id,created_at,last_seen_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13)`, [randomUUID(), COMPANY, issue.id, 'pull_request', fake.org, fake.project.id.toUpperCase(), 'r1', '9885', 'verified_created', 'exact', AUTHOR_AGENT, '00000000-0000-4000-8000-000000000009', new Date().toISOString()]);
   assert.equal(await svc.store.claimAuthor(COMPANY, issue.id, fake.org, fake.project.id, 'r1', '9885', AUTHOR_AGENT), 'already_recorded');
+});
+
+ok('ALR-688: scoped author attribution includes every case-variant author while display remains deduplicated', async () => {
+  const issue = addIssue(h!, 'ENG-889');
+  const now = new Date().toISOString();
+  const secondAuthor = '00000000-0000-4000-8000-000000000022';
+  for (const [projectId, author] of [[fake.project.id, AUTHOR_AGENT], [fake.project.id.toUpperCase(), secondAuthor]]) {
+    await svc.store.db.execute(`INSERT INTO ${NS}.link (id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,author_agent_id,created_at,last_seen_at) VALUES ($1,$2,$3,'pull_request',$4,$5,'r1','9889','verified_created','exact',$6,$7,$7)`, [randomUUID(), COMPANY, issue.id, fake.org, projectId, author, now]);
+  }
+  const display = await svc.store.linksForObject(COMPANY, 'pull_request', fake.org, fake.project.id, 'r1', '9889');
+  const authors = await svc.store.authorsForObject(COMPANY, fake.org, fake.project.id.toUpperCase(), 'r1', '9889');
+  assert.equal(display.length, 1);
+  assert.deepEqual(new Set(authors.map((id) => id.toLowerCase())), new Set([AUTHOR_AGENT, secondAuthor].map((id) => id.toLowerCase())));
+  const eligibleVerdicts = independentVerdicts([{ fn: 'review', agentId: secondAuthor, vote: 10, at: now }], display, undefined, authors);
+  assert.deepEqual(eligibleVerdicts, [], 'a case-variant author cannot supply an independent approval verdict');
+});
+
+ok('ALR-688: scoped author attribution does not cross company, org, project, repository or PR boundaries', async () => {
+  const issue = addIssue(h!, 'ENG-890');
+  const now = new Date().toISOString();
+  await svc.store.addLink({ id: randomUUID(), companyId: COMPANY, issueId: issue.id, kind: 'pull_request', org: fake.org, projectId: fake.project.id, repoId: 'r1', externalId: '9890', source: 'verified_created', confidence: 'exact', authorAgentId: AUTHOR_AGENT }, now);
+  const authors = await svc.store.authorsForObject(COMPANY, fake.org, fake.project.id.toUpperCase(), 'r1', '9890');
+  assert.deepEqual(authors, [AUTHOR_AGENT]);
+  assert.deepEqual(await svc.store.authorsForObject('00000000-0000-4000-8000-000000000099', fake.org, fake.project.id, 'r1', '9890'), []);
+  assert.deepEqual(await svc.store.authorsForObject(COMPANY, `${fake.org}-other`, fake.project.id, 'r1', '9890'), []);
+  assert.deepEqual(await svc.store.authorsForObject(COMPANY, fake.org, 'other-project', 'r1', '9890'), []);
+  assert.deepEqual(await svc.store.authorsForObject(COMPANY, fake.org, fake.project.id, 'other-repo', '9890'), []);
+  assert.deepEqual(await svc.store.authorsForObject(COMPANY, fake.org, fake.project.id, 'r1', '9891'), []);
 });
 
 ok('ALR-688: linksForIssue keeps project-scoped links distinct (same object id, blank repo id)', async () => {
