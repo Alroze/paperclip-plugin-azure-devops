@@ -1,7 +1,7 @@
 import type { Service } from '../service.ts';
 import { TOOLS } from './catalog.ts';
 import { audit, checkRunQuota, fail, finish, isCardProblem, readCard, requireRepo, roleAllowed, ToolError, type RunCtx, type ToolOut } from './common.ts';
-import { interruptedWarning, makeGatedTools, policyQueueAction } from './gate.ts';
+import { isLegacyPrApproval, interruptedWarning, makeGatedTools, policyQueueAction, withApprovalLock } from './gate.ts';
 import { makeExploreTools } from './explore.ts';
 import { makeTriggerTools } from './trigger.ts';
 import { makePlatformTools } from './platform.ts';
@@ -93,26 +93,31 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
   // 1. Approvers who did not decide in time: hand the decision to a person (a human-only card) or let the request lapse.
   const late = await host.db.query<Row>(`SELECT id,company_id,issue_id,agent_id,run_id,tool,interaction_id,status,gate_mode,approved_by_agent_id,args_redacted FROM ${NS}.action WHERE status='awaiting_approval' AND approval_deadline_at<$1 AND expires_at>$1 ORDER BY created_at LIMIT 20`, [new Date(host.now()).toISOString()]);
   for (const row of late) {
+    if (isLegacyPrApproval(row)) continue;
     try {
-      const cfg = await svc.cfg(row.company_id);
-      const { project: projectName, repository, prId } = row.args_redacted;
-      if (row.tool === 'ado_pr_complete_apply' && typeof projectName === 'string' && typeof repository === 'string'
-          && typeof prId === 'number' && lightGateCandidate(cfg, projectName, repository)) {
-        const { project, repo } = await requireRepo(svc, row.company_id, cfg, { project: projectName, repository });
-        const snap = await svc.snapshotReadOnly(row.company_id, cfg, project, repo, prId);
-        if (await inStagingLightScope(svc, row.company_id, cfg, project, snap)) {
-          await host.db.execute(`UPDATE ${NS}.action SET status='expired' WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`, [row.company_id, row.id]);
-          continue;
+      await withApprovalLock(svc, row.company_id, typeof row.args_redacted.approvalScope === 'string' ? row.args_redacted.approvalScope : undefined, async () => {
+        if (!(await host.db.query(`SELECT id FROM ${NS}.action WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`, [row.company_id, row.id])).length) return;
+        const cfg = await svc.cfg(row.company_id);
+        const { project: projectName, repository, prId } = row.args_redacted;
+        if (row.tool === 'ado_pr_complete_apply' && typeof projectName === 'string' && typeof repository === 'string'
+            && typeof prId === 'number' && lightGateCandidate(cfg, projectName, repository)) {
+          const { project, repo } = await requireRepo(svc, row.company_id, cfg, { project: projectName, repository });
+          const snap = await svc.snapshotReadOnly(row.company_id, cfg, project, repo, prId);
+          if (await inStagingLightScope(svc, row.company_id, cfg, project, snap)) {
+            await host.db.execute(`UPDATE ${NS}.action SET status='expired' WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`, [row.company_id, row.id]);
+            return;
+          }
         }
-      }
-      if (!row.issue_id || !cfg.approval.escalateToBoardOnTimeout) {
-        await host.db.execute(`UPDATE ${NS}.action SET status='expired' WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`, [row.company_id, row.id]);
-        if (row.issue_id) await host.issues.comment(row.company_id, row.issue_id, `The merge approval request expired: no approver decided in ${cfg.approval.approvalTimeoutMinutes} minutes. Propose it again when an approver is available.`).catch(() => {});
-        continue;
-      }
-      const card = await gate.humanCard(row.company_id, row.issue_id, row.id, (row.tool === 'ado_pr_policy_queue_apply' ? `Decide: ${policyQueueAction(row.args_redacted)}? (no approver decided in time)` : row.tool === 'ado_pipeline_run_create' ? `Run pipeline ${String(row.args_redacted.pipelineId ?? '')} on ${String(row.args_redacted.branch ?? '')}? (no approver decided in time)` : `Approve ${String(row.args_redacted.repository ?? '')} !${String(row.args_redacted.prId ?? '')}? (no approver decided in time)`) + interruptedWarning(row.args_redacted), 'The approvers did not decide in time, so the decision comes to the board. Check the details on this issue before approving.', 'Escalated to the board.');
-      const r = await host.db.execute(`UPDATE ${NS}.action SET status='escalated', escalated_at=$3::timestamptz, interaction_id=$4::uuid WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`, [row.company_id, row.id, new Date(host.now()).toISOString(), card]);
-      if (r.rowCount) await host.issues.comment(row.company_id, row.issue_id, 'No approver decided in time. The decision was escalated to the board on this issue.').catch(() => {});
+        if (!row.issue_id || !cfg.approval.escalateToBoardOnTimeout) {
+          await host.db.execute(`UPDATE ${NS}.action SET status='expired' WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`, [row.company_id, row.id]);
+          if (row.issue_id) await host.issues.comment(row.company_id, row.issue_id, `The merge approval request expired: no approver decided in ${cfg.approval.approvalTimeoutMinutes} minutes. Propose it again when an approver is available.`).catch(() => {});
+          return;
+        }
+        // The row stays awaiting_approval until the card is known: a failed attempt is simply repeated on the next tick, under the same card key.
+        const card = await gate.humanCard(row.company_id, row.issue_id!, row.id, (row.tool === 'ado_pr_policy_queue_apply' ? `Decide: ${policyQueueAction(row.args_redacted)}? (no approver decided in time)` : row.tool === 'ado_pipeline_run_create' ? `Run pipeline ${String(row.args_redacted.pipelineId ?? '')} on ${String(row.args_redacted.branch ?? '')}? (no approver decided in time)` : `Approve ${String(row.args_redacted.repository ?? '')} !${String(row.args_redacted.prId ?? '')}? (no approver decided in time)`) + interruptedWarning(row.args_redacted), 'The approvers did not decide in time, so the decision comes to the board. Check the details on this issue before approving.', 'Escalated to the board.');
+        const r = await host.db.execute(`UPDATE ${NS}.action SET status='escalated', escalated_at=$3::timestamptz, interaction_id=$4::uuid WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`, [row.company_id, row.id, new Date(host.now()).toISOString(), card]);
+        if (r.rowCount && row.issue_id) await host.issues.comment(row.company_id, row.issue_id, 'No approver decided in time. The decision was escalated to the board on this issue.').catch(() => {});
+      });
     } catch (e) {
       if (e instanceof ToolError && e.code === 'task_unreadable' && row.issue_id) { await gate.endUnreadable({ agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id }, row.tool, row.id, row.issue_id); continue; }
       if (e instanceof ToolError && isCardProblem(e.code)) { await waiting(row, e.code); continue; }
@@ -130,6 +135,13 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
   for (const row of unannounced) {
     try { await gate.announceRetired({ agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id }, row); }
     catch { host.log.warn('the notice for an ended action could not be posted', { action: row.id }); }
+  }
+  // A pull request proposal whose card reply was lost: attach the card it already has, so a decision on it counts. Nothing is created here.
+  const unbound = await host.db.query<Row & { args_hash: string }>(`SELECT id,company_id,issue_id,tool,args_hash,args_redacted FROM ${NS}.action WHERE status='proposed' AND args_redacted->>'approvalScope' IS NOT NULL AND expires_at>$1 ORDER BY created_at LIMIT 20`, [new Date(host.now()).toISOString()]);
+  for (const row of unbound) {
+    if (isLegacyPrApproval(row)) continue;
+    try { await withApprovalLock(svc, row.company_id, String(row.args_redacted.approvalScope), () => gate.bindCard(row.company_id, row)); }
+    catch (e) { if (!(e instanceof ToolError && e.code === 'approval_busy')) host.log.warn('approval card could not be attached', { action: row.id, error: String((e as Error)?.message ?? e).slice(0, 200) }); }
   }
   // 2. Decided actions: a person resolved the card, or an approver approved (nothing more is needed in approvers mode).
   const rows = await host.db.query<Row>(
@@ -149,16 +161,15 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
     }
     // A fresh run id per attempt: the proposer's own run may be long over and its call quota used up.
     const out = await resultOf(run(row.tool, { actionId: row.id }, { agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id }));
-    // The card is read again inside the apply. Nothing was decided or sent there, so the action stays pending and unsettled.
+    // A transient failure (rate limit, outage) is retried on the next tick; anything else ends the attempt and is reported once.
+    const transient = !!out.error && /approval_busy|rate_limited|unavailable|timeout|network|5\d\d/.test(out.error);
     if (isCardProblem(out.error) || out.error === 'apply_not_started') { await waiting(row, out.error); continue; }
     // Without an error it may still be waiting or running: only the ledger says whether it was applied.
     const status = (await host.db.query<{ status: string }>(`SELECT status FROM ${NS}.action WHERE company_id=$1 AND id=$2`, [row.company_id, row.id]))[0]?.status;
     if (!out.error && status !== 'applied') continue;
     // Another call took the action after this refusal: its outcome is not this refusal, and a hand-back makes it pending again. The codes excluded report this call's own unrecorded result or interrupted run.
     if (out.error && !/^((outcome|effect|effect_audit)_unrecorded|standing_interrupted)$/.test(out.error) && (status === 'applying' || status === 'applied')) continue;
-    // A transient failure (rate limit, outage) is retried on the next tick only while the action is still pending. One that ended it is reported.
     const pending = ['awaiting_confirmation', 'escalated', 'approved'].includes(status ?? '');
-    const transient = !!out.error && /rate_limited|unavailable|timeout|network|5\d\d/.test(out.error);
     if (transient && pending) continue;
     // Refused while still pending: nothing ran and a later tick tries again, so it is announced once and stays unsettled.
     if (out.error && pending) {
@@ -183,7 +194,7 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
   }
   // 3. Approval tasks ("Approve: ..."): the plugin creates them, so the plugin closes them once the action has left the approvers' hands.
   const decided = await host.db.query<{ id: string; company_id: string; approval_issue_id: string; status: string; approved_by_agent_id: string | null }>(
-    `SELECT id,company_id,approval_issue_id,status,approved_by_agent_id FROM ${NS}.action WHERE approval_issue_id IS NOT NULL AND status<>'awaiting_approval' ORDER BY created_at DESC LIMIT 50`);
+    `SELECT id,company_id,approval_issue_id,status,approved_by_agent_id FROM ${NS}.action WHERE approval_issue_id IS NOT NULL AND status NOT IN ('awaiting_approval','proposed') ORDER BY created_at DESC LIMIT 50`);
   for (const d of decided) {
     try {
       const t = await host.issues.get(d.company_id, d.approval_issue_id);

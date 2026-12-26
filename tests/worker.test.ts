@@ -2,9 +2,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createTestHarness } from '@paperclipai/plugin-sdk/testing';
-import plugin from '../src/worker.ts';
+import plugin, { createHost } from '../src/worker.ts';
 import manifest from '../manifest.json' with { type: 'json' };
 import { TOOLS } from '../src/tools/catalog.ts';
+
+test('withdrawal through an older SDK fails closed with the stable unavailable code', async () => {
+  const host = createHost({ issues: {} } as never, {} as never);
+  await assert.rejects(host.issues.withdrawInteraction!('company', 'issue', 'card', 'replacement action'), { code: 'withdrawal_unavailable' });
+});
+
+test('a lost card or approval task is found again by its key and origin', async () => {
+  const created: Array<Record<string, unknown>> = []; const listed: Array<Record<string, unknown>> = [];
+  const host = createHost({ issues: {
+    get: async () => ({ id: 'parent', status: 'todo' }),
+    create: async (i: Record<string, unknown>) => { created.push(i); return { id: 'task', status: 'todo', ...i }; },
+    list: async (q: Record<string, unknown>) => { listed.push(q); return [{ id: 'elsewhere', status: 'todo', parentId: 'other' }, { id: 'task', status: 'todo', parentId: 'parent' }]; },
+    listInteractions: async () => [{ id: 'a', status: 'pending', idempotencyKey: 'other' }, { id: 'b', status: 'accepted', idempotencyKey: 'k'.repeat(250), result: { outcome: 'accepted' }, resolvedByUserId: 'u' }],
+  } } as never, {} as never);
+  await host.issues.createChild('company', 'parent', { title: 't', description: 'd', assigneeAgentId: 'agent', approvalOriginId: 'action' });
+  assert.equal((await host.issues.findApprovalTask('company', 'parent', 'action'))!.id, 'task');
+  assert.deepEqual([created[0]!.originKind, created[0]!.originId], [listed[0]!.originKind, listed[0]!.originId]); assert.equal(listed[0]!.originId, 'action');
+  assert.deepEqual(await host.issues.interactionByKey('company', 'parent', 'k'.repeat(300)), { id: 'b', status: 'accepted', outcome: 'accepted', resolvedByUserId: 'u', resolvedByAgentId: null });
+  assert.equal(await host.issues.interactionByKey('company', 'parent', 'missing'), null);
+});
 
 test('setup registers all tools and jobs without capability errors, and unconfigured companies get stable answers', async () => {
   const harness = createTestHarness({ manifest: manifest as never });

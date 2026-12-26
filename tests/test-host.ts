@@ -37,10 +37,10 @@ export const CEO = 'a0000000-0000-4000-8000-000000000005';
 export const TECH_LEAD = 'a0000000-0000-4000-8000-000000000006';
 export const SECRET_IDS = { author: 's0000000-0000-4000-8000-000000000001', reviewer: 's0000000-0000-4000-8000-000000000002', hook: 's0000000-0000-4000-8000-000000000003', basic: 's0000000-0000-4000-8000-000000000004' };
 
-export interface TestIssue extends IssueRef { comments: string[]; wakes: Array<{ reason: string; key: string }>; companyId: string; parentId?: string; description?: string; blockedBy?: string[]; blockersUnreadable?: boolean; /** Hidden from the plugin, as the host hides a private task: reads find nothing, writes still land. */ isPrivate?: boolean; pipelineEventOriginId?: string; reviewRequestOriginId?: string }
+export interface TestIssue extends IssueRef { comments: string[]; wakes: Array<{ reason: string; key: string }>; companyId: string; parentId?: string; description?: string; blockedBy?: string[]; blockersUnreadable?: boolean; /** Hidden from the plugin, as the host hides a private task: reads find nothing, writes still land. */ isPrivate?: boolean; pipelineEventOriginId?: string; reviewRequestOriginId?: string; approvalOriginId?: string }
 export interface Harness {
   host: Host; pg: TestPg; fake: FakeAdo; now: { t: number }; issues: Map<string, TestIssue>; checkouts: Map<string, string>; configs: Map<string, Config | null>; secrets: Record<string, string>;
-  interactions: Map<string, InteractionState & { issueId: string; prompt: string }>; childIssues: { allowed: boolean; lostReplies: number }; /** The next n task or card-list reads fail in transit. */ failReads: { task: number; cards: number }; metrics: Array<[string, number]>; logs: string[]; stop(): Promise<void>;
+  interactions: Map<string, InteractionState & { issueId: string; prompt: string; key?: string; request?: string }>; childIssues: { allowed: boolean; lostReplies: number }; /** The next n task or card-list reads fail in transit. */ failReads: { task: number; cards: number }; metrics: Array<[string, number]>; logs: string[]; stop(): Promise<void>;
 }
 
 export const baseConfig = (fake: FakeAdo, over: Record<string, unknown> = {}) => ({
@@ -69,7 +69,7 @@ export async function makeHarness(fake: FakeAdo, configOver: Record<string, unkn
   await pg.query(readFileSync(new URL('../migrations/009_effect_owner_outcome.sql', import.meta.url), 'utf8'));
   const now = { t: Date.parse('2026-10-25T10:00:00Z') };
   const issues = new Map<string, TestIssue>();
-  const interactions = new Map<string, InteractionState & { issueId: string; prompt: string }>();
+  const interactions = new Map<string, InteractionState & { issueId: string; prompt: string; key?: string; request?: string }>();
   const configs = new Map<string, Config | null>([[COMPANY, parseConfig(baseConfig(fake, configOver))]]);
   const secrets: Record<string, string> = { [SECRET_IDS.author]: 'author-pat', [SECRET_IDS.reviewer]: 'reviewer-pat', [SECRET_IDS.hook]: 'hook-secret-value', [SECRET_IDS.basic]: 'basic-secret-value' };
   const childIssues = { allowed: true, lostReplies: 0 };
@@ -97,18 +97,26 @@ export async function makeHarness(fake: FakeAdo, configOver: Record<string, unkn
       comment: async (_c, id, body) => { issues.get(id)!.comments.push(body); },
       setStatus: async (_c, id, status) => { issues.get(id)!.status = status; },
       wake: async (_c, id, reason, key) => { issues.get(id)!.wakes.push({ reason, key }); },
-      requestConfirmation: async (_c, issueId, c) => { const id = randomUUID(); interactions.set(id, { id, issueId, status: 'pending', outcome: null, resolvedByUserId: null, resolvedByAgentId: null, prompt: c.prompt }); return { id }; },
-      interaction: async (c, issueId, id) => (await cards(c, issueId)).find((x) => x.id === id) ?? null,
+      // Like the host: the same key and request returns the existing card, the same key with a different request is a conflict.
+      requestConfirmation: async (_c, issueId, c) => {
+        const request = JSON.stringify(c); const known = [...interactions.values()].find((x) => x.issueId === issueId && x.key === c.idempotencyKey);
+        if (known && known.request !== request) throw new Error("Interaction idempotency key already exists for a different request");
+        if (known) return { id: known.id };
+        const id = randomUUID(); interactions.set(id, { id, issueId, status: 'pending', outcome: null, resolvedByUserId: null, resolvedByAgentId: null, prompt: c.prompt, key: c.idempotencyKey, request }); return { id };
+      },
+      interactionByKey: async (_c, issueId, key) => [...interactions.values()].find((x) => x.issueId === issueId && x.key === key) ?? null,
+      interaction: async (_c, _i, id) => interactions.get(id) ?? null,
       createChild: async (c, parentId, d) => {
         // A definite refusal (capability denial): the create is never attempted, so the claims may be released.
         if (!childIssues.allowed) throw new ChildCreateNotSent('capability issues.create not granted');
-        const i: TestIssue = { id: randomUUID(), identifier: `CH-${issues.size + 1}`, status: 'todo', assigneeAgentId: d.assigneeAgentId, comments: [], wakes: [], companyId: c, title: d.title, parentId, description: d.description, pipelineEventOriginId: d.pipelineEventOriginId, reviewRequestOriginId: d.reviewRequestOriginId } as TestIssue;
+        const i: TestIssue = { id: randomUUID(), identifier: `CH-${issues.size + 1}`, status: 'todo', assigneeAgentId: d.assigneeAgentId, comments: [], wakes: [], companyId: c, title: d.title, parentId, description: d.description, pipelineEventOriginId: d.pipelineEventOriginId, reviewRequestOriginId: d.reviewRequestOriginId, approvalOriginId: d.approvalOriginId } as TestIssue;
         issues.set(i.id, i);
         // A lost reply: the create commits, then throws (the caller sees an unknown outcome and must reconcile on the origin id).
         if (childIssues.lostReplies > 0) { childIssues.lostReplies--; throw new Error('reply lost after commit'); }
         return i;
       },
       findReviewRequest: async (c, parentId, originId) => [...issues.values()].find((x) => x.companyId === c && x.parentId === parentId && x.reviewRequestOriginId === originId) ?? null,
+      findApprovalTask: async (c, parentId, actionId) => [...issues.values()].find((x) => x.companyId === c && x.parentId === parentId && x.approvalOriginId === actionId) ?? null,
       findPipelineEventChild: async (c, parentId, originId) => { const i = [...issues.values()].find((x) => x.companyId === c && x.parentId === parentId && x.pipelineEventOriginId === originId); return i ? { id: i.id } : null; },
     },
     metric: (n, v) => { metrics.push([n, v]); },
