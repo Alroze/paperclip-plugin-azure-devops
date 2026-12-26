@@ -84,6 +84,7 @@ ok('H3: PAT is read from the host once per five minutes; a host secret rate limi
 });
 
 ok('M1: a review on a not-yet-synced iteration keeps its succeeded status', async () => {
+  h!.configs.set(COMPANY, parseConfig(baseConfig(fake, { approval: { verdictFunctions: { qa: [REVIEWER_AGENT] } } })));
   const issue = addIssue(h!, 'ENG-830');
   const created = await run('ado_pr_create', { repository: 'widgets', sourceBranch: 'alice/eng-830-x', title: 'T', issueId: issue.id }, ctx(AUTHOR_AGENT));
   const pr = fake.prs.get(data(created).prId)!;

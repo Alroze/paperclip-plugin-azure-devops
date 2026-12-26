@@ -28,7 +28,7 @@ const settings = (light = true, auto = true): Config => parseConfig(baseConfig(f
   projects: [fake.project, OTHER_PROJECT].map(({ id, name }) => ({ projectId: id, name })),
   roles: { authorAgentIds: [AUTHOR_AGENT], reviewerAgentIds: [REVIEWER_AGENT, SECURITY, OTHER_REVIEWER], operatorAgentIds: [OPERATOR_AGENT] },
   approval: {
-    mode: 'board', verdictFunctions: { techlead: [REVIEWER_AGENT], security: [SECURITY] },
+    mode: 'board', verdictFunctions: { techlead: [REVIEWER_AGENT], security: [SECURITY], qa: [OTHER_REVIEWER] },
     stagingLightGate: { enabled: light, sensitiveGlobs: ['auth/**', '**/secrets/*.ts'] },
   },
   platformAdmin: { autoComplete: { enabled: auto, proposerAgentIds: [AUTHOR_AGENT], requiredVerdictFunctions: ['security'] } },

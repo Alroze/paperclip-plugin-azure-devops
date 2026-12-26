@@ -146,6 +146,8 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
     if (vote === undefined || ![10, 5, 0, -5, -10].includes(vote)) throw new ToolError('bad_request', 'vote must be 10, 5, 0, -5 or -10');
     const summary = String(a.summary ?? '').trim().slice(0, 4000);
     if (!summary) throw new ToolError('bad_request', 'summary is required');
+    const verdictFunctions = Object.keys(cfg.approval.verdictFunctions).filter((fn) =>
+      cfg.approval.verdictFunctions[fn]!.some((id) => id.toLowerCase() === run.agentId.toLowerCase()));
     const api = svc.api(run.companyId, cfg, 'reviewer');
     const snap = await svc.loadPr(run.companyId, cfg, t.project, t.repo, t.prId);
     const target = { prId: snap.prId, repo: snap.repoName };
@@ -160,20 +162,15 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
       const links = await svc.store.linksForObject(run.companyId, 'pull_request', snap.org, snap.projectId, snap.repoId, String(snap.prId));
       if (links.some((l) => l.authorAgentId && l.authorAgentId.toLowerCase() === run.agentId.toLowerCase())) await refuse('self_review', 'You authored this pull request and cannot review it');
     }
+    if (!verdictFunctions.length) await refuse('not_a_verdict_function', 'No vote was posted because you are not registered in an approval verdict function. Use ado_pr_comment_post to leave review feedback');
     // Persist the current iteration first: the iteration effect (status pending) must happen BEFORE our verdict, never overwrite it.
     await svc.syncPr(run.companyId, cfg, t.project, t.repo, t.prId, 'tool:ado_pr_review_post:pre');
     const threads = Array.isArray(a.threads) ? (a.threads as A[]).slice(0, cfg.review.maxThreadsPerReview) : [];
     const reviewerId = await identityId(svc, run.companyId, cfg, 'reviewer');
     const name = await agentName(run.companyId, run.agentId);
     await api.putReviewer(snap.projectId, snap.repoId, snap.prId, reviewerId, vote);
-    // The merge approval flow reads these rows, never comments: which agent (by function) voted what on exactly this commit.
-    // A review writes a row only when the posting agent is registered in verdictFunctions[fn]; when registered in none,
-    // the ledger stays empty (write path and read path must stay in sync). The ADO vote (putReviewer) already happened,
-    // so ADO can show success while the gate reads nothing — surface that mismatch in the tool response.
-    let verdictRegistered = false;
-    for (const fn of Object.keys(cfg.approval.verdictFunctions)) {
-      if (!cfg.approval.verdictFunctions[fn]!.some((x) => x.toLowerCase() === run.agentId.toLowerCase())) continue;
-      verdictRegistered = true;
+    // The merge approval flow reads these rows: which agent (by function) voted what on exactly this commit.
+    for (const fn of verdictFunctions) {
       await svc.store.addVerdict({ id: host.uuid(), companyId: run.companyId, org: snap.org, projectId: snap.projectId, repoId: snap.repoId, prId: snap.prId, commit: snap.lastMergeSourceCommit, iteration: snap.iterationCount, agentId: run.agentId, fn, vote, runId: run.runId, at: nowIso() });
     }
     let posted = 0;
@@ -185,11 +182,6 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
     }
     const label = ({ 10: 'approved', 5: 'approved with suggestions', 0: 'no vote', [-5]: 'waiting for author', [-10]: 'rejected' } as Record<number, string>)[vote];
     let body = `Review recorded on !${snap.prId}: ${label}.`;
-    // Surface the silent-skip mismatch: ADO already recorded the vote (putReviewer ran above),
-    // but an unregistered agent gets no ledger row, so it will not count in the approval gate.
-    if (vote >= 5 && !verdictRegistered) {
-      body += ` This reviewer is not registered in any verdict function (approval.verdictFunctions), so no ledger row was written and this vote will not count in the approval gate.`;
-    }
     await api.createThread(snap.projectId, snap.repoId, snap.prId, { content: `Review (${label}):\n\n${summary}${footer(name, null, run.runId)}`, status: 'closed' });
     if (cfg.review.publishStatus && vote !== 0) {
       await api.postStatus(snap.projectId, snap.repoId, snap.prId, { state: vote >= 5 ? 'succeeded' : vote === -5 ? 'pending' : 'failed', description: vote >= 5 ? 'Approved by Paperclip review' : vote === -5 ? 'Waiting for the author' : 'Rejected by Paperclip review', genre: cfg.review.statusGenre, name: cfg.review.statusName, iterationId: snap.iterationCount });
@@ -197,7 +189,7 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
     const { snap: next, links } = await svc.syncPr(run.companyId, cfg, t.project, t.repo, t.prId, 'tool:ado_pr_review_post');
     for (const l of links) if (await svc.store.once(run.companyId, `review:${snap.projectId}/${snap.repoId}/${snap.prId}:${snap.iterationCount}:${vote}:${l.issueId}`, nowIso())) await host.issues.comment(run.companyId, l.issueId, `Review of !${snap.prId}: ${label} by ${neutralize(name.slice(0, 60))} (iteration ${snap.iterationCount}). ${snap.url}`).catch(() => {});
     await audit(svc, host, run, 'ado_pr_review_post', target, 'ok', links[0]?.issueId, { vote, threads: posted });
-    return { content: body, data: { vote, threadsPosted: posted, statusPublished: cfg.review.publishStatus && vote !== 0, state: prChipStatus(next, cfg.review.publishStatus).statusKey, verdictRegistered } };
+    return { content: body, data: { vote, threadsPosted: posted, statusPublished: cfg.review.publishStatus && vote !== 0, state: prChipStatus(next, cfg.review.publishStatus).statusKey, verdictRegistered: true } };
   }
 
   async function workItemUpdate(a: A, run: RunCtx): Promise<ToolOut> {
