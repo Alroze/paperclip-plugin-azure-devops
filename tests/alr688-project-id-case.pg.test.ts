@@ -1,5 +1,4 @@
-// ALR-688: a link row is written with the configured project id and read with the id Azure DevOps reports. The two can differ in case
-// only, and link lookups compared project ids case-sensitively, so the row was invisible to the reader. Each test fails on the code before the fix.
+// ALR-688 covers case-insensitive link and PR snapshot lookups. The ado_pr_get build-reader regression below is expected to fail on a47b970.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -218,4 +217,24 @@ ok('ALR-688: link readers preserve exact confidence when any row in a logical li
   const forObject = await svc.store.linksForObject(COMPANY, 'pull_request', fake.org, fake.project.id.toUpperCase(), 'r1', '9893');
   assert.equal(forObject.length, 1, JSON.stringify(forObject));
   assert.equal(forObject[0]!.confidence, 'exact');
+});
+
+ok('ALR-688: ado_pr_get includes failed builds stored with configured project casing without leaking another project', async () => {
+  const cfg = upperConfig();
+  const prId = 9688;
+  const buildId = 6888;
+  const sourceBranch = 'refs/heads/alice/alr-688-case';
+  h!.configs.set(COMPANY, cfg);
+  try {
+    fake.addPr({ pullRequestId: prId, sourceRefName: sourceBranch });
+    const nowIso = new Date().toISOString();
+    await svc.store.upsertBuild(COMPANY, { org: fake.org, projectId: fake.project.id.toUpperCase(), buildId, status: 'completed', result: 'failed', sourceBranch }, nowIso);
+    await svc.store.upsertBuild(COMPANY, { org: fake.org, projectId: 'totally-different-project-id', buildId, status: 'completed', result: 'succeeded', sourceBranch }, nowIso);
+
+    const result = await run('ado_pr_get', { prId, repository: 'widgets' }, ctx(AUTHOR_AGENT));
+    assert.equal(result.error, undefined, JSON.stringify(result));
+    assert.deepEqual(data(result).builds, [{ buildId, status: 'completed', result: 'failed', url: null }]);
+  } finally {
+    h!.configs.set(COMPANY, parseConfig(baseConfig(fake)));
+  }
 });
