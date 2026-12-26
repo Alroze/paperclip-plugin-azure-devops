@@ -267,3 +267,36 @@ ok('ALR-688: ado_pr_get includes failed builds stored with configured project ca
     h!.configs.set(COMPANY, parseConfig(baseConfig(fake)));
   }
 });
+
+ok('ALR-688: one scoped read returns the link and ledger authors, the first ledger author and only the verdicts on that commit, scoped like the separate reads', async () => {
+  const issue = addIssue(h!, 'ENG-894');
+  const now = new Date().toISOString();
+  const prId = 9894;
+  const ledgerAuthor = '00000000-0000-4000-8000-000000000033';
+  const reviewer = '00000000-0000-4000-8000-000000000044';
+  const head = 'c'.repeat(40);
+  const otherHead = 'd'.repeat(40);
+  await svc.store.addLink({ id: randomUUID(), companyId: COMPANY, issueId: issue.id, kind: 'pull_request', org: fake.org, projectId: fake.project.id.toUpperCase(), repoId: 'r1', externalId: String(prId), source: 'verified_created', confidence: 'exact', authorAgentId: AUTHOR_AGENT }, now);
+  await svc.store.recordPrAuthor(COMPANY, fake.org, fake.project.id, 'r1', String(prId), ledgerAuthor, now);
+  const verdict = (commit: string, agentId: string, at: string) => svc.store.addVerdict({ id: randomUUID(), companyId: COMPANY, org: fake.org, projectId: fake.project.id, repoId: 'r1', prId, commit, iteration: 1, agentId, fn: 'techlead', vote: 10, runId: null, at });
+  await verdict(head, reviewer, now);
+  await verdict(otherHead, reviewer, now);
+
+  const facts = await svc.store.authorityAndVerdicts(COMPANY, fake.org, fake.project.id, 'r1', prId, head);
+  assert.deepEqual([...facts.authors].sort(), [AUTHOR_AGENT, ledgerAuthor].sort(), 'the link author and the ledger author are both authors');
+  assert.equal(facts.prAuthorId, ledgerAuthor, 'the first ledger author');
+  assert.deepEqual(facts.verdicts, await svc.store.verdictsFor(COMPANY, fake.project.id, 'r1', prId, head), 'the verdicts are those the separate read returns, for this commit only');
+  assert.equal(facts.verdicts.length, 1);
+  assert.deepEqual([...facts.authors].sort(), [...(await svc.store.authorsForObject(COMPANY, fake.org, fake.project.id, 'r1', String(prId)))].sort(), 'the authors are those the separate read returns');
+  assert.equal(facts.prAuthorId, (await svc.store.prAuthor(COMPANY, fake.org, fake.project.id, 'r1', String(prId)))?.agentId ?? null);
+
+  const empty = { authors: [], prAuthorId: null, verdicts: [] };
+  assert.deepEqual(await svc.store.authorityAndVerdicts('00000000-0000-4000-8000-000000000099', fake.org, fake.project.id, 'r1', prId, head), empty, 'another company sees nothing');
+  const otherOrg = await svc.store.authorityAndVerdicts(COMPANY, `${fake.org}-other`, fake.project.id, 'r1', prId, head);
+  assert.deepEqual([otherOrg.authors, otherOrg.prAuthorId], [[], null], 'another org sees no author');
+  assert.deepEqual(otherOrg.verdicts, await svc.store.verdictsFor(COMPANY, fake.project.id, 'r1', prId, head), 'verdicts keep the scope of verdictsFor (company, project, repository, pull request, commit)');
+  assert.deepEqual(await svc.store.authorityAndVerdicts(COMPANY, fake.org, 'other-project', 'r1', prId, head), empty, 'another project sees nothing');
+  assert.deepEqual(await svc.store.authorityAndVerdicts(COMPANY, fake.org, fake.project.id, 'other-repo', prId, head), empty, 'another repository sees nothing');
+  assert.deepEqual(await svc.store.authorityAndVerdicts(COMPANY, fake.org, fake.project.id, 'r1', prId + 1, head), empty, 'another pull request sees nothing');
+  assert.deepEqual(await svc.store.authorityAndVerdicts(COMPANY, fake.org, fake.project.id, 'r1', prId, 'e'.repeat(40)), { ...empty, authors: facts.authors, prAuthorId: ledgerAuthor }, 'an unknown commit has no verdicts; the authors are the pull request\'s');
+});

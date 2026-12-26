@@ -7,6 +7,9 @@ import type { PrSnapshot, WiSnapshot } from './ado/model.ts';
 export interface PrRow extends PrSnapshot { companyId: string; reviewRequestedAt: string | null; fetchedAt: string; changedAt: string; etag: string | null; nextReconcileAt: string | null }
 export interface LinkRow { id: string; companyId: string; issueId: string; kind: 'pull_request' | 'work_item' | 'build'; org: string; projectId: string; repoId: string; externalId: string; source: string; confidence: 'exact' | 'likely'; authorAgentId: string | null; createdByRunId: string | null; releasedAt: string | null }
 
+/** One read of a pull request's recorded authors, first ledger author and commit verdicts (Store.authorityAndVerdicts). */
+export interface AuthorityFacts { authors: string[]; prAuthorId: string | null; verdicts: Array<{ agentId: string; fn: string; vote: number; at: string }> }
+
 export interface ReleaseTuple { companyId: string; releaseIssueId: string; sourceCommit: string; imageDigest: string; buildId: number }
 export interface ReleaseVerdictRow extends ReleaseTuple { id: string; fn: string; agentId: string; vote: number; summaryRedacted: string; runId: string | null; createdAt: string }
 
@@ -127,6 +130,30 @@ export class Store {
   async linkAuthorsForObject(companyId: string, org: string, projectId: string, repoId: string, prId: string): Promise<string[]> {
     const rows = await this.db.query<{ author_agent_id: string }>(`SELECT DISTINCT author_agent_id FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND external_id=$5 AND released_at IS NULL AND author_agent_id IS NOT NULL ORDER BY author_agent_id`, [companyId, org, projectId, repoId, prId]);
     return rows.map((r) => r.author_agent_id);
+  }
+  /**
+   * The authority facts of one pull request and the verdicts on its exact commit, in ONE statement: one database snapshot, so the authors and the verdicts a
+   * decision compares were true at the same instant. Authors are the active link authors and the pr_author ledger for the exact scope (the same rule as
+   * authorsForObject); prAuthorId is the first ledger author (the rule of prAuthor); verdicts are every verdict on this commit, oldest first (verdictsFor).
+   * Two statements would not do: a write between them could leave a reviewer counted as independent after becoming an author.
+   */
+  async authorityAndVerdicts(companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string): Promise<AuthorityFacts> {
+    const rows = await this.db.query<{ authors: string[] | null; first_author: string | null; verdicts: Array<{ agent_id: string; verdict_function: string; vote: number; at: string }> | null }>(
+      `SELECT
+         (SELECT COALESCE(json_agg(a ORDER BY a), '[]'::json) FROM (
+            SELECT author_agent_id AS a FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND external_id=$5::text AND released_at IS NULL AND author_agent_id IS NOT NULL
+            UNION SELECT author_agent_id FROM ${NS}.pr_author WHERE company_id=$1 AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND pr_id=$6::integer
+          ) authors) AS authors,
+         (SELECT author_agent_id FROM ${NS}.pr_author WHERE company_id=$1 AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND pr_id=$6::integer ORDER BY recorded_at LIMIT 1) AS first_author,
+         (SELECT COALESCE(json_agg(json_build_object('agent_id', agent_id, 'verdict_function', verdict_function, 'vote', vote, 'at', to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')) ORDER BY at, id), '[]'::json)
+            FROM ${NS}.verdict WHERE company_id=$1 AND project_id=$7 AND repo_id=$4 AND pr_id=$6::integer AND commit_id=$8) AS verdicts`,
+      [companyId, org, projectId, repoId, String(prId), prId, projectId, commit]);
+    const r = rows[0];
+    return {
+      authors: (r?.authors ?? []).map(String),
+      prAuthorId: r?.first_author == null ? null : String(r.first_author),
+      verdicts: (r?.verdicts ?? []).map((v) => ({ agentId: v.agent_id, fn: v.verdict_function, vote: Number(v.vote), at: v.at })),
+    };
   }
   /** Record the author of a pull request. The first author stays; never overwrite. Returns whether this call recorded it. */
   async recordPrAuthor(companyId: string, org: string, projectId: string, repoId: string, prId: string, agentId: string, nowIso: string): Promise<'recorded' | 'already_recorded'> {

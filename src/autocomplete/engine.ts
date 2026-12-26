@@ -309,17 +309,14 @@ export async function settleAutoComplete(svc: Service, host: Host, companyId: st
 /**
  * A send-guard decision over the mutable facts, read after the provider and issue observation `o`. Read-only: it writes nothing, and the applying audit records
  * the evaluation it returns. The order is fixed: the link to the bound issue and the bound issue first, then the configuration, the stored claim (the same
- * claim, not dispatched), the scope, the clock, the daily reservation and the light-gate verdicts. Changes during earlier reads are visible to later reads.
+ * claim, not dispatched), the scope, the clock, the daily reservation, and last the scoped authorship and verdicts (one statement, one snapshot). Changes during earlier reads are visible to later reads.
  * Returns the refusal or the evaluation that authorizes the call.
  */
 async function decideAt(svc: Service, host: Host, companyId: string, row: RequestRow, day: string, claimedAt: string, store: AutoCompleteStore,
   o: Observed): Promise<{ refusal: Refusal | null; evaluation: Record<string, unknown> | null }> {
   const refuse = (code: string, terminal: boolean, reason: string): { refusal: Refusal; evaluation: null } => ({ refusal: { code, terminal, release: true, reasons: [reason] }, evaluation: null });
-  // 1. The authority facts, read first: the link to the bound issue, then the bound issue.
+  // 1. The link to the bound issue, then the bound issue. The scoped authorship and the verdicts are read in step 3, in one statement.
   const links = await svc.store.linksForObject(companyId, 'pull_request', o.snap.org, o.snap.projectId, o.snap.repoId, String(row.pr_id));
-  const prAuthorId = (await svc.store.prAuthor(companyId, o.snap.org, o.snap.projectId, o.snap.repoId, String(row.pr_id)))?.agentId ?? null;
-  // Complete scoped authorship (links and the pr_author ledger), so a verdict by a reviewer who has since become an author is not counted.
-  const authors = await svc.store.authorsForObject(companyId, o.snap.org, o.snap.projectId, o.snap.repoId, String(row.pr_id));
   const issueRef = row.issue_id ? await host.issues.get(companyId, row.issue_id).catch(() => null) : null;
   // 2. Then the configuration, the stored claim, the scope, the clock and the reservation. A release, a role change or a pause made during step 1 is seen here.
   const after = await svc.cfg(companyId);
@@ -341,10 +338,12 @@ async function decideAt(svc: Service, host: Host, companyId: string, row: Reques
   if (used < 1) return refuse('reservation_lost', true, 'the daily slot of this claim is no longer counted');
   const cap = { used, max: autoCompleteOf(after).maxCompletionsPerDay };
   const policy = policyOf(after, cur, o);
-  // A same-head veto can arrive while changed files are being read or the applying audit is being written.
-  const verdicts = policy.state === 'legacy' ? o.verdicts
-    : latestVerdicts(await svc.store.verdictsFor(companyId, o.snap.projectId, o.snap.repoId, cur.pr_id, cur.head_commit));
-  const final: Observed = { ...o, verdicts, links, prAuthorId, authors, issue: issueRef ? { status: issueRef.status, assigneeAgentId: issueRef.assigneeAgentId } : null };
+  // Scoped authorship and the verdicts on the armed head come from ONE statement (one snapshot), so the reviewer-independence decision compares them as they were at
+  // the same instant. The read is here, after the claim and the clock, so a new author or a same-head veto that arrives while changed files are read or the
+  // applying audit is written is seen. The links read above only binds the issue and feeds the display.
+  const authority = await svc.store.authorityAndVerdicts(companyId, o.snap.org, o.snap.projectId, o.snap.repoId, cur.pr_id, cur.head_commit);
+  const verdicts = policy.state === 'legacy' ? o.verdicts : latestVerdicts(authority.verdicts);
+  const final: Observed = { ...o, verdicts, links, prAuthorId: authority.prAuthorId, authors: authority.authors, issue: issueRef ? { status: issueRef.status, assigneeAgentId: issueRef.assigneeAgentId } : null };
   const facts = readyOf(after, cur, final, nowMs, { ...cap, check: false }, policy);
   const r = readiness(facts);
   const evaluation = evaluationOf(final, facts.policy, r, cap);
