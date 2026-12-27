@@ -3,10 +3,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { FakeAdo } from './fake-ado.ts';
-import { addIssue, AUTHOR_AGENT, baseConfig, COMPANY, makeHarness, type Harness } from './test-host.ts';
+import { addIssue, AUTHOR_AGENT, baseConfig, COMPANY, guarded, makeHarness, type Harness } from './test-host.ts';
 import { Service } from '../src/service.ts';
 import { makeToolRunner } from '../src/tools/index.ts';
-import { prsForBuild } from '../src/store.ts';
+import { prsForBuild, Store } from '../src/store.ts';
 import { parseConfig } from '../src/config.ts';
 import { NS } from '../src/namespace.ts';
 import { independentVerdicts } from '../src/gate/staging-observation.ts';
@@ -149,6 +149,50 @@ ok('ALR-688: issue ordering uses earliest creation time of the logical link', as
   assert.equal(listed[0]!.externalId, '992');
   assert.equal(listed[0]!.confidence, 'exact');
   assert.equal(listed[1]!.externalId, '993');
+});
+
+test('ALR-791: competing active snapshot writes leave one discoverable PR', async (t) => {
+  if (!h) return t.skip('embedded Postgres not available');
+  const prId = 9791;
+  const projectId = fake.project.id;
+  const mixed = projectId.toUpperCase();
+  const reviewRequestedAt = '2026-01-01T08:00:00.000Z';
+  const nextReconcileAt = '2026-01-01T13:00:00.000Z';
+  const db = svc.store.db;
+  for (const [spelling, fetchedAt, requested] of [[mixed, '2026-01-01T11:00:00Z', reviewRequestedAt], [projectId, '2026-01-01T10:00:00Z', null]]) {
+    await db.execute(`INSERT INTO ${NS}.pull_request (company_id,org,project_id,repo_id,pr_id,status,fetched_at,changed_at,review_requested_at) VALUES ($1,$2,$3,$4,$5,'active',$6,$6,$7)`, [COMPANY, fake.org, spelling, 'r1', prId, fetchedAt, requested]);
+  }
+  assert.equal((await svc.store.getPr(COMPANY, projectId, 'r1', prId))?.projectId, mixed);
+  const connection = await h.pg.connect();
+  t.after(() => connection.close());
+  const competing = new Store(guarded(connection));
+  let persisted!: () => void;
+  let resume!: () => void;
+  const firstWrite = new Promise<void>((resolve) => { persisted = resolve; });
+  const secondSyncDone = new Promise<void>((resolve) => { resume = resolve; });
+  const first = new Store({ ...db, execute: async (sql, params) => {
+    const result = await db.execute(sql, params);
+    if (sql.includes('SET project_name=')) {
+      persisted();
+      await secondSyncDone;
+    }
+    return result;
+  } });
+  const firstSync = first.upsertPr(COMPANY, prSnap({ projectId: mixed, prId, title: 'first sync' }), { nowIso: '2026-01-01T09:00:00Z', changed: true, nextReconcileAt });
+  try {
+    await Promise.race([firstWrite, firstSync.then(() => assert.fail('first sync bypassed the write gate'))]);
+    await competing.upsertPr(COMPANY, prSnap({ projectId, prId, title: 'second sync' }), { nowIso: '2026-01-01T12:00:00Z', changed: true, nextReconcileAt });
+    assert.equal((await competing.getPr(COMPANY, projectId, 'r1', prId))?.title, 'second sync');
+  } finally {
+    resume();
+    await firstSync;
+  }
+  const active = (await svc.store.activePrs(COMPANY)).filter((row) => row.prId === prId);
+  assert.deepEqual(active.map((row) => row.projectId), [mixed], 'one active legacy snapshot must remain discoverable');
+  assert.equal(active[0]?.title, 'second sync');
+  assert.equal(active[0]?.reviewRequestedAt, reviewRequestedAt);
+  assert.equal(active[0]?.nextReconcileAt, nextReconcileAt);
+  assert.deepEqual((await svc.store.duePrs(COMPANY, nextReconcileAt, 200)).filter((row) => row.prId === prId), active);
 });
 
 ok('ALR-688: upsertPr and getPr share one case-normalized key so a mixed-case update is read back, not duplicated', async () => {

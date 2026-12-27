@@ -50,13 +50,11 @@ export class Store {
     const existing = await this.db.query<{ project_id: string; org: string }>(`SELECT project_id, org FROM ${NS}.pull_request WHERE company_id=$1 AND lower(project_id)=lower($2) AND repo_id=$3 AND pr_id=$4 AND lower(org)=lower($5) ORDER BY terminal ASC, fetched_at DESC NULLS LAST, project_id ASC`, [companyId, s.projectId, s.repoId, s.prId, s.org]);
     if (existing.length) {
       const kept = existing[0]!;
+      if (existing.length > 1) await this.db.execute(`UPDATE ${NS}.pull_request SET terminal=true, next_reconcile_at=NULL WHERE company_id=$1 AND repo_id=$2 AND pr_id=$3 AND lower(project_id)=lower($4) AND lower(org)=lower($5) AND (project_id<>$6 OR org<>$7)`, [companyId, s.repoId, s.prId, kept.project_id, kept.org, kept.project_id, kept.org]);
       const result = await this.db.execute(
         `UPDATE ${NS}.pull_request SET project_name=$6, url=$7, title=$8, status=$9, merge_status=$10, is_draft=$11, source_ref=$12, target_ref=$13, created_by_id=$14, last_merge_source_commit=$15, last_merge_commit=$16, iteration_count=$17, reviewers=$18::jsonb, policy_summary=$19::jsonb, review_status=$20::jsonb, review_requested_at=COALESCE($21::timestamptz, pull_request.review_requested_at), etag=$22, fetched_at=$23, changed_at=CASE WHEN $24::boolean THEN $23::timestamptz ELSE pull_request.changed_at END, terminal=$25, next_reconcile_at=$26, repo_name=$27 WHERE company_id=$1 AND org=$2 AND project_id=$3 AND repo_id=$4 AND pr_id=$5`,
         [companyId, kept.org, kept.project_id, s.repoId, s.prId, s.projectName, s.url, s.title, s.status, s.mergeStatus, s.isDraft, s.sourceRef, s.targetRef, s.createdById, s.lastMergeSourceCommit, s.lastMergeCommit, s.iterationCount, JSON.stringify(s.reviewers), JSON.stringify(s.policies), JSON.stringify({ state: s.reviewStatus }), o.reviewRequestedAt ?? null, o.etag ?? null, o.nowIso, o.changed, s.terminal, o.nextReconcileAt, s.repoName]);
-      if (result.rowCount) {
-        if (existing.length > 1) await this.db.execute(`UPDATE ${NS}.pull_request SET terminal=true, next_reconcile_at=NULL WHERE company_id=$1 AND repo_id=$2 AND pr_id=$3 AND lower(project_id)=lower($4) AND lower(org)=lower($5) AND (project_id<>$6 OR org<>$7)`, [companyId, s.repoId, s.prId, kept.project_id, kept.org, kept.project_id, kept.org]);
-        return;
-      }
+      if (result.rowCount) return;
     }
     await this.db.execute(
       `INSERT INTO ${NS}.pull_request (company_id,org,project_id,repo_id,pr_id,repo_name,project_name,url,title,status,merge_status,is_draft,source_ref,target_ref,created_by_id,last_merge_source_commit,last_merge_commit,iteration_count,reviewers,policy_summary,review_status,review_requested_at,etag,fetched_at,changed_at,terminal,next_reconcile_at)

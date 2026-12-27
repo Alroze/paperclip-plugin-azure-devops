@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { startPg, type TestPg } from './pg-helper.ts';
 import { NS } from '../src/namespace.ts';
-import { ChildCreateNotSent, type Host, type IssueRef, type InteractionState } from '../src/host.ts';
+import { ChildCreateNotSent, type Db, type Host, type IssueRef, type InteractionState } from '../src/host.ts';
 import { parseConfig, type Config } from '../src/config.ts';
 import type { FakeAdo } from './fake-ado.ts';
 import { SendRefused } from '../src/ado/client.ts';
@@ -21,10 +21,9 @@ function checkParams(sql: string, params: unknown[] = []): void {
   if (params.length && seen.size !== params.length) throw new Error(`${params.length} params but ${seen.size} referenced`);
   params.forEach((p, i) => { if (p === undefined) throw new Error(`param ${i + 1} is undefined`); });
 }
-const guarded = (pg: TestPg): TestPg => (!guard ? pg : {
+export const guarded = (pg: Db): Db => (!guard ? pg : {
   query: async (sql, params) => { guard.validatePluginRuntimeQuery(sql, NS, ['issues', 'agents', 'projects', 'heartbeat_runs']); checkParams(sql, params); return pg.query(sql, params); },
   execute: async (sql, params) => { guard.validatePluginRuntimeExecute(sql, NS); checkParams(sql, params); return pg.execute(sql, params); },
-  stop: () => pg.stop(),
 });
 
 export const COMPANY = '11111111-1111-4111-8111-aaaaaaaaaaaa';
