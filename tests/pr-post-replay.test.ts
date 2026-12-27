@@ -73,6 +73,31 @@ const refused = () => Response.json({ message: 'Synthetic refusal' }, { status: 
 const lost = () => { throw new TypeError('Synthetic lost response'); };
 const inline = { ...comment, filePath: 'src/example.ts', line: 7, side: 'target', status: 'fixed' };
 
+function assertPostGuidance(message: string, replay = false): string {
+  assert.equal((message.match(/Do not retry/g) ?? []).length, 1, message);
+  assert.match(message, /Do not retry, reword, or delegate the same intended post, even in a later run/);
+  assert.match(message, /Do not bypass or reset the hold/);
+  assert.match(message, /Read-only pull request readback is evidence only; absence does not prove non-delivery or clear the reservation/);
+  assert.match(message, /If the outcome cannot be established, escalate to the operator or Tech Lead with the correlation reference/);
+  assert.match(message, /If a review may hide a blocking verdict, alert the Tech Lead immediately and stop merge proposal, approval, and merge for that exact head pending resolution/);
+  if (replay) assert.match(message, /A matching prior pull request attempt has no confirmed result; the post was not repeated/);
+  assert.doesNotMatch(message, /another run|author-pat|reviewer-pat|Synthetic lost response|Synthetic refusal|Example feedback|Example review|Inline feedback/);
+  const refs = [...message.matchAll(/Correlation: ([a-f0-9]{16})\./g)];
+  assert.equal(refs.length, 1, message);
+  return refs[0][1];
+}
+
+async function assertUnknownPost(call: Promise<unknown>, code: string, replay = false): Promise<string> {
+  let ref = '';
+  await assert.rejects(call, (error: unknown) => {
+    assert.ok(error instanceof UnknownWriteOutcome);
+    assert.equal(error.out.error, code);
+    ref = assertPostGuidance(error.message, replay);
+    return true;
+  });
+  return ref;
+}
+
 const cases = [
   {
     name: 'new comment thread', tool: 'ado_pr_comment_post', agent: AUTHOR_AGENT,
@@ -103,14 +128,14 @@ for (const scenario of cases) {
     if (!harness) return;
     const { mock, runner, operations } = harness;
     failOnce(mock);
-    const first = await unknownOutcome(runner()(scenario.tool, scenario.args, ctx(scenario.agent)));
-    assert.equal(first.error, scenario.failure === lost ? 'ado_unavailable' : 'ado_bad_request');
+    const firstRef = await assertUnknownPost(runner()(scenario.tool, scenario.args, ctx(scenario.agent)),
+      scenario.failure === lost ? 'ado_unavailable' : 'ado_bad_request');
     assert.deepEqual(operations(), scenario.operations, 'the first call reached the expected provider operations');
 
-    const replay = await runner()(scenario.tool, scenario.equivalent, ctx(scenario.agent))
-      .catch((error: unknown) => { if (error instanceof UnknownWriteOutcome) return error.out; throw error; });
+    const replay = await runner()(scenario.tool, scenario.equivalent, ctx(scenario.agent));
     assert.deepEqual(operations(), scenario.operations, 'the cross-run replay must not send another mutation');
-    assert.ok(replay.error, 'an unresolved post must not be acknowledged as successful');
+    assert.equal(replay.error, 'earlier_attempt_unconfirmed');
+    assert.equal(assertPostGuidance(replay.content ?? '', true), firstRef);
   });
 
   test(`${scenario.name}: unresolved same-run retries are blocked; distinct posts can proceed`, async (t) => {
@@ -120,8 +145,13 @@ for (const scenario of cases) {
     const run = runner();
     const firstRun = ctx(scenario.agent);
     failOnce(mock);
-    await unknownOutcome(run(scenario.tool, scenario.args, firstRun));
-    await unknownOutcome(run(scenario.tool, scenario.args, firstRun));
+    const firstRef = await assertUnknownPost(run(scenario.tool, scenario.args, firstRun),
+      scenario.failure === lost ? 'ado_unavailable' : 'ado_bad_request');
+    const sameRunRef = await assertUnknownPost(run(scenario.tool, scenario.args, firstRun), 'earlier_attempt_unconfirmed', true);
+    assert.equal(await assertUnknownPost(runner()(scenario.tool, scenario.args, firstRun), 'earlier_attempt_unconfirmed', true), sameRunRef);
+    const alias = await run(scenario.tool, { ...scenario.args, repository: repoId }, firstRun);
+    assert.equal(alias.error, 'earlier_attempt_unconfirmed');
+    assert.equal(assertPostGuidance(alias.content ?? '', true), firstRef);
     assert.deepEqual(operations(), scenario.operations);
 
     const changed = await run(scenario.tool, { ...scenario.args, ...scenario.changed }, ctx(scenario.agent));
@@ -240,12 +270,10 @@ for (const { name, scenario, args, equivalent, ...expected } of canonicalCases) 
     mock.respond = () => --remaining === 0 ? lost() : undefined;
     assert.equal((await unknownOutcome(runner()(scenario.tool, args, ctx(scenario.agent)))).error, 'ado_unavailable');
     assert.deepEqual(operations(), writes);
-    const replay = await runner()(scenario.tool, equivalent, ctx(scenario.agent))
-      .catch((error: unknown) => { if (error instanceof UnknownWriteOutcome) return error.out; throw error; });
+    const replay = await runner()(scenario.tool, equivalent, ctx(scenario.agent));
     assert.deepEqual(operations(), writes, `provider writes: expected ${writes.length}, observed ${operations().length}`);
     assert.equal(replay.error, 'earlier_attempt_unconfirmed');
-    const ref = /Check the pull request.*Correlation: ([0-9a-f]{16})/.exec(replay.content ?? '')?.[1];
-    assert.ok(ref);
+    const ref = assertPostGuidance(replay.content ?? '', true);
     assert.deepEqual(warnings, [{ tool: scenario.tool, ref }]);
   });
 }

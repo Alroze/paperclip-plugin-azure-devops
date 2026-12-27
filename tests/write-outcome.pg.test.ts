@@ -33,7 +33,7 @@ const ok = (name: string, fn: () => Promise<void>) => test(name, async (t) => {
 });
 const data = (r: { data?: unknown }) => r.data as Record<string, any>;
 const UNKNOWN = /may have been applied, in whole or in part \([a-z_]+\); look at Azure DevOps/;
-const UNKNOWN_PR_POST = /may have been applied, in whole or in part \([a-z_]+\); do not retry this pull request post, even in a later run/;
+const UNKNOWN_PR_POST = /may have been applied, in whole or in part \([a-z_]+\); .*Do not retry, reword, or delegate the same intended post, even in a later run/;
 let nextPr = 500;
 const pr = () => fake.addPr({ pullRequestId: ++nextPr, sourceRefName: `refs/heads/alice/topic-${nextPr}` });
 const writes = (method: string, match: RegExp) => fake.calls.filter((c) => c.method === method && match.test(c.path)).length;

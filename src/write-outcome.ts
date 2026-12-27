@@ -9,18 +9,25 @@ interface Tracker {
   open: number;
   /** Something failed that does not show that nothing changed (an unexpected exception, an earlier attempt without a result). */
   unsure: boolean;
+  prPostRef?: string;
 }
 
 const calls = new AsyncLocalStorage<Tracker>();
 const beforeSend = new WeakSet<object>();
+export const PR_POST_REPLAY = 'A matching prior pull request attempt has no confirmed result; the post was not repeated.';
+const prPostGuidance = (ref?: string) => 'Do not retry, reword, or delegate the same intended post, even in a later run. Do not bypass or reset the hold. '
+  + 'Read-only pull request readback is evidence only; absence does not prove non-delivery or clear the reservation. '
+  + `If the outcome cannot be established, escalate to the operator or Tech Lead${ref ? ' with the correlation reference' : ''}. `
+  + 'If a review may hide a blocking verdict, alert the Tech Lead immediately and stop merge proposal, approval, and merge for that exact head pending resolution.'
+  + (ref ? ` Correlation: ${ref}.` : '');
 
 /** The message carries only a fixed code of the plugin: never response text, arguments or secrets. The host adds its own advice after it. */
 export class UnknownWriteOutcome extends Error {
   /** The handler's own result, for the background apply, which reports it on the issue and has no call key to protect. */
   readonly out: ToolOut;
-  constructor(out: ToolOut, guardedPrPost = false) {
+  constructor(out: ToolOut, guardedPrPost = false, prPostRef?: string) {
     const advice = guardedPrPost
-      ? 'do not retry this pull request post, even in a later run. Check the pull request without making changes and escalate to the operator or Tech Lead'
+      ? `${out.error === 'earlier_attempt_unconfirmed' ? `${PR_POST_REPLAY} ` : ''}${prPostGuidance(prPostRef)}`
       : 'look at Azure DevOps and the task before you try again';
     super(`The write may have been applied, in whole or in part (${out.error}); ${advice}`);
     this.name = 'UnknownWriteOutcome';
@@ -39,6 +46,8 @@ export function sendingWrite(): () => void {
 export const mayHaveWritten = (): boolean => (calls.getStore()?.open ?? 0) > 0;
 
 export function markUnsure(): void { const t = calls.getStore(); if (t) t.unsure = true; }
+
+export function setPrPostRef(ref: string): void { const t = calls.getStore(); if (t) t.prPostRef = ref; }
 
 /** Marks a failure that happened before its request was sent (credential, caller's last check). */
 export function notSent<E>(e: E): E {
@@ -70,7 +79,8 @@ export function trackWrites(write: boolean, call: () => Promise<ToolOut>, guarde
   const t: Tracker = { open: 0, unsure: false };
   return calls.run(t, async () => {
     const out = await call();
-    if (out.error && (t.open > 0 || t.unsure || out.error === 'empty_result')) throw new UnknownWriteOutcome(out, guardedPrPost);
+    if (out.error && (t.open > 0 || t.unsure || out.error === 'empty_result')) throw new UnknownWriteOutcome(out, guardedPrPost, t.prPostRef);
+    if (guardedPrPost && out.error === 'earlier_attempt_unconfirmed') return { ...out, content: `${PR_POST_REPLAY} ${prPostGuidance(t.prPostRef)}` };
     return out;
   });
 }

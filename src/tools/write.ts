@@ -7,7 +7,7 @@ import { provenanceMarker } from '../links.ts';
 import { issueKeyFromBranch } from '../links.ts';
 import { NS } from '../namespace.ts';
 import { neutralize } from '../sanitize.ts';
-import { markUnsure, mayHaveWritten } from '../write-outcome.ts';
+import { markUnsure, mayHaveWritten, PR_POST_REPLAY, setPrPostRef } from '../write-outcome.ts';
 import type { Service } from '../service.ts';
 import { audit, footer, identityId, isAuthorAgent, requireRepo, resolvePrTarget, roleAllowed, sourceBranchOk, toRef, ToolError, workProductStep, type RunCtx, type Target, type ToolOut } from './common.ts';
 import { prView } from './read.ts';
@@ -273,20 +273,23 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
 
   /**
    * Fail-closed replay guard for an ambiguous prior outcome. A matching logical post from another run must not resend while the first
-   * post may have landed. The same-run key keeps the within-run dedup. The cross-run claim is taken before anything is sent: if it
-   * cannot be taken (another run holds this logical post) the guard refuses instead of writing and returns a safe correlation
-   * reference; if the write may have landed, the claim stays so no later run repeats it; only a confirmed result ends it.
-   * On a definite refusal the claim is released so a real retry can still run again.
+   * post may have landed. The same-run key keeps the within-run dedup. The logical-post claim is taken before anything is sent:
+   * if it is already held, the guard refuses instead of writing. A definite refusal releases the claim only if nothing applied
+   * or may have applied before the refusal.
    */
   const noReplay = <Post>(name: string, normalize: (a: A, cfg: Config) => Post,
     fn: (post: Post, run: RunCtx, cfg: Config, snap: PrSnapshot, project: Target['project']) => Promise<ToolOut>) => async (a: A, run: RunCtx): Promise<ToolOut> => {
     const key = `replay:${run.runId}:${name}:${createHash('sha256').update(JSON.stringify(a)).digest('hex').slice(0, 32)}`;
     const done = `${key}:done`;
+    const correlation = (claim: string) => createHash('sha256').update(`${run.companyId}:${claim}`).digest('hex').slice(0, 16);
+    const runRef = correlation(key);
+    setPrPostRef(runRef);
     if (!(await svc.store.once(run.companyId, key, nowIso()))) {
       if (await svc.store.seen(run.companyId, done)) return { content: 'This exact call was already made in this run and went through; it was not repeated. Check the pull request instead of retrying.', data: { duplicate: true } };
       // The first attempt is still running, stopped, or ended without a definite answer: nothing is known about its write.
       markUnsure();
-      throw new ToolError('earlier_attempt_unconfirmed', 'This exact call was already made in this run and has no confirmed result; it was not repeated. Check the pull request.');
+      host.log.warn('matching PR post is unconfirmed', { tool: name, ref: runRef });
+      throw new ToolError('earlier_attempt_unconfirmed', PR_POST_REPLAY);
     }
     const release = async (effect: string) => {
       await svc.store.forget(run.companyId, effect).catch(() => host.log.warn('could not release PR post reservation', { tool: name }));
@@ -303,15 +306,16 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
     });
     const logicalPost = [name, snap.org.toLowerCase(), snap.projectId.toLowerCase(), snap.repoId.toLowerCase(), snap.prId, run.agentId.toLowerCase(), post];
     const identity = `replay-identity:${createHash('sha256').update(JSON.stringify(logicalPost)).digest('hex')}`;
+    const ref = correlation(identity);
+    setPrPostRef(ref);
     const owner = `${run.companyId}:${run.runId}`;
     const at = nowIso();
     // Reserve this logical post before anything is sent. A concurrent or later run that cannot take the claim fails closed instead
     // of repeating a write whose outcome is uncertain.
     if (!(await svc.store.once(run.companyId, identity, at, owner))) {
       await release(key);
-      const ref = createHash('sha256').update(`${run.companyId}:${identity}`).digest('hex').slice(0, 16);
       host.log.warn('matching PR post is unconfirmed', { tool: name, ref });
-      throw new ToolError('earlier_attempt_unconfirmed', `A matching pull request post may already have been sent by another run; it was not repeated. Check the pull request. Correlation: ${ref}.`);
+      throw new ToolError('earlier_attempt_unconfirmed', PR_POST_REPLAY);
     }
     try {
       const out = await fn(post, run, cfg, snap, target.project);
@@ -326,6 +330,8 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
         // Nothing was sent or Azure DevOps definitely refused it: release both reservations so a real retry can run again.
         await release(key);
         await release(identity);
+      } else {
+        host.log.warn('PR post outcome is unconfirmed', { tool: name, ref, runRef });
       }
       // The write applied or may have: keep both reservations so nothing repeats it in this run or a later one.
       throw e;
