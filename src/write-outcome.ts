@@ -18,8 +18,11 @@ const beforeSend = new WeakSet<object>();
 export class UnknownWriteOutcome extends Error {
   /** The handler's own result, for the background apply, which reports it on the issue and has no call key to protect. */
   readonly out: ToolOut;
-  constructor(out: ToolOut) {
-    super(`The write may have been applied, in whole or in part (${out.error}); look at Azure DevOps and the task before you try again`);
+  constructor(out: ToolOut, guardedPrPost = false) {
+    const advice = guardedPrPost
+      ? 'do not retry this pull request post, even in a later run. Check the pull request without making changes and escalate to the operator or Tech Lead'
+      : 'look at Azure DevOps and the task before you try again';
+    super(`The write may have been applied, in whole or in part (${out.error}); ${advice}`);
     this.name = 'UnknownWriteOutcome';
     this.out = out;
   }
@@ -62,12 +65,12 @@ export function noteFailure(e: unknown, out: ToolOut): void {
 export const untracked = <T>(fn: () => T): T => calls.exit(fn);
 
 /** Runs one tool call. A write tool that failed after it may have changed something throws instead of returning `{ error }`. */
-export function trackWrites(write: boolean, call: () => Promise<ToolOut>): Promise<ToolOut> {
+export function trackWrites(write: boolean, call: () => Promise<ToolOut>, guardedPrPost = false): Promise<ToolOut> {
   if (!write) return call();
   const t: Tracker = { open: 0, unsure: false };
   return calls.run(t, async () => {
     const out = await call();
-    if (out.error && (t.open > 0 || t.unsure || out.error === 'empty_result')) throw new UnknownWriteOutcome(out);
+    if (out.error && (t.open > 0 || t.unsure || out.error === 'empty_result')) throw new UnknownWriteOutcome(out, guardedPrPost);
     return out;
   });
 }

@@ -33,6 +33,7 @@ const ok = (name: string, fn: () => Promise<void>) => test(name, async (t) => {
 });
 const data = (r: { data?: unknown }) => r.data as Record<string, any>;
 const UNKNOWN = /may have been applied, in whole or in part \([a-z_]+\); look at Azure DevOps/;
+const UNKNOWN_PR_POST = /may have been applied, in whole or in part \([a-z_]+\); do not retry this pull request post, even in a later run/;
 let nextPr = 500;
 const pr = () => fake.addPr({ pullRequestId: ++nextPr, sourceRefName: `refs/heads/alice/topic-${nextPr}` });
 const writes = (method: string, match: RegExp) => fake.calls.filter((c) => c.method === method && match.test(c.path)).length;
@@ -45,9 +46,9 @@ for (const [name, error] of [['network error', new TypeError('fetch failed: secr
   ok(`${name} after the send throws, and the identical call neither runs again nor claims success`, async () => {
     const p = pr(); const c = ctx(AUTHOR_AGENT);
     lose('POST', /\/threads$/, error);
-    await assert.rejects(run('ado_pr_comment_post', comment(p.pullRequestId), c), (e: Error) => UNKNOWN.test(e.message) && !e.message.includes('secret-host-detail'));
+    await assert.rejects(run('ado_pr_comment_post', comment(p.pullRequestId), c), (e: Error) => UNKNOWN_PR_POST.test(e.message) && !e.message.includes('secret-host-detail'));
     wire = null;
-    await assert.rejects(run('ado_pr_comment_post', comment(p.pullRequestId), c), UNKNOWN);
+    await assert.rejects(run('ado_pr_comment_post', comment(p.pullRequestId), c), UNKNOWN_PR_POST);
     assert.equal(p.threads.length, 1, 'posted once');
   });
 }
@@ -56,7 +57,7 @@ for (const status of [500, 503, 408]) {
   ok(`HTTP ${status} on a write throws, without the response text`, async () => {
     const p = pr();
     fake.fail(/^POST .*\/threads$/, status, 1, undefined, { message: 'secret-response-text' });
-    await assert.rejects(run('ado_pr_comment_post', comment(p.pullRequestId), ctx(AUTHOR_AGENT)), (e: Error) => UNKNOWN.test(e.message) && !e.message.includes('secret-response-text'));
+    await assert.rejects(run('ado_pr_comment_post', comment(p.pullRequestId), ctx(AUTHOR_AGENT)), (e: Error) => UNKNOWN_PR_POST.test(e.message) && !e.message.includes('secret-response-text'));
   });
 }
 
@@ -84,10 +85,10 @@ ok('a failure before anything was sent is still { error }: the read before the w
 ok('a partly done review throws: the vote is recorded and the summary then refused', async () => {
   const p = pr(); const c = ctx(REVIEWER_AGENT);
   fake.fail(/^POST .*\/threads$/, 400);
-  await assert.rejects(run('ado_pr_review_post', review(p.pullRequestId), c), UNKNOWN);
+  await assert.rejects(run('ado_pr_review_post', review(p.pullRequestId), c), UNKNOWN_PR_POST);
   assert.equal(p.reviewers[0]!.vote, 10);
   const votes = writes('PUT', /\/reviewers\//);
-  await assert.rejects(run('ado_pr_review_post', review(p.pullRequestId), c), UNKNOWN);
+  await assert.rejects(run('ado_pr_review_post', review(p.pullRequestId), c), UNKNOWN_PR_POST);
   assert.equal(writes('PUT', /\/reviewers\//), votes, 'the vote is not sent again');
 });
 
@@ -95,7 +96,7 @@ ok('a retried write whose first attempt had no answer stays unknown when the ret
   const p = pr();
   fake.fail(/^PUT .*\/reviewers\//, 500);
   fake.fail(/^PUT .*\/reviewers\//, 400);
-  await assert.rejects(run('ado_pr_review_post', review(p.pullRequestId), ctx(REVIEWER_AGENT)), UNKNOWN);
+  await assert.rejects(run('ado_pr_review_post', review(p.pullRequestId), ctx(REVIEWER_AGENT)), UNKNOWN_PR_POST);
 });
 
 ok('a successful write is unchanged, and its duplicate is acknowledged', async () => {

@@ -1,14 +1,15 @@
 // Write tools (class W). Every write: role checked in common.finish wrapper (worker), audited, carries a provenance footer, idempotent.
 import { createHash } from 'node:crypto';
 import { AdoError } from '../ado/client.ts';
-import { prChipStatus } from '../ado/model.ts';
+import { prChipStatus, type PrSnapshot } from '../ado/model.ts';
+import type { Config } from '../config.ts';
 import { provenanceMarker } from '../links.ts';
 import { issueKeyFromBranch } from '../links.ts';
 import { NS } from '../namespace.ts';
 import { neutralize } from '../sanitize.ts';
 import { markUnsure, mayHaveWritten } from '../write-outcome.ts';
 import type { Service } from '../service.ts';
-import { audit, footer, identityId, isAuthorAgent, requireRepo, resolvePrTarget, roleAllowed, sourceBranchOk, toRef, ToolError, workProductStep, type RunCtx, type ToolOut } from './common.ts';
+import { audit, footer, identityId, isAuthorAgent, requireRepo, resolvePrTarget, roleAllowed, sourceBranchOk, toRef, ToolError, workProductStep, type RunCtx, type Target, type ToolOut } from './common.ts';
 import { prView } from './read.ts';
 import type { IssueRef } from '../host.ts';
 
@@ -17,6 +18,29 @@ const num = (v: unknown): number | undefined => (typeof v === 'number' && Number
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CLOSED = ['done', 'cancelled'];
+const text = (value: unknown, limit: number) => String(value ?? '').trim().slice(0, limit);
+const side = (value: unknown) => value === 'target' ? 'target' as const : 'source' as const;
+
+function commentPost(args: A) {
+  const content = text(args.content, 4000);
+  if (!content) throw new ToolError('bad_request', 'content is required');
+  const threadId = num(args.threadId);
+  if (threadId) return { content, threadId, status: args.status ? String(args.status) : undefined };
+  const filePath = str(args.filePath);
+  return { content, status: str(args.status) ?? 'active', ...(filePath && { filePath: filePath.startsWith('/') ? filePath : `/${filePath}`, line: num(args.line) ?? 1, side: side(args.side) }) };
+}
+
+function reviewPost(args: A, cfg: Config) {
+  const vote = num(args.vote);
+  if (vote === undefined || ![10, 5, 0, -5, -10].includes(vote)) throw new ToolError('bad_request', 'vote must be 10, 5, 0, -5 or -10');
+  const summary = text(args.summary, 4000);
+  if (!summary) throw new ToolError('bad_request', 'summary is required');
+  const threads = Array.isArray(args.threads) ? (args.threads as A[]).slice(0, cfg.review.maxThreadsPerReview).flatMap((entry) => {
+    const file = str(entry.filePath); const line = num(entry.line); const content = text(entry.content, 2000);
+    return file && line && content ? [{ filePath: file.startsWith('/') ? file : `/${file}`, line, content, side: side(entry.side) }] : [];
+  }) : [];
+  return { vote, summary, iteration: num(args.iteration), threads };
+}
 
 export function makeWriteTools(svc: Service, agentName: (companyId: string, agentId: string) => Promise<string>) {
   const host = svc.host;
@@ -125,43 +149,30 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
 
   const isReviewer = (cfgReviewers: string[], id: string) => cfgReviewers.some((x) => x.toLowerCase() === id.toLowerCase());
 
-  async function prComment(a: A, run: RunCtx): Promise<ToolOut> {
-    const cfg = await svc.cfg(run.companyId);
-    const t = await resolvePrTarget(svc, run.companyId, cfg, { prId: num(a.prId), repository: str(a.repository), project: str(a.project) });
-    const content = String(a.content ?? '').trim().slice(0, 4000);
-    if (!content) throw new ToolError('bad_request', 'content is required');
+  async function prComment(post: ReturnType<typeof commentPost>, run: RunCtx, cfg: Config, snap: PrSnapshot): Promise<ToolOut> {
     const role = isReviewer(cfg.roles.reviewerAgentIds, run.agentId) ? 'reviewer' : 'author';
     const api = svc.api(run.companyId, cfg, role);
-    const snap = await svc.loadPr(run.companyId, cfg, t.project, t.repo, t.prId);
     if (snap.terminal) throw new ToolError('pr_closed', 'The pull request is already completed or abandoned');
-    const body = content + footer(await agentName(run.companyId, run.agentId), null, run.runId);
-    const threadId = num(a.threadId);
+    const body = post.content + footer(await agentName(run.companyId, run.agentId), null, run.runId);
+    const threadId = post.threadId;
     let out: { threadId: number; commentId?: number };
-    if (threadId) { const c = await api.replyThread(snap.projectId, snap.repoId, snap.prId, threadId, body); out = { threadId, commentId: c.id }; if (a.status) await api.setThreadStatus(snap.projectId, snap.repoId, snap.prId, threadId, String(a.status)); }
+    if (threadId) { const c = await api.replyThread(snap.projectId, snap.repoId, snap.prId, threadId, body); out = { threadId, commentId: c.id }; if (post.status !== undefined) await api.setThreadStatus(snap.projectId, snap.repoId, snap.prId, threadId, post.status); }
     else {
-      const th = await api.createThread(snap.projectId, snap.repoId, snap.prId, { content: body, filePath: str(a.filePath), line: num(a.line), side: a.side === 'target' ? 'target' : 'source', iteration: snap.iterationCount, status: str(a.status) });
+      const th = await api.createThread(snap.projectId, snap.repoId, snap.prId, { ...post, content: body, iteration: snap.iterationCount });
       out = { threadId: th.id, commentId: th.comments?.[0]?.id };
     }
     await audit(svc, host, run, 'ado_pr_comment_post', { prId: snap.prId, thread: out.threadId }, 'ok');
     return { content: `Comment posted on !${snap.prId}.`, data: out };
   }
 
-  async function prReview(a: A, run: RunCtx): Promise<ToolOut> {
-    const cfg = await svc.cfg(run.companyId);
-    const t = await resolvePrTarget(svc, run.companyId, cfg, { prId: num(a.prId), repository: str(a.repository), project: str(a.project) });
-    const vote = num(a.vote);
-    if (vote === undefined || ![10, 5, 0, -5, -10].includes(vote)) throw new ToolError('bad_request', 'vote must be 10, 5, 0, -5 or -10');
-    const summary = String(a.summary ?? '').trim().slice(0, 4000);
-    if (!summary) throw new ToolError('bad_request', 'summary is required');
+  async function prReview({ vote, summary, iteration, threads }: ReturnType<typeof reviewPost>, run: RunCtx, cfg: Config, snap: PrSnapshot, project: Target['project']): Promise<ToolOut> {
     const verdictFunctions = Object.keys(cfg.approval.verdictFunctions).filter((fn) =>
       cfg.approval.verdictFunctions[fn]!.some((id) => id.toLowerCase() === run.agentId.toLowerCase()));
     const api = svc.api(run.companyId, cfg, 'reviewer');
-    const snap = await svc.loadPr(run.companyId, cfg, t.project, t.repo, t.prId);
     const target = { prId: snap.prId, repo: snap.repoName };
     const refuse = async (code: string, msg: string): Promise<never> => { await audit(svc, host, run, 'ado_pr_review_post', target, `refused:${code}`); throw new ToolError(code, msg); };
     if (snap.terminal) await refuse('pr_closed', 'The pull request is already completed or abandoned');
     if (snap.isDraft) await refuse('pr_draft', 'Reviewers cannot vote on a draft pull request');
-    const iteration = num(a.iteration);
     if (iteration !== snap.iterationCount) await refuse('pr_changed', `The pull request is now at iteration ${snap.iterationCount}; read it again before reviewing`);
     if (cfg.review.requireIndependentReviewer) {
       const reviewerId = await identityId(svc, run.companyId, cfg, 'reviewer');
@@ -171,8 +182,7 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
     }
     if (!verdictFunctions.length) await refuse('not_a_verdict_function', 'No vote was posted because you are not registered in an approval verdict function. Use ado_pr_comment_post to leave review feedback');
     // Persist the current iteration first: the iteration effect (status pending) must happen BEFORE our verdict, never overwrite it.
-    await svc.syncPr(run.companyId, cfg, t.project, t.repo, t.prId, 'tool:ado_pr_review_post:pre');
-    const threads = Array.isArray(a.threads) ? (a.threads as A[]).slice(0, cfg.review.maxThreadsPerReview) : [];
+    await svc.syncPr(run.companyId, cfg, project, snap.repoId, snap.prId, 'tool:ado_pr_review_post:pre');
     const reviewerId = await identityId(svc, run.companyId, cfg, 'reviewer');
     const name = await agentName(run.companyId, run.agentId);
     await api.putReviewer(snap.projectId, snap.repoId, snap.prId, reviewerId, vote);
@@ -180,12 +190,8 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
     for (const fn of verdictFunctions) {
       await svc.store.addVerdict({ id: host.uuid(), companyId: run.companyId, org: snap.org, projectId: snap.projectId, repoId: snap.repoId, prId: snap.prId, commit: snap.lastMergeSourceCommit, iteration: snap.iterationCount, agentId: run.agentId, fn, vote, runId: run.runId, at: nowIso() });
     }
-    let posted = 0;
     for (const th of threads) {
-      const file = str(th.filePath); const line = num(th.line); const content = String(th.content ?? '').trim().slice(0, 2000);
-      if (!file || !line || !content) continue;
-      await api.createThread(snap.projectId, snap.repoId, snap.prId, { content, filePath: file.startsWith('/') ? file : `/${file}`, line, side: th.side === 'target' ? 'target' : 'source', iteration: snap.iterationCount });
-      posted++;
+      await api.createThread(snap.projectId, snap.repoId, snap.prId, { ...th, iteration: snap.iterationCount });
     }
     const label = ({ 10: 'approved', 5: 'approved with suggestions', 0: 'no vote', [-5]: 'waiting for author', [-10]: 'rejected' } as Record<number, string>)[vote];
     let body = `Review recorded on !${snap.prId}: ${label}.`;
@@ -193,10 +199,10 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
     if (cfg.review.publishStatus && vote !== 0) {
       await api.postStatus(snap.projectId, snap.repoId, snap.prId, { state: vote >= 5 ? 'succeeded' : vote === -5 ? 'pending' : 'failed', description: vote >= 5 ? 'Approved by Paperclip review' : vote === -5 ? 'Waiting for the author' : 'Rejected by Paperclip review', genre: cfg.review.statusGenre, name: cfg.review.statusName, iterationId: snap.iterationCount });
     }
-    const { snap: next, links } = await svc.syncPr(run.companyId, cfg, t.project, t.repo, t.prId, 'tool:ado_pr_review_post');
+    const { snap: next, links } = await svc.syncPr(run.companyId, cfg, project, snap.repoId, snap.prId, 'tool:ado_pr_review_post');
     for (const l of links) if (await svc.store.once(run.companyId, `review:${snap.projectId}/${snap.repoId}/${snap.prId}:${snap.iterationCount}:${vote}:${l.issueId}`, nowIso())) await host.issues.comment(run.companyId, l.issueId, `Review of !${snap.prId}: ${label} by ${neutralize(name.slice(0, 60))} (iteration ${snap.iterationCount}). ${snap.url}`).catch(() => {});
-    await audit(svc, host, run, 'ado_pr_review_post', target, 'ok', links[0]?.issueId, { vote, threads: posted });
-    return { content: body, data: { vote, threadsPosted: posted, statusPublished: cfg.review.publishStatus && vote !== 0, state: prChipStatus(next, cfg.review.publishStatus).statusKey, verdictRegistered: true } };
+    await audit(svc, host, run, 'ado_pr_review_post', target, 'ok', links[0]?.issueId, { vote, threads: threads.length });
+    return { content: body, data: { vote, threadsPosted: threads.length, statusPublished: cfg.review.publishStatus && vote !== 0, state: prChipStatus(next, cfg.review.publishStatus).statusKey, verdictRegistered: true } };
   }
 
   async function workItemUpdate(a: A, run: RunCtx): Promise<ToolOut> {
@@ -266,12 +272,14 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
   }
 
   /**
-   * A client that loses a tool result (or an agent that retries after an error it could not read) must not post twice. The same run
-   * sending the same call within the retention window gets the first outcome's acknowledgement instead of a duplicate write.
-   * The key is released when the first attempt fails with nothing written, so a real retry still works. After a write that applied or may have,
-   * the key is kept; only an attempt that returned a result is acknowledged as done.
+   * Fail-closed replay guard for an ambiguous prior outcome. A matching logical post from another run must not resend while the first
+   * post may have landed. The same-run key keeps the within-run dedup. The cross-run claim is taken before anything is sent: if it
+   * cannot be taken (another run holds this logical post) the guard refuses instead of writing and returns a safe correlation
+   * reference; if the write may have landed, the claim stays so no later run repeats it; only a confirmed result ends it.
+   * On a definite refusal the claim is released so a real retry can still run again.
    */
-  const noReplay = (name: string, fn: (a: A, run: RunCtx) => Promise<ToolOut>) => async (a: A, run: RunCtx): Promise<ToolOut> => {
+  const noReplay = <Post>(name: string, normalize: (a: A, cfg: Config) => Post,
+    fn: (post: Post, run: RunCtx, cfg: Config, snap: PrSnapshot, project: Target['project']) => Promise<ToolOut>) => async (a: A, run: RunCtx): Promise<ToolOut> => {
     const key = `replay:${run.runId}:${name}:${createHash('sha256').update(JSON.stringify(a)).digest('hex').slice(0, 32)}`;
     const done = `${key}:done`;
     if (!(await svc.store.once(run.companyId, key, nowIso()))) {
@@ -280,13 +288,50 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
       markUnsure();
       throw new ToolError('earlier_attempt_unconfirmed', 'This exact call was already made in this run and has no confirmed result; it was not repeated. Check the pull request.');
     }
+    const release = async (effect: string) => {
+      await svc.store.forget(run.companyId, effect).catch(() => host.log.warn('could not release PR post reservation', { tool: name }));
+    };
+    const { cfg, target, snap, post } = await (async () => {
+      const cfg = await svc.cfg(run.companyId);
+      const target = await resolvePrTarget(svc, run.companyId, cfg, { prId: num(a.prId), repository: str(a.repository), project: str(a.project) });
+      const post = normalize(a, cfg);
+      const snap = await svc.loadPr(run.companyId, cfg, target.project, target.repo, target.prId, true);
+      return { cfg, target, snap, post };
+    })().catch(async (e: unknown) => {
+      await release(key);
+      throw e;
+    });
+    const logicalPost = [name, snap.org.toLowerCase(), snap.projectId.toLowerCase(), snap.repoId.toLowerCase(), snap.prId, run.agentId.toLowerCase(), post];
+    const identity = `replay-identity:${createHash('sha256').update(JSON.stringify(logicalPost)).digest('hex')}`;
+    const owner = `${run.companyId}:${run.runId}`;
+    const at = nowIso();
+    // Reserve this logical post before anything is sent. A concurrent or later run that cannot take the claim fails closed instead
+    // of repeating a write whose outcome is uncertain.
+    if (!(await svc.store.once(run.companyId, identity, at, owner))) {
+      await release(key);
+      const ref = createHash('sha256').update(`${run.companyId}:${identity}`).digest('hex').slice(0, 16);
+      host.log.warn('matching PR post is unconfirmed', { tool: name, ref });
+      throw new ToolError('earlier_attempt_unconfirmed', `A matching pull request post may already have been sent by another run; it was not repeated. Check the pull request. Correlation: ${ref}.`);
+    }
     try {
-      const out = await fn(a, run);
-      await svc.store.once(run.companyId, done, nowIso());
+      const out = await fn(post, run, cfg, snap, target.project);
+      // Confirmed result: this logical post is done for this run. Fully confirmed outcomes do not
+      // reserve across runs, so release the cross-run claim; the run-scoped 'done' acknowledgement
+      // stays unchanged for same-run dedup.
+      await svc.store.once(run.companyId, done, at);
+      await release(identity);
       return out;
-    } catch (e) { if (!mayHaveWritten()) await svc.store.forget(run.companyId, key).catch(() => {}); throw e; }
+    } catch (e) {
+      if (!mayHaveWritten()) {
+        // Nothing was sent or Azure DevOps definitely refused it: release both reservations so a real retry can run again.
+        await release(key);
+        await release(identity);
+      }
+      // The write applied or may have: keep both reservations so nothing repeats it in this run or a later one.
+      throw e;
+    }
   };
 
-  return { ado_pr_create: prCreate, ado_pr_update: prUpdate, ado_pr_comment_post: noReplay('ado_pr_comment_post', prComment), ado_pr_review_post: noReplay('ado_pr_review_post', prReview), ado_work_item_update: workItemUpdate, ado_link_create: linkCreate };
+  return { ado_pr_create: prCreate, ado_pr_update: prUpdate, ado_pr_comment_post: noReplay('ado_pr_comment_post', commentPost, prComment), ado_pr_review_post: noReplay('ado_pr_review_post', reviewPost, prReview), ado_work_item_update: workItemUpdate, ado_link_create: linkCreate };
 }
 

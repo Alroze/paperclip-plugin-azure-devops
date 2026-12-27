@@ -236,9 +236,15 @@ export class Service {
     }
   }
 
-  async loadPr(companyId: string, cfg: Config, project: ProjectConfig, repo: string, prId: number): Promise<PrSnapshot> {
+  async loadPr(companyId: string, cfg: Config, project: ProjectConfig, repo: string, prId: number, requireIdentity = false): Promise<PrSnapshot> {
     return this.read(companyId, cfg, async (api) => {
       const { data: pr } = await api.getPr(project.projectId, repo, prId);
+      const repository = pr.repository;
+      const providerProjectId = repository?.project?.id;
+      if (requireIdentity && (pr.pullRequestId !== prId || typeof providerProjectId !== 'string' || providerProjectId.toLowerCase() !== project.projectId.toLowerCase()
+        || typeof repository?.id !== 'string' || !repository.id.trim() || !this.repoInScope(project, repository.name ?? '', repository.id))) {
+        throw new ScopeError('The pull request identity could not be confirmed within the configured scope');
+      }
       const repoName = pr.repository?.name ?? repo;
       const iter = await api.iterationCount(project.projectId, repo, prId);
       const evals = pr.status === 'active' ? await api.policyEvaluations(project.projectId, project.projectId, prId) : [];
