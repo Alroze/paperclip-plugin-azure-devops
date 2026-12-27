@@ -99,7 +99,7 @@ function blockingThreads(list: ThreadFact[]): number {
 }
 
 /** Everything the rules read, from live state, read only: no provider write and no automatic heal. Read failures become null or false (fail closed). */
-interface Observed { snap: PrSnap; evidence?: ChangedFilesEvidence; links: LinkRow[]; prAuthorId: string | null; problems: string[]; verdicts: VerdictFact[]; threads: number | null; labels: string[] | null; policiesReadable: boolean; issue: { status: string; assigneeAgentId: string | null } | null }
+interface Observed { snap: PrSnap; evidence?: ChangedFilesEvidence; links: LinkRow[]; prAuthorId: string | null | undefined; problems: string[]; verdicts: VerdictFact[]; threads: number | null; labels: string[] | null; policiesReadable: boolean; issue: { status: string; assigneeAgentId: string | null } | null }
 async function observe(svc: Service, host: Host, companyId: string, cfg: Config, project: ProjectConfig, row: RequestRow): Promise<Observed | null> {
   const snap = await svc.snapshotReadOnly(companyId, cfg, project, REPO, row.pr_id).catch((e: unknown) => {
     if ((e as { code?: string })?.code === 'repo_not_in_scope') return null;
@@ -107,8 +107,10 @@ async function observe(svc: Service, host: Host, companyId: string, cfg: Config,
   });
   if (!snap) return null;
   const links = await svc.store.linksForObject(companyId, 'pull_request', snap.org, snap.projectId, snap.repoId, String(row.pr_id));
-  // The recorded author is read directly: a failed read throws (fail closed), it is never taken for "no author recorded".
-  const prAuthorId = (await svc.store.prAuthor(companyId, snap.org, snap.projectId, snap.repoId, String(row.pr_id)))?.agentId ?? null;
+  const prAuthorId = await svc.store.prAuthor(companyId, snap.org, snap.projectId, snap.repoId, String(row.pr_id)).then(
+    (author) => author?.agentId ?? null,
+    (error: unknown) => { if (stagingLightGateOf(cfg).enabled) throw error; return undefined; },
+  );
   const threads =await svc.read(companyId, cfg, (api) => api.threadsChecked(snap.projectId, snap.repoId, row.pr_id)).then(blockingThreads).catch(() => null);
   const labels = await svc.read(companyId, cfg, (api) => api.prLabelsChecked(snap.projectId, snap.repoId, row.pr_id)).then((ls) => ls.filter((l) => l.active).map((l) => l.name)).catch(() => null);
   // One validated policy read decides readiness and is what the audit records: its entries replace the snapshot's policy list, so the two never disagree.
@@ -150,7 +152,7 @@ function policyOf(cfg: Config, row: RequestRow, o: Observed): StagingPolicy {
 
 function readyOf(cfg: Config, row: RequestRow, o: Observed, nowMs: number, cap: { used: number; max: number; check: boolean },
   policy = policyOf(cfg, row, o)): ReadyFacts & { policy: StagingPolicy } {
-  const auth = authorityOf(cfg, row.armed_by_agent_id, o.links, row.issue_id, o.prAuthorId);
+  const auth = authorityOf(cfg, row.armed_by_agent_id, o.links, row.issue_id, o.prAuthorId ?? null);
   const light = policy.state !== 'legacy';
   const completionProblems = light && !o.snap.policies.some((p) => p.blocking && /build/i.test(p.name) && p.status === 'approved')
     ? [...o.problems, 'no blocking Build policy is approved on the target branch']
@@ -162,6 +164,7 @@ function readyOf(cfg: Config, row: RequestRow, o: Observed, nowMs: number, cap: 
     evidenceUnavailable: policy.state === 'incomplete' || policy.state === 'unavailable',
     evidenceHeadMoved: o.evidence?.state === 'unavailable' && o.evidence.reason === 'head_changed', policy,
     threads: o.threads, labels: o.labels, issue: o.issue, authorized: auth.authorized, linked: auth.linked, policiesReadable: o.policiesReadable,
+    authorUnverified: !light && auth.linked && (o.prAuthorId === undefined || (!o.prAuthorId && !o.links.some((link) => link.authorAgentId))),
     dailyUsed: cap.used, dailyMax: cap.max, capCheck: cap.check,
   };
 }
@@ -316,10 +319,15 @@ async function decideAt(svc: Service, host: Host, companyId: string, row: Reques
   const refuse = (code: string, terminal: boolean, reason: string): { refusal: Refusal; evaluation: null } => ({ refusal: { code, terminal, release: true, reasons: [reason] }, evaluation: null });
   // 1. The authority facts, read first: the link to the bound issue, then the bound issue.
   const links = await svc.store.linksForObject(companyId, 'pull_request', o.snap.org, o.snap.projectId, o.snap.repoId, String(row.pr_id));
-  const prAuthorId = (await svc.store.prAuthor(companyId, o.snap.org, o.snap.projectId, o.snap.repoId, String(row.pr_id)))?.agentId ?? null;
+  const authorRead = await svc.store.prAuthor(companyId, o.snap.org, o.snap.projectId, o.snap.repoId, String(row.pr_id)).then(
+    (author) => ({ id: author?.agentId ?? null }),
+    (error: unknown) => ({ error }),
+  );
   const issueRef = row.issue_id ? await host.issues.get(companyId, row.issue_id).catch(() => null) : null;
   // 2. Then the configuration, the stored claim, the scope, the clock and the reservation. A release, a role change or a pause made during step 1 is seen here.
   const after = await svc.cfg(companyId);
+  if ('error' in authorRead && stagingLightGateOf(after).enabled) throw authorRead.error;
+  const prAuthorId = 'id' in authorRead ? authorRead.id : undefined;
   if (!routeOn(after, svc.targetControl)) return refuse('disabled', true, 'scoped auto-complete is switched off, or its target basis is withdrawn');
   if (after.reconcile.paused) return refuse('paused', false, 'the company reconcile is paused');
   if (!fixedProject(after)) return refuse('out_of_scope', true, `the ${AUTOCOMPLETE_FIXED.project} project is no longer configured`);

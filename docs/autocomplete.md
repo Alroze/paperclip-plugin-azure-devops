@@ -62,6 +62,8 @@ A saved `targetRetargetingOffVerified` key is refused by the strict parser: an a
 
 With the staging light gate off, legacy readiness and the final pre-send check use the governed approval path’s PR-author exclusion for required verdicts. A PR author’s approval cannot satisfy a required role, and their rejection cannot block an otherwise qualifying independent verdict. Independent verdicts still follow the existing rules.
 
+If the PR author cannot be verified because the author is missing or the lookup is unavailable, legacy readiness and the final pre-send check refuse with `author_unverified`. The request stays armed; a pre-send refusal sends no completion PATCH and is recorded as `not_sent:author_unverified`.
+
 A not-ready result keeps the request armed and records the evaluation. It is retried on each observation. These codes retire a request: `head_changed`, `expired`, `disabled`, `out_of_scope`, `not_active`, `authority_revoked`, `unlinked`. The others (`not_ready`, `verdict_missing`, `evidence_unavailable`, `threads_active`, `threads_unreadable`, `policies_unreadable`, `hold`, `hold_unreadable`, `daily_cap`, `paused`, `day_rolled`, `guard_unreadable`) keep it armed.
 
 ## Arm, hold and read
@@ -135,6 +137,7 @@ An `uncertain` request, and a dispatched `applying` request, is held until a rea
 | `already_armed` | arm | An open request exists. | Cancel it, or wait for its result. |
 | `not_ready` | settle, send guard | A blocking policy, a reviewer vote or the review status holds. | Wait. The request stays armed. |
 | `verdict_missing` | settle, send guard | No security verdict on H0 from another agent. | Post the verdict on this head. |
+| `author_unverified` | legacy settle, send guard | The PR author is missing or the author lookup is unavailable. Nothing was sent. | Restore author information or lookup access; the request stays armed. |
 | `threads_active`, `threads_unreadable` | settle, send guard | Discussion is open, in an unresolved status, or cannot be read (a missing comment list included). | Resolve the threads. |
 | `policies_unreadable` | settle, send guard | The policy evaluations are missing or malformed. | Wait for Azure DevOps to answer cleanly. |
 | `hold`, `hold_unreadable` | settle, send guard | The hold label, or the bound issue is on hold; or labels cannot be read. | Remove the hold. |
