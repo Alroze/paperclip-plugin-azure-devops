@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Unconfirmed pull request comments and reviews now provide consistent no-retry and escalation guidance, with a correlation reference, on the initial failure and on a blocked replay.
 - Pull-request and build lookups now match project IDs case-insensitively. New link and PR-author rows use a canonical project-ID spelling; existing mixed-case links remain intact and visible, while case-only duplicate display links are shown once. Migration `010_pr_author.sql` adds the separate pull-request author ledger; the ALR-688 case-matching changes do not rewrite existing link data.
 - The pull request's author is now recorded the moment the pull request is created, before the sync that follows, and under the repository and project ids Azure DevOps reports rather than the configured ones. A failure in the sync (or in the link step) no longer loses the record, so a retry cannot turn the author into an unknown author who may self-approve; and a configured project id in upper case no longer breaks the reader's exact-match lookup.
 - `ado_pr_review_post` now surfaces when the posting reviewer is not registered in any `approval.verdictFunctions` list: `data.verdictRegistered` is `false`, and for votes of 5 or higher a short sentence is appended to the content noting that no ledger row was written and the vote will not count in the approval gate. Gate semantics are unchanged; no ledger rows are written for unregistered agents. Live `verdictFunctions` alignment (registering the actual QA/security posting agents) is a separate config change.

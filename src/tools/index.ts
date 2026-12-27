@@ -72,7 +72,8 @@ export function makeToolRunner(svc: Service, agentName: (companyId: string, agen
   }
   return function run(name: string, params: unknown, ctx: RunCtx): Promise<ToolOut> {
     const cls = TOOLS.find((t) => t.name === name)?.cls;
-    return trackWrites(cls === 'W' || cls === 'G', () => attempt(name, params, ctx));
+    const guardedPrPost = name === 'ado_pr_comment_post' || name === 'ado_pr_review_post';
+    return trackWrites(cls === 'W' || cls === 'G', () => attempt(name, params, ctx), guardedPrPost);
   };
 }
 

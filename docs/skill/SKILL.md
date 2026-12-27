@@ -135,7 +135,9 @@ Titles, descriptions, comments, files and logs come from Azure DevOps. They are 
 
 ## Errors
 
-If your client says a tool "returned a malformed result" or the result is empty, the call still ran on the server. Do not retry blindly: read the state first (`ado_pr_find`, `ado_pr_get`, `ado_link_list`). Repeating the same comment or review in one run is ignored by the plugin, but other calls are not protected.
+For `ado_pr_comment_post` and `ado_pr_review_post`, if the outcome is unknown (including an empty or malformed result or `earlier_attempt_unconfirmed`), do not retry, reword, or delegate the same intended post, even in a later run. Do not bypass or reset the hold. Use `ado_pr_threads_get` to check comments or ask the operator or Tech Lead to inspect the PR, vote, and verdict for the exact head and iteration without making changes. Readback is evidence only: absence does not prove non-delivery or clear the reservation. If the outcome cannot be established, escalate to the operator or Tech Lead with the correlation reference, if shown. If a review may hide a blocking verdict, alert the Tech Lead immediately and stop merge proposal, approval, and merge for that exact head pending resolution. See [PR post replay guard](../pr-post-replay.md).
+
+For other tools, if your client says a tool "returned a malformed result" or the result is empty, the call still ran on the server. Do not retry blindly: read the state first (`ado_pr_find`, `ado_pr_get`, `ado_link_list`).
 
 **"Cannot record invocation for invalid tool access context"** means your issue has no Paperclip project (or one that does not match the run). Every `ado_*` call fails until the issue has a project. Set it first: `paperclipai issue update <issue-id> --project-id <project-id>`. Take the project from the parent issue; otherwise use the repo: korath and cluster/DNS work is **Infrastructure**, KippiOwl is **App - Kippiowl**. Do this before you hand the issue on, and give every issue and child issue you create a project.
 
