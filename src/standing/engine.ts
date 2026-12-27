@@ -346,9 +346,8 @@ export async function proposeStanding(svc: Service, host: Host, run: RunCtx, raw
 
 /**
  * Apply time (worker settle, through the gate with actionId). The live facts are read first, then the action is claimed. After the claim this call observes the
- * configuration, reads the bound issue, and writes the queue_started evidence in one statement that checks the authority at that moment: the newest revision,
- * its window, its configuration generation, and the UTC day of the slot, on the host clock and the database clock (ALRAA-3117 iterations 3 and 4). Only then is the queue
- * call made, at the pinned pipeline version; the client checks the authority once more just before the request leaves, and a refusal there is a definite refusal.
+ * configuration and reads the bound issue. After preparing credentials, the client runs the guard: it writes queue_started evidence while authority holds,
+ * rechecks that authority in a fresh snapshot, then sends at the pinned pipeline version. Evidence that the guard ran is not proof of a send.
  * A refusal before the claim acts only on a row still approved. A refusal after the claim, and every terminal result, is written by the one call that won the
  * claim, so a call that lost the claim changes nothing and releases nothing. A definite refusal by Azure DevOps releases the lease; an uncertain queue call keeps
  * it. The outcome of the queue call itself is Azure DevOps's: a request already sent is never recalled.
@@ -434,47 +433,46 @@ async function applyStanding(svc: Service, host: Host, run: RunCtx, id: string, 
   const again = cheapChecks(fresh, request, host.now(), { enabled: cfgNow.platformAdmin.deployApproval.standingApproval.enabled, hash: hashNow, generation: genNow });
   if (!again.ok) return refuseApply(again.code, a.revision, rev.scope, true);
   if (fresh?.revision !== a.revision) return refuseApply('revision_changed', a.revision, rev.scope, true);
-  // The dispatch boundary (iteration 4): the queue_started evidence is written only if the authority holds when the statement runs, judged on the database clock as
-  // well as the host clock. The queue call then checks the same authority again after its credential is prepared, just before the request leaves.
-  const dispatch: DispatchRow = { companyId, policyId: a.policyId, revision: a.revision, configHash: a.configHash, configGeneration: a.configGeneration, day: a.day,
-    initiatorAgentId: row.agent_id, issueId: row.issue_id, actionId: id, pipelineId: a.pipelineId, buildId: a.buildId, scope: rev.scope, expiresAt: rev.scope.expiresAt, nowIso: now(host) };
-  let dispatched: boolean;
-  try {
-    dispatched = await store.recordDispatch(dispatch);
-  } catch {
-    return refuseApply('evidence_write_failed', a.revision, rev.scope, true);
-  }
-  if (!dispatched) {
-    // Nothing was written, so nothing was queued. The reason is read again for the refusal record.
-    const cur = await store.latest(companyId, a.policyId);
-    const why = cheapChecks(cur, request, host.now(), { enabled: cfgNow.platformAdmin.deployApproval.standingApproval.enabled, hash: hashNow, generation: genNow });
-    const code = !why.ok ? why.code : dayOf(host.now()) !== a.day ? 'approval_day_ended' : 'authority_changed';
-    return refuseApply(code, a.revision, rev.scope, true);
-  }
   const common = { companyId, policyId: a.policyId, revision: a.revision, configHash: a.configHash, initiatorAgentId: row.agent_id, issueId: row.issue_id, actionId: id, pipelineId: a.pipelineId, buildId: a.buildId, scope: rev.scope, expiresAt: rev.scope.expiresAt };
   // Runs in the client after the credential is prepared and before the request leaves. A throw here means nothing was sent. A database error counts as refused.
   const sendGuard = async (): Promise<void> => {
+    const started = performance.now();
     const askedMs = host.now();
+    const dispatch: DispatchRow = { ...common, configGeneration: a.configGeneration, day: a.day, nowIso: new Date(askedMs).toISOString() };
+    let dispatched: boolean;
+    try { dispatched = await store.recordDispatch(dispatch); } catch { throw new SendRefused('evidence_write_failed'); }
+    if (!dispatched) {
+      const cur = await store.latest(companyId, a.policyId).catch(() => { throw new SendRefused('authority_unreadable'); });
+      const refusedMs = host.now();
+      const why = cheapChecks(cur, request, refusedMs, { enabled: cfgNow.platformAdmin.deployApproval.standingApproval.enabled, hash: hashNow, generation: genNow });
+      throw new SendRefused(!why.ok ? why.code : dayOf(refusedMs) !== a.day ? 'approval_day_ended' : 'authority_changed');
+    }
     let holds: boolean;
-    try { holds = await store.authorityHolds(dispatch, new Date(askedMs).toISOString()); } catch { throw new SendRefused('authority_unreadable'); }
-    // Judged after the read has returned, so a late answer is checked against the time at which the request would leave (ALRAA-3117 iteration 5).
+    try { holds = await store.authorityHolds(dispatch, now(host)); } catch { throw new SendRefused('authority_unreadable'); }
     const backMs = host.now();
     if (!holds) throw new SendRefused('authority_changed');
     const horizonMs = backMs + AUTHORITY_CLOCK_MARGIN_MS;
     if (horizonMs >= Date.parse(dispatch.expiresAt) || dayOf(horizonMs) !== dispatch.day || dayOf(backMs) !== dispatch.day) throw new SendRefused('authority_changed');
-    if (backMs - askedMs > AUTHORITY_RESULT_MAX_MS) throw new SendRefused('authority_stale');
+    if (performance.now() - started > AUTHORITY_RESULT_MAX_MS || backMs - askedMs > AUTHORITY_RESULT_MAX_MS) throw new SendRefused('authority_stale');
   };
   let queued: { id: number; state?: string; _links?: { web?: { href?: string } } };
   try {
     queued = await svc.api(companyId, cfgNow, 'author').queueRun(a.projectId, a.pipelineId, a.branch, a.parameters ?? undefined, a.commit, a.definitionRevision, sendGuard);
   } catch (e) {
     if (e instanceof SendRefused) {
-      // The request never left: the refusal is definite. The action is failed and the lease released by the call that moved it.
-      const moved = await host.db.execute(`UPDATE ${NS}.action SET status='failed', result=$3::jsonb WHERE company_id=$1 AND id=$2 AND status='applying'`, [companyId, id, JSON.stringify({ error: e.code })]);
-      if (moved.rowCount === 1) await store.releaseLease(companyId, a.pipelineId, id);
-      await store.recordMatch({ ...common, adoRunId: null, outcome: 'refused', refusalCode: e.code, at: now(host) });
+      let failed = false;
+      let released = false;
+      try {
+        const moved = await host.db.execute(`UPDATE ${NS}.action SET status='failed', result=$3::jsonb WHERE company_id=$1 AND id=$2 AND status='applying'`, [companyId, id, JSON.stringify({ error: e.code })]);
+        failed = moved.rowCount === 1;
+        await store.recordMatch({ ...common, adoRunId: null, outcome: 'refused', refusalCode: e.code, at: now(host) });
+        if (failed) { await store.releaseLease(companyId, a.pipelineId, id); released = true; }
+      } catch {
+        host.log.error('standing send refused but cleanup was not confirmed', { actionId: id, code: e.code });
+      }
       await audit(svc, host, run, 'ado_pipeline_run_create', a, `standing:refused:${e.code}`, row.issue_id, { ...data, stage: 'send' });
-      return { content: `The standing run was not sent to Azure DevOps (${e.code}). Nothing was queued, and the pipeline lease is released. Propose it again through the normal route if it is still needed.`, error: e.code, data: { ...data, status: 'failed' } };
+      const lease = released ? 'The pipeline lease is released. Propose it again through the normal route if it is still needed.' : 'The pipeline lease was not confirmed released; check the standing records before trying again.';
+      return { content: `The standing run was not sent to Azure DevOps (${e.code}). ${lease}`, error: e.code, data: { ...data, ...(failed ? { status: 'failed' } : {}) } };
     }
     const code = e instanceof AdoError ? e.code : 'error';
     // A 4xx (not 408) or 429 is a definite answer: Azure DevOps did not accept the run. Anything else may have queued it.
@@ -499,7 +497,7 @@ async function applyStanding(svc: Service, host: Host, run: RunCtx, id: string, 
   const runId = Number(queued.id);
   const adoRunId = Number.isFinite(runId) ? runId : null;
   try {
-    // The effect is recorded before the action is closed. A failed write here leaves the action applying and the queue_started row as the evidence.
+    // The effect is recorded before the action is closed. A failed write here leaves the action applying; queue_started alone proves only that the guard ran.
     await store.recordMatch({ ...common, adoRunId, outcome: 'applied', refusalCode: null, at: now(host) });
     const done = await host.db.execute(`UPDATE ${NS}.action SET status='applied', applied_at=$3::timestamptz, result=$4::jsonb WHERE company_id=$1 AND id=$2 AND status='applying'`, [companyId, id, now(host), JSON.stringify({ runId: adoRunId, state: queued.state ?? null })]);
     if (done.rowCount !== 1) throw new Error('the action was not in applying state');
