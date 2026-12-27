@@ -36,6 +36,8 @@ export interface ReadyFacts {
   issue: { status: string; assigneeAgentId: string | null } | null;
   /** The arming agent is still an operator, or a proposer that authored this pull request. */
   authorized: boolean;
+  /** The PR author could not be verified (missing author or unavailable lookup) in legacy mode. */
+  authorUnverified?: boolean;
   /** The pull request is still linked to the bound issue in the ledger. */
   linked: boolean;
   /** The policy evaluations were read and every entry was well formed. */
@@ -54,6 +56,7 @@ export function readiness(f: ReadyFacts): Readiness {
   if (f.nowMs >= f.expiresAtMs) hits.push({ code: 'expired', reason: 'the armed request has expired' });
   if (lc(f.headNow) !== lc(f.armedHead)) hits.push({ code: 'head_changed', reason: `the head moved from ${f.armedHead.slice(0, 7)} to ${f.headNow.slice(0, 7)}` });
   else if (f.evidenceHeadMoved) hits.push({ code: 'head_changed', reason: 'the Azure DevOps head moved while reading the changed files' });
+  if (f.authorUnverified) hits.push({ code: 'author_unverified', reason: 'the PR author could not be verified (missing author or unavailable lookup)' });
   for (const p of f.completionProblems) hits.push({ code: 'not_ready', reason: p });
   const onHead = f.verdicts.filter((v) => v.agentId.toLowerCase() !== lc(f.armedBy));
   for (const fn of f.requiredFunctions) {

@@ -128,8 +128,9 @@ for (const phase of ['readiness', 'send guard'] as const) {
     { label: 'author approval alone does not count', recorded: true, votes: [[AUTHOR, 10]], refusal: 'verdict_missing' },
     { label: 'author rejection does not block independent approval', recorded: false, votes: [[SECURITY, 10], [AUTHOR, -5]] },
     { label: 'independent rejection still blocks approval', recorded: true, votes: [[SECURITY, 10], [REVIEWER, -5]], refusal: 'verdict_missing' },
-    { label: 'author verification: missing author refuses', recorded: true, votes: [[SECURITY, 10]], authorFault: 'missing', refusal: 'author_unverified' },
+    { label: 'author verification: missing author refuses', recorded: true, votes: phase === 'readiness' ? [] : [[SECURITY, 10]], authorFault: 'missing', refusal: 'author_unverified' },
     { label: 'author verification: unavailable author lookup refuses', recorded: true, votes: [[SECURITY, 10]], authorFault: 'unavailable', refusal: 'author_unverified' },
+    { label: 'author verification: unavailable author lookup refuses even with a linked author', recorded: false, votes: [[SECURITY, 10]], authorFault: 'unavailable', refusal: 'author_unverified' },
     { label: 'author verification: verified author with independent exact-head approval qualifies', recorded: true, votes: [[SECURITY, 10]] },
   ] satisfies Array<{ label: string; recorded: boolean; votes: Array<[string, number]>; refusal?: string; authorFault?: 'missing' | 'unavailable' }>) {
     test(`legacy ${phase}: ${label}`, async (t) => {
