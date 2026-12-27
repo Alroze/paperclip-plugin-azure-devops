@@ -28,7 +28,6 @@ import { scopeOf } from './scope.ts';
 import { independentVerdicts, observeChangedFiles, stagingPolicyDetails } from '../gate/staging-observation.ts';
 import { requiredFunctions, type ChangedFilesEvidence, type StagingPolicy } from '../gate/staging-policy.ts';
 import { AutoCompleteStore, type RequestRow } from './store.ts';
-import type { LinkRow } from '../store.ts';
 import type { TargetControl } from './target-control.ts';
 
 type A = Record<string, unknown>;
@@ -99,14 +98,15 @@ function blockingThreads(list: ThreadFact[]): number {
 }
 
 /** Everything the rules read, from live state, read only: no provider write and no automatic heal. Read failures become null or false (fail closed). */
-interface Observed { snap: PrSnap; evidence?: ChangedFilesEvidence; links: LinkRow[]; prAuthorId: string | null | undefined; problems: string[]; verdicts: VerdictFact[]; threads: number | null; labels: string[] | null; policiesReadable: boolean; issue: { status: string; assigneeAgentId: string | null } | null }
+interface Observed { snap: PrSnap; evidence?: ChangedFilesEvidence; exactLinkAuthors: Array<string | null>; prAuthorId: string | null | undefined; authors: string[] | null; problems: string[]; verdicts: VerdictFact[]; threads: number | null; labels: string[] | null; policiesReadable: boolean; issue: { status: string; assigneeAgentId: string | null } | null }
 async function observe(svc: Service, host: Host, companyId: string, cfg: Config, project: ProjectConfig, row: RequestRow): Promise<Observed | null> {
   const snap = await svc.snapshotReadOnly(companyId, cfg, project, REPO, row.pr_id).catch((e: unknown) => {
     if ((e as { code?: string })?.code === 'repo_not_in_scope') return null;
     throw e;
   });
   if (!snap) return null;
-  const links = await svc.store.linksForObject(companyId, 'pull_request', snap.org, snap.projectId, snap.repoId, String(row.pr_id));
+  const exactLinkAuthors = await svc.store.exactPrLinkAuthors(companyId, snap.org, snap.projectId, snap.repoId, String(row.pr_id), row.issue_id);
+  const authors = await svc.store.authorsForObject(companyId, snap.org, snap.projectId, snap.repoId, String(row.pr_id)).catch(() => null);
   const prAuthorId = await svc.store.prAuthor(companyId, snap.org, snap.projectId, snap.repoId, String(row.pr_id)).then(
     (author) => author?.agentId ?? null,
     (error: unknown) => { if (stagingLightGateOf(cfg).enabled) throw error; return undefined; },
@@ -124,26 +124,15 @@ async function observe(svc: Service, host: Host, companyId: string, cfg: Config,
   const evidence = stagingLightGateOf(cfg).enabled && !scopeOf(cfg, snap, row.repo_id)
     ? await observeChangedFiles(svc, companyId, cfg, snap)
     : undefined;
-  return { snap, evidence, links, prAuthorId, problems, verdicts, threads, labels, policiesReadable: evals !== null, issue };
-}
-
-/**
- * The one link that binds this pull request to the bound issue: an exact link to that issue. A title-inferred link (confidence likely) is never a binding,
- * and neither is a link to any other issue, so an author identity on one link cannot be combined with an issue bound by another.
- */
-function bindingOf(links: LinkRow[], issueId: string | null): LinkRow | null {
-  if (!issueId) return null;
-  return links.find((l) => l.kind === 'pull_request' && lc(l.issueId) === lc(issueId) && l.confidence === 'exact') ?? null;
+  return { snap, evidence, exactLinkAuthors, prAuthorId, authors, problems, verdicts, threads, labels, policiesReadable: evals !== null, issue };
 }
 
 /** Who may still have this completion sent: an operator, or the proposer that is the recorded author (the binding link, or pr_author). */
-function authorityOf(cfg: Config, caller: string, links: LinkRow[], issueId: string | null, prAuthorId: string | null): { authorized: boolean; linked: boolean } {
+function authorityOf(cfg: Config, caller: string, exactLinkAuthors: Array<string | null>, prAuthorId: string | null): { authorized: boolean; linked: boolean } {
   const operator = has(cfg.roles.operatorAgentIds, caller);
   const proposer = has(autoCompleteOf(cfg).proposerAgentIds, caller);
-  const binding = bindingOf(links, issueId);
-  // The recorded author is the binding link's author or the author recorded for the pull request (pr_author), whichever the caller matches.
-  const author = (!!binding?.authorAgentId && lc(binding.authorAgentId) === lc(caller)) || (!!prAuthorId && lc(prAuthorId) === lc(caller));
-  return { authorized: operator || (proposer && author), linked: !!binding };
+  const author = has([caller], prAuthorId) || exactLinkAuthors.some((id) => has([caller], id));
+  return { authorized: operator || (proposer && author), linked: exactLinkAuthors.length > 0 };
 }
 
 function policyOf(cfg: Config, row: RequestRow, o: Observed): StagingPolicy {
@@ -152,19 +141,19 @@ function policyOf(cfg: Config, row: RequestRow, o: Observed): StagingPolicy {
 
 function readyOf(cfg: Config, row: RequestRow, o: Observed, nowMs: number, cap: { used: number; max: number; check: boolean },
   policy = policyOf(cfg, row, o)): ReadyFacts & { policy: StagingPolicy } {
-  const auth = authorityOf(cfg, row.armed_by_agent_id, o.links, row.issue_id, o.prAuthorId ?? null);
+  const auth = authorityOf(cfg, row.armed_by_agent_id, o.exactLinkAuthors, o.prAuthorId ?? null);
   const light = policy.state !== 'legacy';
   const completionProblems = light && !o.snap.policies.some((p) => p.blocking && /build/i.test(p.name) && p.status === 'approved')
     ? [...o.problems, 'no blocking Build policy is approved on the target branch']
     : o.problems;
   return {
     nowMs, expiresAtMs: ms(row.expires_at), armedHead: row.head_commit.toLowerCase(), headNow: o.snap.lastMergeSourceCommit,
-    completionProblems, verdicts: independentVerdicts(o.verdicts, o.links, row.armed_by_agent_id, o.prAuthorId),
+    completionProblems, verdicts: o.authors === null ? [] : independentVerdicts(o.verdicts, [], row.armed_by_agent_id, o.prAuthorId, o.authors),
     approval: cfg.approval, requiredFunctions: policy.required, armedBy: row.armed_by_agent_id,
     evidenceUnavailable: policy.state === 'incomplete' || policy.state === 'unavailable',
     evidenceHeadMoved: o.evidence?.state === 'unavailable' && o.evidence.reason === 'head_changed', policy,
     threads: o.threads, labels: o.labels, issue: o.issue, authorized: auth.authorized, linked: auth.linked, policiesReadable: o.policiesReadable,
-    authorUnverified: !light && auth.linked && (o.prAuthorId === undefined || (!o.prAuthorId && !o.links.some((link) => link.authorAgentId))),
+    authorUnverified: o.authors === null || (!light && auth.linked && (o.prAuthorId === undefined || (!o.prAuthorId && o.authors.length === 0))),
     dailyUsed: cap.used, dailyMax: cap.max, capCheck: cap.check,
   };
 }
@@ -212,20 +201,18 @@ export async function armAutoComplete(svc: Service, host: Host, run: RunCtx, a: 
     throw e;
   });
   if (!snap) return refuse('out_of_scope', issue.id, `Repository ${REPO} is outside the configured scope.`);
-  const links = await svc.store.linksForObject(run.companyId, 'pull_request', snap.org, snap.projectId, snap.repoId, String(prId));
   // The repository is pinned by its id as well as its name: exactly one KippiOwl in the project, and the pull request must be in it.
   const repos = await svc.read(run.companyId, cfg, (api) => api.listRepos(project.name));
   const named = repos.filter((r) => lc(r.name) === lc(REPO));
   if (named.length !== 1) return refuse('out_of_scope', issue.id, `Repository ${REPO} is not unique in the project.`);
   const scope = scopeRefusal({ org: cfg.organization.name, projectName: snap.projectName, repoName: snap.repoName, repoId: snap.repoId, pinnedRepoId: named[0]!.id, targetRef: snap.targetRef, sourceRef: snap.sourceRef, forked: !!snap.forked });
   if (scope) return refuse(scope, issue.id, 'The pull request is outside the auto-complete scope.');
-  // The author is the author of the exact link to this issue or the recorded PR author; a title match is not a link, so it cannot establish authorship.
-  const binding = bindingOf(links, issue.id);
+  const exactLinkAuthors = await svc.store.exactPrLinkAuthors(run.companyId, snap.org, snap.projectId, snap.repoId, String(prId), issue.id);
   // The recorded author is read directly (a read error throws, so the arm is refused) and counts whether or not the exact link carries an author.
   const prAuthor = await svc.store.prAuthor(run.companyId, snap.org, snap.projectId, snap.repoId, String(prId));
-  const isAuthor = (id: string | null | undefined): boolean => !!id && lc(id) === lc(caller);
-  if (!isOperator && !isAuthor(binding?.authorAgentId) && !isAuthor(prAuthor?.agentId)) return refuse('role_denied', issue.id, 'Only the recorded author agent of this pull request, or an operator, may arm it.');
-  if (!binding) return refuse('no_bound_issue', issue.id, 'Link this pull request to the issue you work on (ado_link_create). A title match is not a link.');
+  const auth = authorityOf(cfg, caller, exactLinkAuthors, prAuthor?.agentId ?? null);
+  if (!auth.authorized) return refuse('role_denied', issue.id, 'Only the recorded author agent of this pull request, or an operator, may arm it.');
+  if (!auth.linked) return refuse('no_bound_issue', issue.id, 'Link this pull request to the issue you work on (ado_link_create). A title match is not a link.');
   if (snap.status !== 'active') return refuse('not_active', issue.id, `The pull request is ${snap.status}, so there is nothing to complete.`);
   const head = snap.lastMergeSourceCommit.toLowerCase();
   if (!/^[0-9a-f]{40}$/.test(head)) return refuse('head_unknown', issue.id, 'The pull request head could not be read.');
@@ -310,24 +297,17 @@ export async function settleAutoComplete(svc: Service, host: Host, companyId: st
 
 /**
  * A send-guard decision over the mutable facts, read after the provider and issue observation `o`. Read-only: it writes nothing, and the applying audit records
- * the evaluation it returns. The order is fixed: the link to the bound issue and the bound issue first, then the configuration, the stored claim (the same
- * claim, not dispatched), the scope, the clock, the daily reservation and the light-gate verdicts. Changes during earlier reads are visible to later reads.
+ * the evaluation it returns. The order is fixed: the bound issue first, then the configuration, the stored claim (the same claim, not dispatched), the scope,
+ * the clock, the daily reservation, and last the scoped links, authorship and verdicts (one statement, one snapshot). Changes during earlier reads are visible to later reads.
  * Returns the refusal or the evaluation that authorizes the call.
  */
 async function decideAt(svc: Service, host: Host, companyId: string, row: RequestRow, day: string, claimedAt: string, store: AutoCompleteStore,
   o: Observed): Promise<{ refusal: Refusal | null; evaluation: Record<string, unknown> | null }> {
   const refuse = (code: string, terminal: boolean, reason: string): { refusal: Refusal; evaluation: null } => ({ refusal: { code, terminal, release: true, reasons: [reason] }, evaluation: null });
-  // 1. The authority facts, read first: the link to the bound issue, then the bound issue.
-  const links = await svc.store.linksForObject(companyId, 'pull_request', o.snap.org, o.snap.projectId, o.snap.repoId, String(row.pr_id));
-  const authorRead = await svc.store.prAuthor(companyId, o.snap.org, o.snap.projectId, o.snap.repoId, String(row.pr_id)).then(
-    (author) => ({ id: author?.agentId ?? null }),
-    (error: unknown) => ({ error }),
-  );
+  // 1. The bound issue. Its link, scoped authorship and verdicts are read in step 3, in one statement.
   const issueRef = row.issue_id ? await host.issues.get(companyId, row.issue_id).catch(() => null) : null;
   // 2. Then the configuration, the stored claim, the scope, the clock and the reservation. A release, a role change or a pause made during step 1 is seen here.
   const after = await svc.cfg(companyId);
-  if ('error' in authorRead && stagingLightGateOf(after).enabled) throw authorRead.error;
-  const prAuthorId = 'id' in authorRead ? authorRead.id : undefined;
   if (!routeOn(after, svc.targetControl)) return refuse('disabled', true, 'scoped auto-complete is switched off, or its target basis is withdrawn');
   if (after.reconcile.paused) return refuse('paused', false, 'the company reconcile is paused');
   if (!fixedProject(after)) return refuse('out_of_scope', true, `the ${AUTOCOMPLETE_FIXED.project} project is no longer configured`);
@@ -346,10 +326,16 @@ async function decideAt(svc: Service, host: Host, companyId: string, row: Reques
   if (used < 1) return refuse('reservation_lost', true, 'the daily slot of this claim is no longer counted');
   const cap = { used, max: autoCompleteOf(after).maxCompletionsPerDay };
   const policy = policyOf(after, cur, o);
-  // A same-head veto can arrive while changed files are being read or the applying audit is being written.
-  const verdicts = policy.state === 'legacy' ? o.verdicts
-    : latestVerdicts(await svc.store.verdictsFor(companyId, o.snap.projectId, o.snap.repoId, cur.pr_id, cur.head_commit));
-  const final: Observed = { ...o, verdicts, links, prAuthorId, issue: issueRef ? { status: issueRef.status, assigneeAgentId: issueRef.assigneeAgentId } : null };
+  // Scoped authorship and the verdicts on the armed head come from ONE statement (one snapshot), so the reviewer-independence decision compares them as they were at
+  // the same instant. The read is here, after the claim and the clock, so a new author or a same-head veto that arrives while changed files are read or the
+  // applying audit is written is seen.
+  const authority = await svc.store.authorityAndVerdicts(companyId, o.snap.org, o.snap.projectId, o.snap.repoId, cur.pr_id, cur.head_commit, cur.issue_id).catch((error: unknown) => {
+    if (stagingLightGateOf(after).enabled) throw error;
+    return null;
+  });
+  if (!authority) return refuse('author_unverified', false, 'the PR author could not be verified (scoped authority lookup unavailable)');
+  const verdicts = policy.state === 'legacy' ? o.verdicts : latestVerdicts(authority.verdicts);
+  const final: Observed = { ...o, ...authority, authors: o.authors === null ? null : authority.authors, verdicts, issue: issueRef ? { status: issueRef.status, assigneeAgentId: issueRef.assigneeAgentId } : null };
   const facts = readyOf(after, cur, final, nowMs, { ...cap, check: false }, policy);
   const r = readiness(facts);
   const evaluation = evaluationOf(final, facts.policy, r, cap);
