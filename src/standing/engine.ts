@@ -434,7 +434,7 @@ async function applyStanding(svc: Service, host: Host, run: RunCtx, id: string, 
   if (!again.ok) return refuseApply(again.code, a.revision, rev.scope, true);
   if (fresh?.revision !== a.revision) return refuseApply('revision_changed', a.revision, rev.scope, true);
   const common = { companyId, policyId: a.policyId, revision: a.revision, configHash: a.configHash, initiatorAgentId: row.agent_id, issueId: row.issue_id, actionId: id, pipelineId: a.pipelineId, buildId: a.buildId, scope: rev.scope, expiresAt: rev.scope.expiresAt };
-  // Runs in the client after the credential is prepared and before the request leaves. A throw here means nothing was sent. A database error counts as refused.
+  // After credential preparation: commit conditional evidence, read fresh authority without locks, then check time before transport. A refusal here sends nothing.
   const sendGuard = async (): Promise<void> => {
     const started = performance.now();
     const askedMs = host.now();
@@ -461,18 +461,16 @@ async function applyStanding(svc: Service, host: Host, run: RunCtx, id: string, 
   } catch (e) {
     if (e instanceof SendRefused) {
       let failed = false;
-      let released = false;
       try {
         const moved = await host.db.execute(`UPDATE ${NS}.action SET status='failed', result=$3::jsonb WHERE company_id=$1 AND id=$2 AND status='applying'`, [companyId, id, JSON.stringify({ error: e.code })]);
-        failed = moved.rowCount === 1;
-        await store.recordMatch({ ...common, adoRunId: null, outcome: 'refused', refusalCode: e.code, at: now(host) });
-        if (failed) { await store.releaseLease(companyId, a.pipelineId, id); released = true; }
-      } catch {
-        host.log.error('standing send refused but cleanup was not confirmed', { actionId: id, code: e.code });
-      }
+        failed = moved?.rowCount === 1;
+      } catch {}
+      const recorded = await store.recordMatch({ ...common, adoRunId: null, outcome: 'refused', refusalCode: e.code, at: now(host) }).catch(() => undefined);
+      const released = failed && recorded === 1 && await store.releaseLease(companyId, a.pipelineId, id).then(() => true, () => false);
+      if (!released) host.log.error('standing send refused but cleanup was not confirmed', { actionId: id, code: e.code });
       await audit(svc, host, run, 'ado_pipeline_run_create', a, `standing:refused:${e.code}`, row.issue_id, { ...data, stage: 'send' });
       const lease = released ? 'The pipeline lease is released. Propose it again through the normal route if it is still needed.' : 'The pipeline lease was not confirmed released; check the standing records before trying again.';
-      return { content: `The standing run was not sent to Azure DevOps (${e.code}). ${lease}`, error: e.code, data: { ...data, ...(failed ? { status: 'failed' } : {}) } };
+      return { content: `The standing run was not sent to Azure DevOps (${e.code}). ${lease}`, error: e.code, data: { ...data, ...(failed ? { status: 'failed' } : {}), ...(!released ? { sendRefusalCleanupUnconfirmed: true } : {}) } };
     }
     const code = e instanceof AdoError ? e.code : 'error';
     // A 4xx (not 408) or 429 is a definite answer: Azure DevOps did not accept the run. Anything else may have queued it.

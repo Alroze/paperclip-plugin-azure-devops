@@ -88,15 +88,17 @@ export class StandingStore {
     return r ? Number(r.generation) : null;
   }
 
-  async recordMatch(m: MatchRow): Promise<void> {
-    await this.db.execute(
+  async recordMatch(m: MatchRow): Promise<number | undefined> {
+    const result = await this.db.execute(
       `INSERT INTO ${NS}.standing_policy_match (id,company_id,policy_id,revision,config_hash,initiating_agent_id,issue_id,action_id,pipeline_id,ado_run_id,build_id,scope_snapshot,expires_at,outcome,refusal_code,at) VALUES (gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::timestamptz,$13,$14,$15::timestamptz)`,
       [m.companyId, m.policyId, m.revision, m.configHash, m.initiatorAgentId, m.issueId, m.actionId, m.pipelineId, m.adoRunId, m.buildId, m.scope ? JSON.stringify(m.scope) : null, m.expiresAt, m.outcome, m.refusalCode, m.at]);
+    return result?.rowCount;
   }
 
   /**
    * At the send guard, write queue_started evidence only while the authority holds. It records that the guard was reached, not that a request was sent.
    * The generation lock orders this write with revocation; it is released before the fresh read and the send.
+   * There is no local SQL timeout; an SDK reply timeout does not rule out a late evidence commit and never authorizes a send.
    */
   async recordDispatch(d: DispatchRow): Promise<boolean> {
     const auth = authorityOf({ company: '$1::uuid', policy: '$2::text', revision: '$3::integer', hash: '$4::text', now: '$12::timestamptz', generation: '$13::integer', day: '$14::text' }, true);
@@ -115,8 +117,8 @@ export class StandingStore {
    */
   async authorityHolds(d: DispatchRow, nowIso: string): Promise<boolean> {
     const auth = authorityOf({ company: '$1::uuid', policy: '$2::text', revision: '$3::integer', hash: '$4::text', now: '$5::timestamptz', generation: '$6::integer', day: '$7::text' }, false);
-    const rows = await this.db.query(`SELECT 1 AS ok WHERE ${auth}`, [d.companyId, d.policyId, d.revision, d.configHash, nowIso, d.configGeneration, d.day]);
-    return rows.length === 1;
+    const rows = await this.db.query<{ ok: unknown } | null>(`SELECT 1 AS ok WHERE ${auth}`, [d.companyId, d.policyId, d.revision, d.configHash, nowIso, d.configGeneration, d.day]);
+    return Array.isArray(rows) && rows.length === 1 && rows[0]?.ok === 1;
   }
 
   /** Whether an approval row exists for this action: the evidence that must be durable before the action can be dispatched. */
