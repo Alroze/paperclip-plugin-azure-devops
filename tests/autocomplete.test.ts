@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { AdoApi } from '../src/ado/api.ts';
-import type { PrSnapshot } from '../src/ado/model.ts';
+import type { AdoPullRequest, PrSnapshot } from '../src/ado/model.ts';
 import { settleAutoComplete } from '../src/autocomplete/engine.ts';
 import { AutoCompleteStore, type RequestRow } from '../src/autocomplete/store.ts';
 import { AUTOCOMPLETE_FIXED, autoCompleteOf, parseConfig, validateConfig, type Config } from '../src/config.ts';
@@ -124,11 +124,15 @@ const cfgWith = (ac: Record<string, unknown>, roles: Record<string, string[]> = 
 }));
 
 for (const phase of ['readiness', 'send guard'] as const) {
-  for (const { label, recorded, votes, ready } of [
-    { label: 'author approval alone does not count', recorded: true, votes: [[AUTHOR, 10]], ready: false },
-    { label: 'author rejection does not block independent approval', recorded: false, votes: [[SECURITY, 10], [AUTHOR, -5]], ready: true },
-    { label: 'independent rejection still blocks approval', recorded: true, votes: [[SECURITY, 10], [REVIEWER, -5]], ready: false },
-  ] satisfies Array<{ label: string; recorded: boolean; votes: Array<[string, number]>; ready: boolean }>) {
+  for (const { label, recorded, votes, refusal, authorFault, lateAuthor } of [
+    { label: 'author approval alone does not count', recorded: true, votes: [[AUTHOR, 10]], refusal: 'verdict_missing', lateAuthor: phase === 'send guard' },
+    { label: 'author rejection does not block independent approval', recorded: false, votes: [[SECURITY, 10], [AUTHOR, -5]] },
+    { label: 'independent rejection still blocks approval', recorded: true, votes: [[SECURITY, 10], [REVIEWER, -5]], refusal: 'verdict_missing' },
+    { label: 'author verification: missing author refuses', recorded: true, votes: phase === 'readiness' ? [] : [[SECURITY, 10]], authorFault: 'missing', refusal: 'author_unverified' },
+    { label: 'author verification: unavailable author lookup refuses', recorded: true, votes: [[SECURITY, 10]], authorFault: 'unavailable', refusal: 'author_unverified' },
+    { label: 'author verification: unavailable author lookup refuses even with a linked author', recorded: false, votes: [[SECURITY, 10]], authorFault: 'unavailable', refusal: 'author_unverified' },
+    { label: 'author verification: verified author with independent exact-head approval qualifies', recorded: true, votes: [[SECURITY, 10]] },
+  ] satisfies Array<{ label: string; recorded: boolean; votes: Array<[string, number]>; refusal?: string; authorFault?: 'missing' | 'unavailable'; lateAuthor?: boolean }>) {
     test(`legacy ${phase}: ${label}`, async (t) => {
       const cfg = cfgWith({ enabled: true });
       cfg.approval.verdictFunctions.security = [AUTHOR, SECURITY, REVIEWER];
@@ -144,42 +148,65 @@ for (const phase of ['readiness', 'send guard'] as const) {
         id: 'test-request', repo_id: snap.repoId, pr_id: snap.prId, head_commit: H0, armed_by_agent_id: OPERATOR,
         issue_id: 'test-issue', state: 'armed', reason_code: null, expires_at: new Date(NOW + 3600_000), dispatched_at: null,
       } satisfies Partial<RequestRow>;
+      const providerPr: AdoPullRequest = {
+        pullRequestId: snap.prId, status: snap.status, sourceRefName: snap.sourceRef, targetRefName: snap.targetRef,
+        repository: { id: snap.repoId, name: snap.repoName }, lastMergeSourceCommit: { commitId: H0 },
+      };
       const initialVotes: Array<[string, number]> = [[SECURITY, 10]];
       let ledger = phase === 'readiness' ? votes : initialVotes;
-      let recordedAuthor = phase === 'readiness' && recorded ? AUTHOR : null;
+      let fault = phase === 'readiness' ? authorFault : undefined;
       const asVerdicts = () => ledger.map(([agentId, vote], index) => ({
         agentId, fn: 'security', vote, at: new Date(NOW - 1000 + index).toISOString(),
       }));
-      const exactPrLinkAuthors = async () => [recorded ? null : AUTHOR];
-      const authorsForObject = async () => !recorded || recordedAuthor ? [AUTHOR] : [];
+      let recordedAuthor = recorded && !lateAuthor ? AUTHOR : null;
+      const linkAuthor = lateAuthor ? REVIEWER : recorded ? null : AUTHOR;
+      const exactPrLinkAuthors = async () => [linkAuthor];
+      const authorId = () => {
+        if (fault === 'unavailable') throw new Error('test author lookup unavailable');
+        return fault === 'missing' ? null : recordedAuthor;
+      };
+      const authorsForObject = async () => [linkAuthor, fault ? null : recordedAuthor].filter((id) => id !== null);
+      const verdictsFor = t.mock.fn(async (_company: string, _project: string, _repo: string, _pr: number, head: string) => head === H0 ? asVerdicts() : []);
       const host = {
         now: () => NOW, uuid: () => 'test-audit',
         issues: { get: async () => ({ status: 'in_progress', assigneeAgentId: OPERATOR }) },
         log: { warn: () => {} },
       } as unknown as Host;
-      const startGuard = t.mock.fn(async (...[, , , , , beforeSend]: Parameters<AdoApi['completePr']>) => {
+      const completionWrite = t.mock.fn((head: string) => providerPr);
+      const startGuard = t.mock.fn(async (...[, , , head, , beforeSend]: Parameters<AdoApi['completePr']>) => {
         ledger = votes;
-        await beforeSend?.();
-        throw new Error('test completion cannot send');
+        assert.ok(beforeSend);
+        await beforeSend();
+        return completionWrite(head);
       });
       const api = {
-        threadsChecked: async () => [], prLabelsChecked: async () => [], policyEvaluationsChecked: async () => [],
+        threadsChecked: async () => [], prLabelsChecked: async () => [],
+        policyEvaluationsChecked: async () => [{ status: 'approved', configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' } } }],
+        getPr: async () => ({ data: providerPr }),
         completePr: startGuard,
       } as unknown as AdoApi;
+      const audit = t.mock.fn(async ({ action }: { action: string; outcome: string }) => {
+        if (action === 'autocomplete:applying') {
+          fault = authorFault;
+          if (lateAuthor) recordedAuthor = AUTHOR;
+        }
+      });
       const svc = {
         targetControl: BOARD_ACCEPTED_INTERVAL, cfg: async () => cfg, snapshotReadOnly: async () => snap,
         read: async (...[, , operation]: Parameters<Service['read']>) => operation(api), api: () => api,
+        readBookingLater: async (...[, , operation]: Parameters<Service['readBookingLater']>) => ({ value: await operation(api), book: async () => {} }),
+        repoInScope: () => true,
         store: {
           exactPrLinkAuthors,
           authorsForObject,
-          prAuthor: async () => recordedAuthor ? { agentId: recordedAuthor } : null,
-          verdictsFor: async () => asVerdicts(),
-          authorityAndVerdicts: async () => ({
-            exactLinkAuthors: await exactPrLinkAuthors(), authors: await authorsForObject(), prAuthorId: recordedAuthor, verdicts: asVerdicts(),
-          }),
-          audit: async ({ action }: { action: string }) => {
-            if (action === 'autocomplete:applying' && recorded) recordedAuthor = AUTHOR;
+          prAuthor: async () => {
+            const agentId = authorId();
+            return agentId ? { agentId } : null;
           },
+          authorityAndVerdicts: async () => ({
+            prAuthorId: authorId(), exactLinkAuthors: await exactPrLinkAuthors(), authors: await authorsForObject(), verdicts: asVerdicts(),
+          }),
+          verdictsFor, audit,
         },
       } as unknown as Service;
       const store = AutoCompleteStore.prototype;
@@ -191,17 +218,29 @@ for (const phase of ['readiness', 'send guard'] as const) {
       }));
       const setEvaluation = t.mock.method(store, 'setEvaluation', async () => {});
       const release = t.mock.method(store, 'releaseUndispatched', async () => true);
-      const dispatch = t.mock.method(store, 'markDispatched', async () => false);
+      const dispatch = t.mock.method(store, 'markDispatched', async () => true);
 
       await settleAutoComplete(svc, host, 'test-company');
 
       if (phase === 'readiness') {
-        assert.equal(claim.mock.callCount(), ready ? 1 : 0);
-        if (!ready) assert.equal(setEvaluation.mock.calls[0]?.arguments[3], 'verdict_missing');
+        assert.deepEqual({ claims: claim.mock.callCount(), refusal: setEvaluation.mock.calls[0]?.arguments[3] },
+          { claims: refusal ? 0 : 1, refusal });
       } else {
         assert.equal(startGuard.mock.callCount(), 1);
-        assert.equal(dispatch.mock.callCount(), ready ? 1 : 0);
-        if (!ready) assert.equal(release.mock.calls[0]?.arguments[4], 'verdict_missing');
+        if (authorFault || lateAuthor) assert.ok(audit.mock.calls.some(({ arguments: [entry] }) => entry.action === 'autocomplete:applying'));
+        const notSent = audit.mock.calls.find(({ arguments: [entry] }) => entry.action === 'autocomplete:not_sent');
+        assert.deepEqual({
+          writes: completionWrite.mock.callCount(), dispatches: dispatch.mock.callCount(),
+          state: release.mock.calls[0]?.arguments[3], refusal: release.mock.calls[0]?.arguments[4], audit: notSent?.arguments[0].outcome,
+        }, {
+          writes: refusal ? 0 : 1, dispatches: refusal ? 0 : 1,
+          state: refusal ? 'armed' : undefined, refusal, audit: refusal ? `not_sent:${refusal}` : undefined,
+        });
+        if (!refusal) assert.deepEqual(completionWrite.mock.calls[0]?.arguments, [H0]);
+      }
+      if (!refusal) {
+        assert.ok(verdictsFor.mock.callCount() > 0);
+        for (const call of verdictsFor.mock.calls) assert.deepEqual(call.arguments, ['test-company', snap.projectId, snap.repoId, snap.prId, H0]);
       }
     });
   }
