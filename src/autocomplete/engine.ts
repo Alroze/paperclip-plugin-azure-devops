@@ -98,7 +98,7 @@ function blockingThreads(list: ThreadFact[]): number {
 }
 
 /** Everything the rules read, from live state, read only: no provider write and no automatic heal. Read failures become null or false (fail closed). */
-interface Observed { snap: PrSnap; evidence?: ChangedFilesEvidence; exactLinkAuthors: Array<string | null>; prAuthorId: string | null | undefined; authors: string[]; problems: string[]; verdicts: VerdictFact[]; threads: number | null; labels: string[] | null; policiesReadable: boolean; issue: { status: string; assigneeAgentId: string | null } | null }
+interface Observed { snap: PrSnap; evidence?: ChangedFilesEvidence; exactLinkAuthors: Array<string | null>; prAuthorId: string | null | undefined; authors: string[] | null; problems: string[]; verdicts: VerdictFact[]; threads: number | null; labels: string[] | null; policiesReadable: boolean; issue: { status: string; assigneeAgentId: string | null } | null }
 async function observe(svc: Service, host: Host, companyId: string, cfg: Config, project: ProjectConfig, row: RequestRow): Promise<Observed | null> {
   const snap = await svc.snapshotReadOnly(companyId, cfg, project, REPO, row.pr_id).catch((e: unknown) => {
     if ((e as { code?: string })?.code === 'repo_not_in_scope') return null;
@@ -106,7 +106,7 @@ async function observe(svc: Service, host: Host, companyId: string, cfg: Config,
   });
   if (!snap) return null;
   const exactLinkAuthors = await svc.store.exactPrLinkAuthors(companyId, snap.org, snap.projectId, snap.repoId, String(row.pr_id), row.issue_id);
-  const authors = await svc.store.authorsForObject(companyId, snap.org, snap.projectId, snap.repoId, String(row.pr_id));
+  const authors = await svc.store.authorsForObject(companyId, snap.org, snap.projectId, snap.repoId, String(row.pr_id)).catch(() => null);
   const prAuthorId = await svc.store.prAuthor(companyId, snap.org, snap.projectId, snap.repoId, String(row.pr_id)).then(
     (author) => author?.agentId ?? null,
     (error: unknown) => { if (stagingLightGateOf(cfg).enabled) throw error; return undefined; },
@@ -148,12 +148,12 @@ function readyOf(cfg: Config, row: RequestRow, o: Observed, nowMs: number, cap: 
     : o.problems;
   return {
     nowMs, expiresAtMs: ms(row.expires_at), armedHead: row.head_commit.toLowerCase(), headNow: o.snap.lastMergeSourceCommit,
-    completionProblems, verdicts: independentVerdicts(o.verdicts, [], row.armed_by_agent_id, o.prAuthorId, o.authors),
+    completionProblems, verdicts: o.authors === null ? [] : independentVerdicts(o.verdicts, [], row.armed_by_agent_id, o.prAuthorId, o.authors),
     approval: cfg.approval, requiredFunctions: policy.required, armedBy: row.armed_by_agent_id,
     evidenceUnavailable: policy.state === 'incomplete' || policy.state === 'unavailable',
     evidenceHeadMoved: o.evidence?.state === 'unavailable' && o.evidence.reason === 'head_changed', policy,
     threads: o.threads, labels: o.labels, issue: o.issue, authorized: auth.authorized, linked: auth.linked, policiesReadable: o.policiesReadable,
-    authorUnverified: !light && auth.linked && (o.prAuthorId === undefined || (!o.prAuthorId && o.authors.length === 0)),
+    authorUnverified: o.authors === null || (!light && auth.linked && (o.prAuthorId === undefined || (!o.prAuthorId && o.authors.length === 0))),
     dailyUsed: cap.used, dailyMax: cap.max, capCheck: cap.check,
   };
 }
@@ -335,7 +335,7 @@ async function decideAt(svc: Service, host: Host, companyId: string, row: Reques
   });
   if (!authority) return refuse('author_unverified', false, 'the PR author could not be verified (scoped authority lookup unavailable)');
   const verdicts = policy.state === 'legacy' ? o.verdicts : latestVerdicts(authority.verdicts);
-  const final: Observed = { ...o, ...authority, verdicts, issue: issueRef ? { status: issueRef.status, assigneeAgentId: issueRef.assigneeAgentId } : null };
+  const final: Observed = { ...o, ...authority, authors: o.authors === null ? null : authority.authors, verdicts, issue: issueRef ? { status: issueRef.status, assigneeAgentId: issueRef.assigneeAgentId } : null };
   const facts = readyOf(after, cur, final, nowMs, { ...cap, check: false }, policy);
   const r = readiness(facts);
   const evaluation = evaluationOf(final, facts.policy, r, cap);
