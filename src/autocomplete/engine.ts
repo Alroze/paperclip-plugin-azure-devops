@@ -146,7 +146,7 @@ function readyOf(cfg: Config, row: RequestRow, o: Observed, nowMs: number, cap: 
     : o.problems;
   return {
     nowMs, expiresAtMs: ms(row.expires_at), armedHead: row.head_commit.toLowerCase(), headNow: o.snap.lastMergeSourceCommit,
-    completionProblems, verdicts: light ? independentVerdicts(o.verdicts, [], row.armed_by_agent_id, o.prAuthorId, o.authors) : o.verdicts,
+    completionProblems, verdicts: independentVerdicts(o.verdicts, [], row.armed_by_agent_id, o.prAuthorId, o.authors),
     approval: cfg.approval, requiredFunctions: policy.required, armedBy: row.armed_by_agent_id,
     evidenceUnavailable: policy.state === 'incomplete' || policy.state === 'unavailable',
     evidenceHeadMoved: o.evidence?.state === 'unavailable' && o.evidence.reason === 'head_changed', policy,
