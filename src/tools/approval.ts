@@ -38,6 +38,11 @@ export async function evaluateApproval(svc: Service, companyId: string, cfg: Con
   const ap = cfg.approval; const missing: string[] = [];
   const commit = snap.lastMergeSourceCommit;
   const verdicts = latestVerdicts(await svc.store.verdictsFor(companyId, snap.projectId, snap.repoId, snap.prId, commit));
+  // An unresolved-review marker means a provider review write is in flight or its outcome is unknown.
+  // Eligibility stays blocked until the marker is cleared (only after a durable known outcome).
+  if (await svc.store.hasUnresolvedReviewMarker(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, commit)) {
+    missing.push(`an unresolved review write is pending on commit ${commit.slice(0, 7)}`);
+  }
   const scoped = await inStagingLightScope(svc, companyId, cfg, project, snap);
   const evidence = scoped ? await observeChangedFiles(svc, companyId, cfg, snap) : undefined;
   const policy = requiredFunctions(scoped, evidence, stagingLightGateOf(cfg), ap.requiredVerdictFunctions);
