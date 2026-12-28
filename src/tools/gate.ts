@@ -53,6 +53,12 @@ const REPORTED = 'An earlier notice about this action did not reflect its real s
 const claimOf = (row: { result: unknown }): { claim?: string; claimedAt?: string; error?: string } => (row.result ?? {}) as never;
 
 /**
+ * A Build policy queue: every `ado_pr_policy_queue_apply` row that is not the reviewer refresh (fail closed: a row with no `policy` is a Build).
+ * ALR-1192: a person must accept its exact target on the issue, in every approval mode, including with pipelineRunsByApprovers enabled.
+ */
+export const isBuildQueue = (tool: string, args: Record<string, unknown>): boolean => tool === 'ado_pr_policy_queue_apply' && args.policy !== 'reviewers';
+
+/**
  * What a queued policy action does, in words every approval surface shares (the approver read, the approval card, the escalation card and the prompt).
  * Build and the reviewer refresh are different operations: each one says which it is, and the reviewer refresh names the vote it moves and the head.
  */
@@ -216,6 +222,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (row.gate_mode === 'board') throw new ToolError('not_an_approver_action', 'This action is decided by a person on the issue');
     if (!cfg.approval.approverAgentIds.some((x) => lc(x) === lc(run.agentId))) throw new ToolError('role_denied', 'Only a configured approver may decide');
     if (lc(row.agent_id) === lc(run.agentId)) throw new ToolError('self_approval', 'You proposed this action and cannot also decide it');
+    if (isBuildQueue(row.tool, row.args_redacted)) throw new ToolError('not_an_approver_action', 'A Build policy queue is accepted by a person on the issue, in every approval mode');
     if (row.approved_by_agent_id && decision === 'approve') return { content: 'Already approved.', data: { actionId, status: row.status } };
     if (row.status !== 'awaiting_approval') throw new ToolError('wrong_state', `This action is ${row.status.replace('_', ' ')}; it cannot be decided now`);
     if (new Date(row.expires_at).getTime() < host.now()) { await setStatus(run, actionId, 'expired'); throw new ToolError('action_expired', 'This action expired; the proposer must propose it again'); }
@@ -276,7 +283,8 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (action?.tool === 'ado_pr_policy_queue_apply') {
       const st = action.args_redacted; const mine = lc(action.agent_id) === lc(run.agentId);
       const reviewers = st.policy === 'reviewers';
-      const problems = [...(mine ? ['you proposed this action and cannot also decide it'] : []), ...(action.status !== 'awaiting_approval' ? [`the action is ${action.status.replace('_', ' ')}`] : []), ...(!reviewers && !positiveId(st.configurationId) ? ['this legacy action has no exact Build target; propose it again'] : [])];
+      const problems = [...(mine ? ['you proposed this action and cannot also decide it'] : []), ...(action.status !== 'awaiting_approval' ? [`the action is ${action.status.replace('_', ' ')}`] : []), ...(!reviewers && !positiveId(st.configurationId) ? ['this legacy action has no exact Build target; propose it again'] : []),
+        ...(!reviewers ? ['a Build policy queue is accepted by a person on its issue, never by an approver'] : [])];
       const operation = policyQueueAction(st);
       return { content: problems.length ? `Not ready: ${problems.join('; ')}.` : reviewers ? `Ready: you may decide this: ${operation}.` : 'Ready: you may decide this build policy queue.', data: { ready: problems.length === 0, missing: problems, mode: cfg.approval.mode, action: { id: action.id, status: action.status, tool: action.tool },
         queue: { project: neutralize(String(st.project ?? '').slice(0, 80)), repository: neutralize(String(st.repository ?? '').slice(0, 80)), prId: st.prId, commit: st.commit ?? null, policy: reviewers ? 'reviewers' : 'build', ...(reviewers ? { reviewerVote: st.reviewerVote ?? null, operation: neutralize(operation).slice(0, 300) } : {}),
@@ -415,6 +423,24 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (await retireReported(run, row)) throw new ToolError('action_expired', REPORTED);
     const over = closed(row); if (over) return over;
     if (new Date(row.expires_at).getTime() < host.now()) { await setStatus(run, row.id, 'expired'); throw new ToolError('action_expired', 'The confirmation expired; propose the action again'); }
+    // ALR-1192: a Build policy queue is accepted by a verified person on its own card, whatever mode was saved (rows from before the exact-target
+    // change included). This runs on every route to the apply (replay and background settle alike), before any Azure DevOps write. A row that fails it
+    // is ended as failed, so nothing applies it later, and no agent can stand in for the person.
+    const build = isBuildQueue(tool, row.args_redacted);
+    if (build) {
+      const exact = positiveId(row.args_redacted.configurationId) && positiveId(row.args_redacted.buildDefinitionId) && !!str(row.args_redacted.evaluationId);
+      const personMode = row.gate_mode === 'board' || row.gate_mode === 'both' || toPerson(row);
+      if (!exact || !personMode) {
+        // An earlier version marked the apply before writing it: that write may have landed, so the outcome is unknown, not refused.
+        if ((await host.db.query(`SELECT 1 AS x FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`])).length) {
+          await endUnknown(run, row, { from: ['approved'] }); return overtaken(run, row.id);
+        }
+        const error = exact ? 'build_needs_person' : 'legacy_build_action';
+        if (!(await setStatus(run, row.id, 'failed', { result: { error } }))) return overtaken(run, row.id);
+        await audit(svc, host, run, tool, row.args_redacted, `refused:${error}`, row.issue_id);
+        throw new ToolError(error, exact ? 'A Build policy queue is accepted only by a person on its issue, in every approval mode. Nothing was queued; propose it again.' : 'This Build policy queue was proposed before its exact target was recorded, so it cannot be applied. Nothing was queued; propose it again and select the Build configuration.');
+      }
+    }
     // Who still has to decide? Approvers (agents) first when the mode asks for them; a person when the mode is board or both, or after escalation.
     const needsAgent = row.gate_mode !== 'board' && !row.approved_by_agent_id && !toPerson(row);
     if (needsAgent) return { content: 'Still waiting for an approver. They decide with ado_pr_approval_post; the plugin applies the action once approved.', data: { actionId: row.id, status: row.status } };
@@ -430,6 +456,12 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       }
       // A person approves these cards. The host would let any agent with a run resolve one, so an agent's acceptance counts for nothing.
       if (inter.resolvedByAgentId) { await setStatus(run, row.id, 'failed', { result: { error: 'action_resolved_by_agent' } }); await audit(svc, host, run, tool, row.args_redacted, 'refused:resolved_by_agent', row.issue_id); throw new ToolError('action_resolved_by_agent', 'An agent resolved the confirmation. Only a person may approve it here; propose the action again.'); }
+      // ALR-1192: a Build acceptance counts only with the host's record of an authenticated person. No recorded person means no write.
+      if (build && !inter.resolvedByUserId?.trim()) {
+        if (!(await setStatus(run, row.id, 'failed', { result: { error: 'unverified_human_approval' } }))) return overtaken(run, row.id);
+        await audit(svc, host, run, tool, row.args_redacted, 'refused:unverified_human_approval', row.issue_id);
+        throw new ToolError('unverified_human_approval', 'The acceptance of this Build policy queue has no verified person behind it, so nothing was queued. Propose it again and have a person accept the card.');
+      }
       // The card was read before this write: a replacement, a rejection or an expiry in between has ended the action, and it stays ended.
       if (!(await setStatus(run, row.id, 'approved', { approvedBy: inter.resolvedByUserId }))) return overtaken(run, row.id);
     } else if (row.status !== 'approved' && !(await setStatus(run, row.id, 'approved'))) return overtaken(run, row.id);

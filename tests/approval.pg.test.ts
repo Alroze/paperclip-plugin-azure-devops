@@ -872,18 +872,121 @@ ok('exact Build replay refuses head, repository and selected-target drift, inclu
   assert.deepEqual(patches(), []);
 });
 
-ok('legacy pending Build replay does not infer a target, even from a single live evaluation', async () => {
+// ALR-1192: a Build policy queue is accepted by a verified person on its exact target, in every approval mode (ALR-1213).
+const rowOf = async (actionId: string) => (await h!.pg.query<{ status: string; gate_mode: string; result: Record<string, any> | null; interaction_id: string | null }>(`SELECT status,gate_mode,result,interaction_id FROM ${NS}.action WHERE id=$1`, [actionId]))[0]!;
+const cardOf = async (actionId: string) => h!.interactions.get((await rowOf(actionId)).interaction_id!)!;
+const decide = (card: object, over: object) => Object.assign(card, { status: 'resolved', outcome: 'accepted', ...over });
+/** A Build proposal with its exact target (configuration 41, build definition 101) and its human card, not yet answered. */
+async function buildProposal(key: string, mode: Record<string, unknown>) {
+  setMode(mode);
+  const built = await buildQueuePR(key);
+  fake.evaluations.set(built.prId, [buildPolicy(41, 101)]);
+  const proposed = data(await built.queue({ configurationId: 41 }));
+  assert.equal(proposed.status, 'awaiting_confirmation', JSON.stringify(proposed));
+  // Even with approver mode and pipelineRunsByApprovers on, a Build proposal is stored as a board row: a person decides it.
+  assert.equal((await rowOf(proposed.actionId)).gate_mode, 'board');
+  return { ...built, actionId: proposed.actionId as string };
+}
+const PERSON_MODES = [{ mode: 'board' }, { mode: 'approvers', pipelineRunsByApprovers: true }] as const;
+let keyNo = 600;
+const nextKey = () => `ENG-${keyNo++}`;
+
+ok('legacy Build action saved without its selection never infers or queues a target, even with one live evaluation and an accepted card', async () => {
   setMode(approval());
-  const { pr, prId, args, queue, patches } = await buildQueuePR('ENG-455');
-  const before = patches();
-  fake.evaluations.set(prId, [buildPolicy(41, 101)]);
-  const { actionId } = data(await queue());
-  assert.ok(actionId);
-  // A pending Build policy queue cannot be decided by an agent: board/approver mode both route to a human card.
-  assert.equal((await run('ado_pr_approval_post', { actionId, decision: 'approve' }, ctx(CEO))).error, 'not_an_approver_action');
-  // No human accepted the card: replaying leaves it pending, queues nothing.
-  assert.equal(data(await queue({ actionId })).status, 'awaiting_confirmation');
-  assert.deepEqual(patches(), before);
+  // The saved row as an earlier version stored it: the arguments carry no configuration, definition or evaluation. One pull request per case.
+  const legacy = async () => {
+    const built = await buildQueuePR(nextKey());
+    fake.evaluations.set(built.prId, [buildPolicy(41, 101)]);
+    const { actionId } = data(await built.queue({ configurationId: 41 }));
+    await h!.pg.execute(`UPDATE ${NS}.action SET args_redacted = args_redacted - 'configurationId' - 'buildDefinitionId' - 'evaluationId' WHERE id=$1`, [actionId]);
+    return { ...built, actionId: actionId as string };
+  };
+  // Replay with no answer on the card: refused as legacy, never inferred from the single live evaluation.
+  const replayed = await legacy();
+  assert.equal((await replayed.queue({ actionId: replayed.actionId })).error, 'legacy_build_action');
+  assert.equal((await rowOf(replayed.actionId)).status, 'failed');
+  // Background settle, after a person accepted the card: refused the same way.
+  const accepted = await legacy();
+  decide(await cardOf(accepted.actionId), { resolvedByUserId: 'board-user' });
+  await settleApprovedActions(svc, run);
+  assert.equal((await rowOf(accepted.actionId)).status, 'failed', 'background settle refuses it too');
+  assert.equal((await rowOf(accepted.actionId)).result?.error, 'legacy_build_action');
+  assert.equal((await accepted.queue({ actionId: accepted.actionId })).error, 'action_failed');
+  assert.deepEqual([...replayed.patches(), ...accepted.patches()], [], 'no evaluation was queued');
+});
+
+for (const mode of PERSON_MODES) {
+  const label = `${mode.mode}${'pipelineRunsByApprovers' in mode ? '+pipelineRunsByApprovers' : ''}`;
+  ok(`Build acceptance (${label}): a person's accepted card with an exact target queues it once, on replay and on background settle`, async () => {
+    const p = await buildProposal(nextKey(), approval(mode as Record<string, unknown>));
+    assert.equal((await run('ado_pr_approval_post', { actionId: p.actionId, decision: 'approve' }, ctx(CEO))).error, 'not_an_approver_action', 'no approver agent decides it');
+    decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user' });
+    assert.equal(await settleApprovedActions(svc, run), 1);
+    assert.equal((await rowOf(p.actionId)).status, 'applied');
+    assert.deepEqual(p.patches(), ['build-41'], 'the exact target, once');
+    assert.equal(data(await p.queue({ actionId: p.actionId })).status, 'applied', 'an applied action reads back idempotently');
+    assert.deepEqual(p.patches(), ['build-41']);
+  });
+
+  ok(`Build acceptance (${label}): missing or unverifiable human provenance refuses with zero provider writes, on replay and on background settle`, async () => {
+    const replayCase = await buildProposal(nextKey(), approval(mode as Record<string, unknown>));
+    decide(await cardOf(replayCase.actionId), { resolvedByUserId: null });
+    assert.equal((await replayCase.queue({ actionId: replayCase.actionId })).error, 'unverified_human_approval');
+    const settleCase = await buildProposal(nextKey(), approval(mode as Record<string, unknown>));
+    decide(await cardOf(settleCase.actionId), { resolvedByUserId: undefined });
+    assert.equal(await settleApprovedActions(svc, run), 1);
+    assert.equal((await rowOf(settleCase.actionId)).status, 'failed');
+    assert.equal((await rowOf(settleCase.actionId)).result?.error, 'unverified_human_approval');
+    assert.deepEqual([...replayCase.patches(), ...settleCase.patches()], [], 'no provider write');
+  });
+
+  ok(`Build acceptance (${label}): an acceptance recorded for the proposing agent, even beside a person, refuses with zero provider writes`, async () => {
+    const p = await buildProposal(nextKey(), approval(mode as Record<string, unknown>));
+    decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user', resolvedByAgentId: OPERATOR_AGENT });
+    assert.equal((await p.queue({ actionId: p.actionId })).error, 'action_resolved_by_agent');
+    const q = await buildProposal(nextKey(), approval(mode as Record<string, unknown>));
+    decide(await cardOf(q.actionId), { resolvedByUserId: null, resolvedByAgentId: OPERATOR_AGENT });
+    assert.equal(await settleApprovedActions(svc, run), 1);
+    assert.equal((await rowOf(q.actionId)).status, 'failed');
+    assert.deepEqual([...p.patches(), ...q.patches()], []);
+  });
+}
+
+ok('Build acceptance: a previously pending Build action that an agent already approved (exact target) is refused on auto-settle with zero provider writes', async () => {
+  const p = await buildProposal(nextKey(), approval({ pipelineRunsByApprovers: true }));
+  // The row as the earlier version left it: approver mode, approved by an agent, and the card then answered by a person.
+  await h!.pg.execute(`UPDATE ${NS}.action SET gate_mode='approvers', status='approved', approved_by_agent_id=$2, approved_at=now() WHERE id=$1`, [p.actionId, CEO]);
+  decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user' });
+  assert.equal(await settleApprovedActions(svc, run), 1);
+  assert.equal((await rowOf(p.actionId)).status, 'failed');
+  assert.equal((await rowOf(p.actionId)).result?.error, 'build_needs_person');
+  assert.deepEqual(p.patches(), []);
+});
+
+ok('Build acceptance: a previously pending Build action still awaiting an approver is refused, and no approver can decide it', async () => {
+  const p = await buildProposal(nextKey(), approval({ pipelineRunsByApprovers: true }));
+  await h!.pg.execute(`UPDATE ${NS}.action SET gate_mode='approvers', status='awaiting_approval', approval_deadline_at=now() + interval '1 hour' WHERE id=$1`, [p.actionId]);
+  assert.equal((await run('ado_pr_approval_post', { actionId: p.actionId, decision: 'approve' }, ctx(CEO))).error, 'not_an_approver_action');
+  assert.equal((await p.queue({ actionId: p.actionId })).error, 'build_needs_person');
+  assert.equal((await rowOf(p.actionId)).status, 'failed');
+  assert.deepEqual(p.patches(), []);
+});
+
+ok('Build acceptance: a legacy row an earlier version already marked as applying is an unknown outcome, never a refusal that invites a second queue', async () => {
+  const p = await buildProposal(nextKey(), approval({ pipelineRunsByApprovers: true }));
+  await h!.pg.execute(`UPDATE ${NS}.action SET gate_mode='approvers', status='approved', approved_by_agent_id=$2, approved_at=now() WHERE id=$1`, [p.actionId, CEO]);
+  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, now())`, [COMPANY, `apply:${p.actionId}`]);
+  assert.equal((await unknownOutcome(p.queue({ actionId: p.actionId }))).error, 'outcome_unknown');
+  assert.equal((await rowOf(p.actionId)).status, 'failed');
+  assert.deepEqual(p.patches(), []);
+});
+
+ok('Build acceptance: expiry refusal is unchanged, and a person acceptance on an expired action queues nothing', async () => {
+  const p = await buildProposal(nextKey(), approval({ pipelineRunsByApprovers: true }));
+  decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user' });
+  await h!.pg.execute(`UPDATE ${NS}.action SET expires_at=$2 WHERE id=$1`, [p.actionId, new Date(h!.host.now() - 60_000)]);
+  assert.equal((await p.queue({ actionId: p.actionId })).error, 'action_expired');
+  assert.deepEqual(p.patches(), []);
 });
 
 // ALRAA-2987 (review round 2): manual checks are read only, every pending evaluation is read again before its turn, and a requeue failure after a
