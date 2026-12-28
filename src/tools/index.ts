@@ -152,7 +152,13 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
     const out = await resultOf(run(row.tool, { actionId: row.id }, { agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id }));
     // The card is read again inside the apply. Nothing was decided or sent there, so the action stays pending and unsettled.
     if (isCardProblem(out.error) || out.error === 'apply_not_started') { await waiting(row, out.error); continue; }
-    // Without an error it may still be waiting or running: only the ledger says whether it was applied.
+    if (standing && (out.data as { sendRefusalCleanupUnconfirmed?: boolean } | undefined)?.sendRefusalCleanupUnconfirmed === true) {
+      try {
+        await host.issues.comment(row.company_id, row.issue_id, String(out.content ?? '').slice(0, 300));
+        settled++;
+      } catch { host.log.warn('the notice for an ended action could not be posted', { action: row.id }); }
+      continue;
+    }
     const status = (await host.db.query<{ status: string }>(`SELECT status FROM ${NS}.action WHERE company_id=$1 AND id=$2`, [row.company_id, row.id]))[0]?.status;
     if (!out.error && status !== 'applied') continue;
     // Another call took the action after this refusal: its outcome is not this refusal, and a hand-back makes it pending again. The codes excluded report this call's own unrecorded result or interrupted run.

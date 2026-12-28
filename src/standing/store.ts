@@ -17,22 +17,22 @@ export const revisionOf = (r: RevisionDbRow): Revision => ({
 
 export interface NewRevision { policyId: string; configHash: string; state: RevisionState; scope: StandingScope; grantRef: string; interactionId: string | null; approvedByUserId: string | null; approvedAt: string | null; notBefore: string; expiresAt: string; configGeneration: number; revokedBy?: string | null; revokedReason?: string | null }
 
-/** One row per refusal, approval (written before dispatch), or effect. `uncertain` with `queue_started` is written before the queue call. */
+/** One row per refusal, approval, effect, or send-guard evidence (`uncertain` with `queue_started`). */
 export interface MatchRow { companyId: string; policyId: string; revision: number | null; configHash: string | null; initiatorAgentId: string; issueId: string | null; actionId: string | null; pipelineId: number; adoRunId: number | null; buildId: number | null; scope: StandingScope | null; expiresAt: string | null; outcome: 'refused' | 'approved' | 'applied' | 'failed' | 'uncertain'; refusalCode: string | null; at: string }
 
-/** The queue_started evidence and the dispatch check for one action, at the moment of dispatch. */
+/** The queue_started evidence and authority to check for one action at the send guard. */
 export interface DispatchRow { companyId: string; policyId: string; revision: number; configHash: string; configGeneration: number; day: string; initiatorAgentId: string; issueId: string | null; actionId: string; pipelineId: number; buildId: number | null; scope: StandingScope; expiresAt: string; nowIso: string }
 
 /**
  * The authority of one approved action, as one SQL clause (ALRAA-3117 iteration 4). It holds only when all of these hold at the moment the clause is evaluated:
- * - the configuration generation row is at the generation the action was approved under. It is locked for share: a generation change (an UPDATE of this row)
+ * - the configuration generation row is at the generation the action was approved under. The INSERT locks it for share: a generation change (an UPDATE of this row)
  *   either waits for the statement that holds the lock to commit, or is seen by it. So a dispatch record and a revocation are ordered by this one row.
  * - the revision is this one, active, in that generation and configuration hash, and it is the newest of its policy;
  * - the window holds on the host clock (`now`) and on the database clock (clock_timestamp, read when the clause runs, not when the caller sampled `now`);
  * - the UTC day of the slot is the day on the host clock and on the database clock. A slot whose day has ended is refused even if the caller sampled earlier.
  */
-function authorityOf(p: { company: string; policy: string; revision: string; hash: string; now: string; generation: string; day: string }): string {
-  return `EXISTS (SELECT 1 FROM ${NS}.standing_policy_generation g WHERE g.company_id=${p.company} AND g.generation=${p.generation} FOR SHARE)
+function authorityOf(p: { company: string; policy: string; revision: string; hash: string; now: string; generation: string; day: string }, lockGeneration: boolean): string {
+  return `EXISTS (SELECT 1 FROM ${NS}.standing_policy_generation g WHERE g.company_id=${p.company} AND g.generation=${p.generation}${lockGeneration ? ' FOR SHARE' : ''})
     AND EXISTS (SELECT 1 FROM ${NS}.standing_policy_revision r WHERE r.company_id=${p.company} AND r.policy_id=${p.policy} AND r.revision=${p.revision} AND r.state='active'
                   AND r.config_hash=${p.hash} AND r.config_generation=${p.generation}
                   AND r.not_before <= ${p.now} AND r.not_before <= clock_timestamp() AND r.expires_at > ${p.now} AND r.expires_at > clock_timestamp())
@@ -88,35 +88,37 @@ export class StandingStore {
     return r ? Number(r.generation) : null;
   }
 
-  async recordMatch(m: MatchRow): Promise<void> {
-    await this.db.execute(
+  async recordMatch(m: MatchRow): Promise<number | undefined> {
+    const result = await this.db.execute(
       `INSERT INTO ${NS}.standing_policy_match (id,company_id,policy_id,revision,config_hash,initiating_agent_id,issue_id,action_id,pipeline_id,ado_run_id,build_id,scope_snapshot,expires_at,outcome,refusal_code,at) VALUES (gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::timestamptz,$13,$14,$15::timestamptz)`,
       [m.companyId, m.policyId, m.revision, m.configHash, m.initiatorAgentId, m.issueId, m.actionId, m.pipelineId, m.adoRunId, m.buildId, m.scope ? JSON.stringify(m.scope) : null, m.expiresAt, m.outcome, m.refusalCode, m.at]);
+    return result?.rowCount;
   }
 
   /**
-   * The dispatch boundary (ALRAA-3117 iterations 3 and 4). One statement writes the queue_started evidence only while the authority holds when it runs (see
-   * `authorityOf`). A change that lands first makes the insert write nothing, and the caller queues nothing. The queue call follows this statement, and it
-   * checks the authority again just before the request leaves (`authorityHolds`).
+   * At the send guard, write queue_started evidence only while the authority holds. It records that the guard was reached, not that a request was sent.
+   * The generation lock orders this write with revocation; it is released before the fresh read and the send.
+   * There is no local SQL timeout; an SDK reply timeout does not rule out a late evidence commit and never authorizes a send.
    */
   async recordDispatch(d: DispatchRow): Promise<boolean> {
-    const auth = authorityOf({ company: '$1::uuid', policy: '$2::text', revision: '$3::integer', hash: '$4::text', now: '$12::timestamptz', generation: '$13::integer', day: '$14::text' });
+    const auth = authorityOf({ company: '$1::uuid', policy: '$2::text', revision: '$3::integer', hash: '$4::text', now: '$12::timestamptz', generation: '$13::integer', day: '$14::text' }, true);
     const r = await this.db.execute(
       `INSERT INTO ${NS}.standing_policy_match (id,company_id,policy_id,revision,config_hash,initiating_agent_id,issue_id,action_id,pipeline_id,ado_run_id,build_id,scope_snapshot,expires_at,outcome,refusal_code,at)
        SELECT gen_random_uuid(),$1::uuid,$2::text,$3::integer,$4::text,$5::uuid,$6::uuid,$7::uuid,$8::integer,NULL,$9::bigint,$10::jsonb,$11::timestamptz,'uncertain','queue_started',$12::timestamptz
-       WHERE ${auth}`,
+       WHERE ${auth} RETURNING 1`,
       [d.companyId, d.policyId, d.revision, d.configHash, d.initiatorAgentId, d.issueId, d.actionId, d.pipelineId, d.buildId, JSON.stringify(d.scope), d.expiresAt, d.nowIso, d.configGeneration, d.day]);
+    if (r.rowCount !== 0 && r.rowCount !== 1) throw new Error('unexpected dispatch row count');
     return r.rowCount === 1;
   }
 
   /**
-   * The same authority, read-only, just before the request leaves (ALRAA-3117 iteration 4). It writes nothing. Its answer is the last check: the request preparation
-   * (credentials) can wait after the dispatch record, and the window and the UTC day are judged again at this moment.
+   * Recheck the same authority in a fresh read-only snapshot after the dispatch write commits.
+   * A revocation after this snapshot can miss this single send.
    */
   async authorityHolds(d: DispatchRow, nowIso: string): Promise<boolean> {
-    const auth = authorityOf({ company: '$1::uuid', policy: '$2::text', revision: '$3::integer', hash: '$4::text', now: '$5::timestamptz', generation: '$6::integer', day: '$7::text' });
-    const rows = await this.db.query(`SELECT 1 AS ok WHERE ${auth}`, [d.companyId, d.policyId, d.revision, d.configHash, nowIso, d.configGeneration, d.day]);
-    return rows.length === 1;
+    const auth = authorityOf({ company: '$1::uuid', policy: '$2::text', revision: '$3::integer', hash: '$4::text', now: '$5::timestamptz', generation: '$6::integer', day: '$7::text' }, false);
+    const rows = await this.db.query<{ ok: unknown } | null>(`SELECT 1 AS ok WHERE ${auth}`, [d.companyId, d.policyId, d.revision, d.configHash, nowIso, d.configGeneration, d.day]);
+    return Array.isArray(rows) && rows.length === 1 && rows[0]?.ok === 1;
   }
 
   /** Whether an approval row exists for this action: the evidence that must be durable before the action can be dispatched. */

@@ -5,6 +5,7 @@ import { parseConfig, validateConfig, type Config } from '../src/config.ts';
 import { TOOLS } from '../src/tools/catalog.ts';
 import { scopeHashOf, scopeOf } from '../src/standing/model.ts';
 import { PROJECT, PROPOSER, U, rawConfig } from './bundle-helpers.ts';
+import '../src/standing/store.test.ts';
 
 const OPERATOR = U(11);
 const VALID = {
