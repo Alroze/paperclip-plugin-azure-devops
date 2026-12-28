@@ -748,7 +748,9 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       return { snap, builds, problems, hash, ownVote, reviewerId: me };
     };
     return twoPhase(run, 'ado_pr_policy_queue_apply', str(a.actionId), {
-      agentDecides: true,
+      // Build-policy retries always need an authenticated human: no configured agent may stand in,
+      // even with pipelineRunsByApprovers enabled. Only the reviewer refresh keeps agent-driven approval.
+      agentDecides: kind === 'reviewers',
       describe: async () => {
         const given = str(a.issueId);
         if (given && !/^[0-9a-f-]{36}$/i.test(given)) throw new ToolError('bad_request', 'issueId must be a UUID');

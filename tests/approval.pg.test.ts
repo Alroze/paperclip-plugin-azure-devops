@@ -730,11 +730,15 @@ ok('queueing a single Build policy without a selection still needs approval and 
   fake.evaluations.set(prId, [buildPolicy(41, 101)]);
   const before = patches();
   const first = data(await run('ado_pr_policy_queue_apply', args, ctx3()));
-  assert.equal(first.status, 'awaiting_approval', JSON.stringify(first));
+  assert.equal(first.status, 'awaiting_confirmation', JSON.stringify(first));
   assert.equal(patches(), before, 'nothing queued by proposing');
   assert.equal(data(await run('ado_pr_policy_queue_apply', args, ctx3())).actionId, first.actionId, 'pending attempt reused');
+  // No agent may decide a Build policy queue: board/approver mode both route it to a human card.
   assert.equal((await run('ado_pr_approval_post', { actionId: first.actionId, decision: 'approve' }, ctx(OPERATOR_AGENT))).error, 'role_denied');
-  assert.equal((await run('ado_pr_approval_post', { actionId: first.actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
+  assert.equal((await run('ado_pr_approval_post', { actionId: first.actionId, decision: 'approve' }, ctx(CEO))).error, 'not_an_approver_action');
+  // A person accepts the human card: settles the action, applies it once.
+  const row = (await h!.pg.query<{ interaction_id: string }>(`SELECT interaction_id FROM ${NS}.action WHERE id=$1`, [first.actionId]))[0]!;
+  const card = h!.interactions.get(row.interaction_id)!; card.status = 'resolved'; card.outcome = 'accepted'; card.resolvedByUserId = 'board-user';
   assert.equal(await settleApprovedActions(svc, run), 1);
   assert.equal(patches(), before + 1);
   assert.equal(await settleApprovedActions(svc, run), 0);
@@ -744,7 +748,7 @@ ok('queueing a single Build policy without a selection still needs approval and 
   assert.equal(patches(), before + 1);
   const second = data(await run('ado_pr_policy_queue_apply', args, ctx3()));
   assert.notEqual(second.actionId, first.actionId);
-  assert.equal(second.status, 'awaiting_approval');
+  assert.equal(second.status, 'awaiting_confirmation');
   assert.equal(patches(), before + 1);
 });
 
@@ -842,9 +846,10 @@ ok('exact Build replay refuses head, repository and selected-target drift, inclu
     pr.lastMergeSourceCommit = originalHead; pr.repository.id = originalRepoId;
     fake.evaluations.set(prId, [target, buildPolicy(42, 102)]);
     const proposed = await queue({ configurationId: 41 });
-    assert.equal(data(proposed).status, 'awaiting_approval', JSON.stringify(proposed));
+    assert.equal(data(proposed).status, 'awaiting_confirmation', JSON.stringify(proposed));
     const { actionId } = data(proposed);
-    assert.equal((await run('ado_pr_approval_post', { actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
+    const row = (await h!.pg.query<{ interaction_id: string }>(`SELECT interaction_id FROM ${NS}.action WHERE id=$1`, [actionId]))[0]!;
+    const card = h!.interactions.get(row.interaction_id)!; card.status = 'resolved'; card.outcome = 'accepted'; card.resolvedByUserId = 'board-user';
     return actionId;
   };
   for (const drift of [() => { pr.lastMergeSourceCommit = { commitId: 'b'.repeat(40) }; }, () => { pr.repository.id = 'other-id'; },
@@ -870,14 +875,15 @@ ok('exact Build replay refuses head, repository and selected-target drift, inclu
 ok('legacy pending Build replay does not infer a target, even from a single live evaluation', async () => {
   setMode(approval());
   const { pr, prId, args, queue, patches } = await buildQueuePR('ENG-455');
+  const before = patches();
   fake.evaluations.set(prId, [buildPolicy(41, 101)]);
   const { actionId } = data(await queue());
   assert.ok(actionId);
-  const legacy = { projectId: pr.repository.project.id, repository: args.repository, prId, commit: pr.lastMergeSourceCommit.commitId, evaluations: ['build-41'] };
-  await h!.pg.execute(`UPDATE ${NS}.action SET args_redacted=$2, args_hash=$3 WHERE id=$1`, [actionId, { ...legacy, project: pr.repository.project.name, reason: args.reason }, hashArgs(legacy)]);
-  assert.equal((await run('ado_pr_approval_post', { actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
-  assert.equal((await queue({ actionId, configurationId: 41 })).error, 'state_changed');
-  assert.deepEqual(patches(), []);
+  // A pending Build policy queue cannot be decided by an agent: board/approver mode both route to a human card.
+  assert.equal((await run('ado_pr_approval_post', { actionId, decision: 'approve' }, ctx(CEO))).error, 'not_an_approver_action');
+  // No human accepted the card: replaying leaves it pending, queues nothing.
+  assert.equal(data(await queue({ actionId })).status, 'awaiting_confirmation');
+  assert.deepEqual(patches(), before);
 });
 
 // ALRAA-2987 (review round 2): manual checks are read only, every pending evaluation is read again before its turn, and a requeue failure after a
