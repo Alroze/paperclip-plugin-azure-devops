@@ -321,7 +321,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
 
   /** Shared phase machinery. describe() validates and says what the human must see; execute() runs only after acceptance. */
   async function twoPhase(run: RunCtx, tool: string, actionId: string | undefined, plan: {
-    describe: () => Promise<{ issueId: string; hash: string; args: Record<string, unknown>; prompt: string; details: string }>;
+    describe: () => Promise<{ issueId: string; hash: string; args: Record<string, unknown>; prompt: string; details: string; proposalScope?: Record<string, unknown> }>;
     /** Live state again after approval: the hash must equal the approved one, and any problem refuses execution. */
     recheck: (row: ActionRow) => Promise<{ hash: string; problems?: string[] }>;
     /** `error`: the approved action was refused or only partly done. It is recorded as failed, never as applied. */
@@ -336,7 +336,9 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       // The newest attempt for the same arguments decides: reuse a live one, wait out a recent rejection, otherwise start fresh.
       // A consumed (applied) pipeline run is spent: a new proposal is a new attempt with its own approval. Other tools keep "already applied".
       // On equal timestamps an applied row sorts last, so it never masks a pending attempt created in the same instant.
-      const newest = async () => (await host.db.query<ActionRow & { created_at: Date }>(`SELECT ${ACTION_COLS},created_at FROM ${NS}.action WHERE company_id=$1 AND tool=$2 AND args_hash=$3 ORDER BY created_at DESC, (status='applied') ASC LIMIT 1`, [run.companyId, tool, d.hash]))[0];
+      const { proposalScope } = d;
+      const proposalHash = proposalScope ? hashArgs(proposalScope) : d.hash;
+      const newest = async () => (await host.db.query<ActionRow & { created_at: Date }>(`SELECT ${ACTION_COLS},created_at FROM ${NS}.action WHERE company_id=$1 AND tool=$2 AND ${proposalScope ? 'args_redacted @> $3::jsonb' : 'args_hash=$3'} ORDER BY created_at DESC, (status='applied') ASC LIMIT 1`, [run.companyId, tool, proposalScope ? JSON.stringify(proposalScope) : d.hash]))[0];
       let latest = await newest();
       // Ending an interrupted apply answers this call: the caller has to look at Azure DevOps before a new attempt is asked for.
       if (latest && await recoverClaim(run, latest)) { latest = await newest(); if (latest?.status === 'failed') closed(latest); }
@@ -366,7 +368,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       const interrupted = !!latest && latest.status !== 'applied' && ((latest.status === 'failed' && claimOf(latest).error === 'outcome_unknown') || !!latest.args_redacted.earlierAttemptInterrupted);
       if (interrupted) d.prompt += INTERRUPTED;
       const id = host.uuid();
-      const key = latest ? `${tool}:${d.hash}:${id}` : `${tool}:${d.hash}`;
+      const key = latest ? `${tool}:${proposalHash}:${id}` : `${tool}:${proposalHash}`;
       const cfg = await svc.cfg(run.companyId);
       // Approvers decide completions of pull requests, where the plugin can verify the facts. Abandon and protected pipeline runs stay with a person.
       const mode = plan.facts || (plan.agentDecides && cfg.approval.pipelineRunsByApprovers) ? cfg.approval.mode : 'board';
@@ -754,9 +756,10 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         if (kind === 'build') {
           const target = await buildNow();
           if (!target) throw new ToolError('not_ready', 'Cannot prove a unique, enabled and applicable Build target on this PR head. Use ado_pr_build_evaluations_list and select its configurationId.');
+          const { state, ...proposalScope } = target;
           const args = { ...target, project: project.name, reason };
-          return { issueId: issue.id, hash: hashArgs(target), args, prompt: `Approve: ${policyQueueAction(args)}?`,
-            details: `Evaluation: ${target.evaluationId} (${target.state}). This queues one build and does not change a policy, vote or merge.\n\nReason: ${reason || 'not given'}` };
+          return { issueId: issue.id, hash: hashArgs(target), proposalScope, args, prompt: `Approve: ${policyQueueAction(args)}?`,
+            details: `Evaluation: ${target.evaluationId} (${state}). This queues one build and does not change a policy, vote or merge.\n\nReason: ${reason || 'not given'}` };
         }
         const l = await live();
         if (l.problems.length) throw new ToolError('not_ready', `Cannot queue the build policy: ${l.problems.join('; ')}.`);

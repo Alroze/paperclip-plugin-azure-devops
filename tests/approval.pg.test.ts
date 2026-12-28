@@ -797,6 +797,22 @@ ok('exact Build mapping lists non-applicable rows across pages; a human-approved
   } finally { fake.extra = null; }
 });
 
+ok('exact Build repeats reuse the pending proposal and respect rejection across evaluation status changes', async () => {
+  setMode({ mode: 'board' });
+  const { prId, queue, patches } = await buildQueuePR('ENG-456');
+  fake.evaluations.set(prId, [buildPolicy(41, 101)]);
+  const first = data(await queue({ configurationId: 41 }));
+  assert.equal(first.status, 'awaiting_confirmation');
+
+  fake.evaluations.set(prId, [buildPolicy(41, 101, 'running')]);
+  assert.equal(data(await queue()).actionId, first.actionId);
+  const card = h!.interactions.get(first.interactionId)!;
+  card.status = 'resolved'; card.outcome = 'rejected'; card.resolvedByUserId = 'board-user';
+  assert.equal((await queue({ actionId: first.actionId })).error, 'action_rejected');
+  assert.equal((await queue({ configurationId: 41 })).error, 'recently_rejected');
+  assert.deepEqual(patches(), []);
+});
+
 ok('exact Build queue refuses malformed, missing, disabled, non-applicable, and ambiguous targets', async () => {
   setMode(approval());
   const { prId, queue, patches } = await buildQueuePR('ENG-453');
@@ -828,7 +844,8 @@ ok('exact Build replay refuses head, repository and selected-target drift, inclu
   };
   for (const drift of [() => { pr.lastMergeSourceCommit = { commitId: 'b'.repeat(40) }; }, () => { pr.repository.id = 'other-id'; },
     () => fake.evaluations.set(prId, []), () => fake.evaluations.set(prId, [buildPolicy(41, 101, 'queued', false)]),
-    () => fake.evaluations.set(prId, [buildPolicy(41, 101, 'notApplicable')]), () => fake.evaluations.set(prId, [buildPolicy(41, 102)]),
+    () => fake.evaluations.set(prId, [buildPolicy(41, 101, 'notApplicable')]), () => fake.evaluations.set(prId, [buildPolicy(41, 101, 'running')]),
+    () => fake.evaluations.set(prId, [buildPolicy(41, 102)]),
     () => fake.evaluations.set(prId, [buildPolicy(41, 101, 'queued', true, 'replacement')])]) {
     const actionId = await propose();
     drift();
