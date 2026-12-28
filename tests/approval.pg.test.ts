@@ -6,6 +6,7 @@ import { Store } from '../src/store.ts';
 import { addIssue, AUTHOR_AGENT, baseConfig, COMPANY, makeHarness, OPERATOR_AGENT, REVIEWER_AGENT, type Harness, unknownOutcome } from './test-host.ts';
 import { Service } from '../src/service.ts';
 import { makeToolRunner, settleApprovedActions } from '../src/tools/index.ts';
+import { hashArgs } from '../src/tools/gate.ts';
 import { parseConfig, validateConfig } from '../src/config.ts';
 import { NS } from '../src/namespace.ts';
 
@@ -712,7 +713,11 @@ ok("policy 'reviewers' refresh: the approver read and the dual-control card name
   assert.equal(pr.status, 'active');
 });
 
-ok('queueing a build policy is approved first, bound to the head commit, runs once, and a later attempt needs a new approval', async () => {
+const buildPolicy = (id: number, buildDefinitionId: number, status = 'queued', isEnabled = true, evaluationId = `build-${id}`) => ({
+  evaluationId, status, configuration: { id, revision: 1, isBlocking: true, isEnabled, type: { displayName: 'Build' }, settings: { buildDefinitionId, other: 'not exposed' } }, context: { other: 'not exposed' },
+});
+
+ok('queueing a single Build policy without a selection still needs approval and runs only once', async () => {
   setMode(approval({ approverAgentIds: [CEO, TECH_LEAD] }));
   const { prId } = await readyPr('ENG-450', 'alice/eng-450-policy');
   const issue = addIssue(h!, 'ENG-451', { assigneeAgentId: OPERATOR_AGENT });
@@ -722,7 +727,7 @@ ok('queueing a build policy is approved first, bound to the head commit, runs on
   // No Build policy: refused.
   fake.evaluations.set(prId, [{ status: 'approved', configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Minimum number of reviewers' } } }]);
   assert.equal((await run('ado_pr_policy_queue_apply', args, ctx3())).error, 'not_ready');
-  fake.evaluations.set(prId, [{ status: 'queued', configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' } } }]);
+  fake.evaluations.set(prId, [buildPolicy(41, 101)]);
   const before = patches();
   const first = data(await run('ado_pr_policy_queue_apply', args, ctx3()));
   assert.equal(first.status, 'awaiting_approval', JSON.stringify(first));
@@ -741,6 +746,116 @@ ok('queueing a build policy is approved first, bound to the head commit, runs on
   assert.notEqual(second.actionId, first.actionId);
   assert.equal(second.status, 'awaiting_approval');
   assert.equal(patches(), before + 1);
+});
+
+async function buildQueuePR(key: string) {
+  const { pr, prId } = await readyPr(key, `alice/${key.toLowerCase()}-build`);
+  const issue = addIssue(h!, `${key}0`, { assigneeAgentId: OPERATOR_AGENT });
+  const operator = () => { const c = ctx(OPERATOR_AGENT); h!.checkouts.set(c.runId, issue.id); return c; };
+  const args = { prId, repository: 'widgets', reason: 'run one Build policy' };
+  const queue = (over: Record<string, unknown> = {}) => run('ado_pr_policy_queue_apply', { ...args, ...over }, operator());
+  const before = fake.calls.length;
+  const patches = () => fake.calls.slice(before).filter((call) => call.method === 'PATCH' && /policy\/evaluations\//.test(call.path)).map((call) => call.path.split('/').at(-1));
+  return { pr, prId, args, queue, patches };
+}
+
+ok('exact Build mapping lists non-applicable rows across pages; a human-approved selection queues only that evaluation', async () => {
+  setMode({ mode: 'board' });
+  const { pr, prId, args, queue, patches } = await buildQueuePR('ENG-452');
+  const firstPage = [buildPolicy(41, 101), buildPolicy(42, 102, 'notApplicable')];
+  const lastPage = [buildPolicy(43, 101, 'rejected'), buildPolicy(44, 104, 'queued', false)];
+  const reviewer = { evaluationId: 'reviewers', status: 'queued', configuration: { id: 45, type: { displayName: 'Minimum number of reviewers' } } };
+  fake.extra = (method, path, query) => {
+    if (method !== 'GET' || !path.endsWith('/policy/evaluations') || !query.get('artifactId')?.endsWith(`/${prId}`)) return;
+    assert.equal(query.get('includeNotApplicable'), 'true');
+    return query.get('continuationToken') === 'next' ? { status: 200, body: { value: [...lastPage, reviewer] } }
+      : { status: 200, body: { value: firstPage }, headers: { 'x-ms-continuationtoken': 'next' } };
+  };
+  try {
+    const calls = fake.calls.length;
+    const mapped = await run('ado_pr_build_evaluations_list', { prId, repository: args.repository }, ctx(AUTHOR_AGENT));
+    assert.equal(mapped.error, undefined, JSON.stringify(mapped));
+    assert.deepEqual(data(mapped).evaluations, [...firstPage, ...lastPage].map((row) => ({ evaluationId: row.evaluationId, configurationId: row.configuration.id,
+      buildDefinitionId: row.configuration.settings.buildDefinitionId, revision: 1, enabled: row.configuration.isEnabled, state: row.status })));
+    assert.equal(data(mapped).headCommit, pr.lastMergeSourceCommit.commitId);
+    assert.ok(fake.calls.slice(calls).every((call) => call.method === 'GET'));
+    assert.equal((await queue()).error, 'not_ready');
+    const proposal = await queue({ configurationId: 43 });
+    assert.equal(data(proposal).status, 'awaiting_confirmation', JSON.stringify(proposal));
+    const { actionId, interactionId } = data(proposal);
+    const card = h!.interactions.get(interactionId)!;
+    assert.match(card.prompt, /configuration 43 \(build definition 101\)/);
+    assert.ok(card.prompt.includes(`widgets !${prId} at ${pr.lastMergeSourceCommit.commitId}`));
+    const facts = data(await run('ado_pr_approval_get', { actionId }, ctx(CEO))).queue;
+    assert.equal(facts.configurationId, 43); assert.equal(facts.buildDefinitionId, 101); assert.equal(facts.evaluationId, 'build-43');
+    assert.equal(data(await queue({ actionId })).status, 'awaiting_confirmation');
+    assert.deepEqual(patches(), []);
+    card.status = 'resolved'; card.outcome = 'accepted'; card.resolvedByUserId = 'board-user';
+    const applied = await queue({ actionId, configurationId: 41, prId: prId + 1 });
+    assert.equal(data(applied).status, 'applied', JSON.stringify(applied));
+    assert.deepEqual(patches(), ['build-43']);
+  } finally { fake.extra = null; }
+});
+
+ok('exact Build queue refuses malformed, missing, disabled, non-applicable, and ambiguous targets', async () => {
+  setMode(approval());
+  const { prId, queue, patches } = await buildQueuePR('ENG-453');
+  const target = buildPolicy(41, 101);
+  for (const configurationId of [0, 1.5, '41', null]) assert.equal((await queue({ configurationId })).error, 'bad_request');
+  for (const rows of [[buildPolicy(42, 101)], [buildPolicy(41, 101, 'queued', false)], [buildPolicy(41, 101, 'notApplicable')],
+    [buildPolicy(41, 0)], [buildPolicy(41, 101, 'unrecognized')], [target, buildPolicy(41, 102, 'notApplicable', true, 'duplicate-config')],
+    [target, buildPolicy(42, 102, 'queued', true, target.evaluationId)]]) {
+    fake.evaluations.set(prId, rows);
+    assert.equal((await queue({ configurationId: 41 })).error, 'not_ready', JSON.stringify(rows));
+  }
+  assert.deepEqual(patches(), []);
+});
+
+ok('exact Build replay refuses head, repository and selected-target drift, including drift after recheck', async () => {
+  setMode(approval());
+  const { pr, prId, queue, patches } = await buildQueuePR('ENG-454');
+  const target = buildPolicy(41, 101);
+  const originalHead = pr.lastMergeSourceCommit;
+  const originalRepoId = pr.repository.id;
+  const propose = async () => {
+    pr.lastMergeSourceCommit = originalHead; pr.repository.id = originalRepoId;
+    fake.evaluations.set(prId, [target, buildPolicy(42, 102)]);
+    const proposed = await queue({ configurationId: 41 });
+    assert.equal(data(proposed).status, 'awaiting_approval', JSON.stringify(proposed));
+    const { actionId } = data(proposed);
+    assert.equal((await run('ado_pr_approval_post', { actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
+    return actionId;
+  };
+  for (const drift of [() => { pr.lastMergeSourceCommit = { commitId: 'b'.repeat(40) }; }, () => { pr.repository.id = 'other-id'; },
+    () => fake.evaluations.set(prId, []), () => fake.evaluations.set(prId, [buildPolicy(41, 101, 'queued', false)]),
+    () => fake.evaluations.set(prId, [buildPolicy(41, 101, 'notApplicable')]), () => fake.evaluations.set(prId, [buildPolicy(41, 102)]),
+    () => fake.evaluations.set(prId, [buildPolicy(41, 101, 'queued', true, 'replacement')])]) {
+    const actionId = await propose();
+    drift();
+    assert.equal((await queue({ actionId })).error, 'state_changed');
+  }
+  const actionId = await propose();
+  let reads = 0;
+  fake.extra = (method, path) => {
+    if (method === 'GET' && path.endsWith('/policy/evaluations') && ++reads === 2) fake.evaluations.set(prId, [buildPolicy(41, 102)]);
+    return undefined;
+  };
+  try { assert.equal((await queue({ actionId })).error, 'state_changed'); }
+  finally { fake.extra = null; }
+  assert.deepEqual(patches(), []);
+});
+
+ok('legacy pending Build replay does not infer a target, even from a single live evaluation', async () => {
+  setMode(approval());
+  const { pr, prId, args, queue, patches } = await buildQueuePR('ENG-455');
+  fake.evaluations.set(prId, [buildPolicy(41, 101)]);
+  const { actionId } = data(await queue());
+  assert.ok(actionId);
+  const legacy = { projectId: pr.repository.project.id, repository: args.repository, prId, commit: pr.lastMergeSourceCommit.commitId, evaluations: ['build-41'] };
+  await h!.pg.execute(`UPDATE ${NS}.action SET args_redacted=$2, args_hash=$3 WHERE id=$1`, [actionId, { ...legacy, project: pr.repository.project.name, reason: args.reason }, hashArgs(legacy)]);
+  assert.equal((await run('ado_pr_approval_post', { actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
+  assert.equal((await queue({ actionId, configurationId: 41 })).error, 'state_changed');
+  assert.deepEqual(patches(), []);
 });
 
 // ALRAA-2987 (review round 2): manual checks are read only, every pending evaluation is read again before its turn, and a requeue failure after a

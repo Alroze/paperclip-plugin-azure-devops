@@ -81,7 +81,7 @@ export class FakeAdo {
   forceCheckFlag?: boolean;
   /** Test hook: answer a request before the built-in routes (used by the release bundle adapter test). */
   extra: ((method: string, path: string, query: URLSearchParams, body: unknown, who: string) =>
-    { status: number; body?: unknown } | undefined | Promise<{ status: number; body?: unknown } | undefined>) | null = null;
+    { status: number; body?: unknown; headers?: Record<string, string> } | undefined | Promise<{ status: number; body?: unknown; headers?: Record<string, string> } | undefined>) | null = null;
   validPats = new Set<string>(['author-pat', 'reviewer-pat']);
   clients = new Map<string, string>(); // clientId:secret -> identity id
   tokens = new Map<string, string>(); // access token -> identity id
@@ -155,7 +155,7 @@ export class FakeAdo {
     if (!who) { res.statusCode = 203; res.setHeader('content-type', 'text/html'); return void res.end('<html>sign in</html>'); }
 
     const p = path.replace(new RegExp(`^/${this.org}`), '');
-    if (this.extra) { const r = await this.extra(req.method ?? 'GET', p, url.searchParams, body, who); if (r !== undefined) return send(r.status, r.body); }
+    if (this.extra) { const r = await this.extra(req.method ?? 'GET', p, url.searchParams, body, who); if (r !== undefined) return send(r.status, r.body, r.headers); }
     if (p === '/_apis/connectionData') return send(200, { authenticatedUser: { id: who, providerDisplayName: who === 'author-bot' ? 'Paperclip Author' : 'Paperclip Reviewer' } });
     if (p === '/_apis/projects') return send(200, { count: 1, value: [{ id: this.project.id, name: this.project.name, state: 'wellFormed' }] });
     let g: RegExpExecArray | null;

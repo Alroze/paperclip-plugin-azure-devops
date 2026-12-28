@@ -16,7 +16,7 @@ import type { IssueRef } from '../host.ts';
 import { audit, CARD_PROBLEMS, identityId, readCard, requireReadableTask, requireRepo, roleAllowed, toRef, ToolError, workProductStep, type RunCtx, type ToolOut } from './common.ts';
 import { markUnsure } from '../write-outcome.ts';
 import { evaluateApproval, type ApprovalFacts } from './approval.ts';
-import { prView } from './read.ts';
+import { positiveId, prView, readBuildEvaluations } from './read.ts';
 import { armAutoComplete } from '../autocomplete/engine.ts';
 import { argsMatchFixedScope, scopeOf } from '../autocomplete/scope.ts';
 import { inStagingLightScope, lightGateCandidate } from '../gate/staging-observation.ts';
@@ -60,7 +60,8 @@ export function policyQueueAction(args: Record<string, unknown>): string {
   const target = `${neutralize(String(args.repository ?? '').slice(0, 80))} !${String(args.prId ?? '')}`;
   const commit = String(args.commit ?? '').slice(0, 7);
   if (args.policy === 'reviewers') return `refresh the reviewers policy on ${target} at ${commit}: zero and restore the reviewer identity's own ${String(args.reviewerVote ?? '')} vote, then requeue the Minimum number of reviewers evaluation`;
-  return `queue the Build policy on ${target} at ${commit}`;
+  if (!positiveId(args.configurationId) || !positiveId(args.buildDefinitionId)) return `queue the Build policy on ${target} at ${commit} (legacy action; repropose)`;
+  return `queue Build policy configuration ${args.configurationId} (build definition ${args.buildDefinitionId}) on ${target} at ${String(args.commit ?? '')} in ${neutralize(String(args.project ?? '').slice(0, 80))}`;
 }
 
 /** ALRAA-3019: a reviewer evaluation whose context is not empty, i.e. the head shape (evaluatedSourceCommit = the current head). */
@@ -274,12 +275,12 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (str(a.actionId)) { action = await load(run, str(a.actionId)!); if (!action) throw new ToolError('action_not_found', 'Unknown action'); target = { prId: num(action.args_redacted.prId), repository: str(action.args_redacted.repository), project: str(action.args_redacted.project) }; }
     if (action?.tool === 'ado_pr_policy_queue_apply') {
       const st = action.args_redacted; const mine = lc(action.agent_id) === lc(run.agentId);
-      const problems = [...(mine ? ['you proposed this action and cannot also decide it'] : []), ...(action.status !== 'awaiting_approval' ? [`the action is ${action.status.replace('_', ' ')}`] : [])];
       const reviewers = st.policy === 'reviewers';
+      const problems = [...(mine ? ['you proposed this action and cannot also decide it'] : []), ...(action.status !== 'awaiting_approval' ? [`the action is ${action.status.replace('_', ' ')}`] : []), ...(!reviewers && !positiveId(st.configurationId) ? ['this legacy action has no exact Build target; propose it again'] : [])];
       const operation = policyQueueAction(st);
       return { content: problems.length ? `Not ready: ${problems.join('; ')}.` : reviewers ? `Ready: you may decide this: ${operation}.` : 'Ready: you may decide this build policy queue.', data: { ready: problems.length === 0, missing: problems, mode: cfg.approval.mode, action: { id: action.id, status: action.status, tool: action.tool },
         queue: { project: neutralize(String(st.project ?? '').slice(0, 80)), repository: neutralize(String(st.repository ?? '').slice(0, 80)), prId: st.prId, commit: st.commit ?? null, policy: reviewers ? 'reviewers' : 'build', ...(reviewers ? { reviewerVote: st.reviewerVote ?? null, operation: neutralize(operation).slice(0, 300) } : {}),
-          ...(reviewers ? { reviewerEvaluations: Array.isArray(st.evaluations) ? st.evaluations.length : 0 } : { buildPolicies: Array.isArray(st.evaluations) ? st.evaluations.length : 0 }), reason: neutralize(String(st.reason ?? '').slice(0, 500)), proposedBy: neutralize(await agentName(run.companyId, action.agent_id)).slice(0, 60) } } };
+          ...(reviewers ? { reviewerEvaluations: Array.isArray(st.evaluations) ? st.evaluations.length : 0 } : { configurationId: st.configurationId ?? null, buildDefinitionId: st.buildDefinitionId ?? null, evaluationId: st.evaluationId ?? null, state: st.state ?? null }), reason: neutralize(String(st.reason ?? '').slice(0, 500)), proposedBy: neutralize(await agentName(run.companyId, action.agent_id)).slice(0, 60) } } };
     }
     if (action?.tool === 'ado_pipeline_run_create') {
       const st = action.args_redacted; const mine = lc(action.agent_id) === lc(run.agentId);
@@ -683,17 +684,32 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
   async function policyQueue(a0: A, run: RunCtx): Promise<ToolOut> {
     const { stored, a } = await storedArgs(run, a0);
     const cfg = await svc.cfg(run.companyId);
-    const { project, repo } = await requireRepo(svc, run.companyId, cfg, { repository: str(stored?.repository ?? a.repository), project: str(stored?.project ?? a.project) });
-    const prId = num(stored?.prId ?? a.prId); if (!prId) throw new ToolError('bad_request', 'prId is required');
     const kindRaw = str(stored?.policy ?? a.policy) ?? 'build'; if (kindRaw !== 'build' && kindRaw !== 'reviewers') throw new ToolError('bad_request', "policy must be 'build' or 'reviewers'");
     const kind: 'build' | 'reviewers' = kindRaw;
-    const typeName = kind === 'build' ? 'Build' : 'Minimum number of reviewers';
+    const { project, repo } = await requireRepo(svc, run.companyId, cfg, { repository: str(stored?.repository ?? a.repository), project: str((kind === 'build' ? stored?.projectId : stored?.project) ?? a.project) });
+    const prId = (kind === 'build' ? positiveId : num)(stored?.prId ?? a.prId); if (!prId) throw new ToolError('bad_request', 'prId is required');
+    const configurationId = positiveId(stored?.configurationId ?? a.configurationId);
+    if (!stored && a.configurationId !== undefined && (kind !== 'build' || !configurationId)) throw new ToolError('bad_request', 'configurationId must be a positive integer and is only for Build policies');
+    const buildNow = async () => {
+      if (stored && (!configurationId || !positiveId(stored.buildDefinitionId) || !str(stored.evaluationId))) return null;
+      const { pr, repoId, evaluations, evaluationIds } = await readBuildEvaluations(svc.api(run.companyId, cfg, 'author'), project.projectId, repo, prId);
+      const matches = configurationId ? evaluations.filter((row) => row.configurationId === configurationId) : evaluations;
+      const target = matches.length === 1 ? matches[0] : undefined;
+      const evaluationId = target?.evaluationId;
+      const commit = pr.lastMergeSourceCommit?.commitId;
+      if (pr.status !== 'active' || pr.isDraft || !commit || !/^[0-9a-f]{40}$/i.test(commit) || !pr.targetRefName
+        || !target?.configurationId || !target.buildDefinitionId || !evaluationId || target.enabled !== true
+        || target.state === 'notApplicable' || target.state === 'unknown'
+        || evaluationIds.filter((id) => id === evaluationId.toLowerCase()).length !== 1) return null;
+      return { ...target, evaluationId, org: cfg.organization.name, projectId: project.projectId, repoId, repository: repo, prId, commit, targetRef: pr.targetRefName };
+    };
+    const typeName = 'Minimum number of reviewers';
     // Read only: nothing is persisted and the automatic heal does not run, so proposing, refusing or re-checking writes no vote and no policy.
     const readNow = async () => {
       const snap = await svc.snapshotReadOnly(run.companyId, cfg, project, repo, prId);
       const evals = await svc.api(run.companyId, cfg, 'author').policyEvaluations(project.name, project.projectId, prId);
       // Reviewers: only the stuck state the refresh is for (queued, empty context, or exactly the current head as evaluatedSourceCommit, ALRAA-3019), the same predicate the automatic path uses. Other states get no write.
-      const builds = evals.filter((e) => e.evaluationId && e.configuration?.isEnabled !== false && (kind === 'build' ? e.configuration?.type?.displayName === typeName : isStuckReviewerEvaluation(e, snap.lastMergeSourceCommit)));
+      const builds = evals.filter((e) => e.evaluationId && e.configuration?.isEnabled !== false && isStuckReviewerEvaluation(e, snap.lastMergeSourceCommit));
       return { snap, builds };
     };
     const live = async () => {
@@ -701,9 +717,9 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       const problems: string[] = [];
       if (snap.status !== 'active') problems.push(`the pull request is ${snap.status}`);
       if (snap.isDraft) problems.push('it is a draft');
-      if (!builds.length) problems.push(kind === 'build' ? 'it has no enabled Build policy' : 'it has no queued Minimum number of reviewers evaluation without context, or showing the current head as its only context (nothing is stuck)');
+      if (!builds.length) problems.push('it has no queued Minimum number of reviewers evaluation without context, or showing the current head as its only context (nothing is stuck)');
       // ALRAA-3019: the queued reviewer evaluations that show the current head as their only context (the head shape).
-      const headShape = kind === 'reviewers' ? builds.filter(isHeadShape) : [];
+      const headShape = builds.filter(isHeadShape);
       // Reviewers: the refresh moves the reviewer identity's own vote, so that vote (5 or 10, on this head) is the precondition and part of the hash.
       let ownVote: number | null = null;
       let me = '';
@@ -722,7 +738,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       }
       // The head-shape ids enter the hash only when there are some, so the hash of the empty-context shape is unchanged.
       const headIds = headShape.map((e) => e.evaluationId).sort();
-      const hash = hashArgs({ projectId: project.projectId, repository: snap.repoName, prId, commit: snap.lastMergeSourceCommit, evaluations: builds.map((e) => e.evaluationId).sort(), ...(kind === 'build' ? {} : { policy: kind, reviewerVote: ownVote }), ...(headIds.length ? { onHead: headIds } : {}) });
+      const hash = hashArgs({ projectId: project.projectId, repository: snap.repoName, prId, commit: snap.lastMergeSourceCommit, evaluations: builds.map((e) => e.evaluationId).sort(), policy: 'reviewers', reviewerVote: ownVote, ...(headIds.length ? { onHead: headIds } : {}) });
       return { snap, builds, problems, hash, ownVote, reviewerId: me };
     };
     return twoPhase(run, 'ado_pr_policy_queue_apply', str(a.actionId), {
@@ -735,23 +751,36 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         if (given && ((issue as IssueRef).assigneeAgentId !== run.agentId || (issue as IssueRef).status !== 'in_progress')) throw new ToolError('issue_not_yours', 'issueId must be an in-progress issue assigned to you');
         const reason = neutralize(String(a.reason ?? '').slice(0, 500));
         if (cfg.approval.mode !== 'board' && cfg.approval.pipelineRunsByApprovers && !reason.trim()) throw new ToolError('bad_request', 'Queueing a build policy needs a reason: the approver decides on it');
+        if (kind === 'build') {
+          const target = await buildNow();
+          if (!target) throw new ToolError('not_ready', 'Cannot prove a unique, enabled and applicable Build target on this PR head. Use ado_pr_build_evaluations_list and select its configurationId.');
+          const args = { ...target, project: project.name, reason };
+          return { issueId: issue.id, hash: hashArgs(target), args, prompt: `Approve: ${policyQueueAction(args)}?`,
+            details: `Evaluation: ${target.evaluationId} (${target.state}). This queues one build and does not change a policy, vote or merge.\n\nReason: ${reason || 'not given'}` };
+        }
         const l = await live();
         if (l.problems.length) throw new ToolError('not_ready', `Cannot queue the build policy: ${l.problems.join('; ')}.`);
-        const names = l.builds.map((e) => neutralize(String((e.configuration?.settings as Record<string, unknown> | undefined)?.displayName ?? 'Build').slice(0, 80)));
         return { issueId: issue.id, hash: l.hash,
-          args: { projectId: project.projectId, project: project.name, repository: l.snap.repoName, prId, commit: l.snap.lastMergeSourceCommit, evaluations: l.builds.map((e) => e.evaluationId), reason, ...(kind === 'build' ? {} : { policy: kind, reviewerVote: l.ownVote }) },
-          prompt: kind === 'build' ? `Queue the build policy on ${l.snap.repoName} !${prId}?` : `Refresh the reviewers policy on ${l.snap.repoName} !${prId}?`,
-          details: `Pull request **${l.snap.repoName} !${prId}** at commit \`${l.snap.lastMergeSourceCommit.slice(0, 12)}\`. ${kind === 'build'
-            ? `This starts the Build policy run(s): ${names.join(', ')}. It does not change a policy, vote or merge.`
-            : `This zeroes and then restores the reviewer identity's own ${l.ownVote} vote on this pull request (about 2 seconds at 0), then asks Azure DevOps to evaluate the pending ${typeName} policy again. It never changes another reviewer's vote, and it does not merge.`}\n\nReason: ${reason || 'not given'}` };
+          args: { projectId: project.projectId, project: project.name, repository: l.snap.repoName, prId, commit: l.snap.lastMergeSourceCommit, evaluations: l.builds.map((e) => e.evaluationId), reason, policy: kind, reviewerVote: l.ownVote },
+          prompt: `Refresh the reviewers policy on ${l.snap.repoName} !${prId}?`,
+          details: `Pull request **${l.snap.repoName} !${prId}** at commit \`${l.snap.lastMergeSourceCommit.slice(0, 12)}\`. This zeroes and then restores the reviewer identity's own ${l.ownVote} vote on this pull request (about 2 seconds at 0), then asks Azure DevOps to evaluate the pending ${typeName} policy again. It never changes another reviewer's vote, and it does not merge.\n\nReason: ${reason || 'not given'}` };
       },
-      recheck: async () => { const l = await live(); return { hash: l.hash, problems: l.problems }; },
+      recheck: async () => {
+        if (kind === 'build') { const target = await buildNow(); return { hash: target ? hashArgs(target) : '' }; }
+        const l = await live(); return { hash: l.hash, problems: l.problems };
+      },
       execute: async (row) => {
-        const l = await live(); const api = svc.api(run.companyId, cfg, 'author'); const out: Array<{ evaluationId: string; before: string | null; after: string | null; refresh?: string; requeue?: 'failed' }> = [];
+        const api = svc.api(run.companyId, cfg, 'author');
         if (kind === 'build') {
-          for (const e of l.builds) { const r = await api.requeuePolicyEvaluation(project.name, e.evaluationId!); out.push({ evaluationId: e.evaluationId!, before: e.status ?? null, after: r?.status ?? null }); }
-          return { summary: `Build policy queued on ${l.snap.repoName} !${prId}.`, data: { prId, commit: l.snap.lastMergeSourceCommit, evaluations: out } };
+          const evaluationId = str(row.args_redacted.evaluationId)!;
+          const done = await api.requeuePolicyEvaluation(project.projectId, evaluationId, async () => {
+            const target = await buildNow();
+            if (!target || target.evaluationId !== evaluationId || hashArgs(target) !== row.args_hash) throw new ToolError('state_changed', 'The PR head or selected Build policy changed after approval; propose it again');
+          });
+          const { commit, state, buildDefinitionId } = row.args_redacted;
+          return { summary: `Build policy configuration ${configurationId} queued on ${repo} !${prId}.`, data: { prId, commit, configurationId, buildDefinitionId, evaluations: [{ evaluationId, before: state, after: done?.status ?? null }] } };
         }
+        const l = await live(); const out: Array<{ evaluationId: string; before: string | null; after: string | null; refresh?: string; requeue?: 'failed' }> = [];
         // Reviewers: the approved tuple (head, pending evaluations, the reviewer's own 5 or 10 vote) must be exactly what the approver saw, read again
         // here. Any other state writes nothing. The approved vote is carried into the service guard, which writes only while the vote still reads it.
         if (l.problems.length || (l.ownVote !== 5 && l.ownVote !== 10)) {

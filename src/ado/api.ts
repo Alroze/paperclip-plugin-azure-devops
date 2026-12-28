@@ -123,9 +123,25 @@ export class AdoApi {
   async policyEvaluations(project: string, projectId: string, prId: number): Promise<AdoPolicyEvaluation[]> {
     return list<AdoPolicyEvaluation>(await this.c.get('policy/evaluations', { artifactId: `vstfs:///CodeReview/CodeReviewId/${projectId}/${prId}` }, project, { apiVersion: '7.1-preview.1' }));
   }
+  async allPolicyEvaluations(projectId: string, prId: number): Promise<AdoPolicyEvaluation[]> {
+    const rows: AdoPolicyEvaluation[] = [];
+    const seen = new Set<string>();
+    let continuationToken: string | undefined;
+    do {
+      const { data, headers } = await this.c.request('GET', 'policy/evaluations', { project: projectId, apiVersion: '7.1-preview.1', query: { artifactId: `vstfs:///CodeReview/CodeReviewId/${projectId}/${prId}`, includeNotApplicable: true, continuationToken } });
+      for (const row of strictValues(data)) {
+        text(record(record(record(row).configuration).type).displayName);
+        rows.push(row as AdoPolicyEvaluation);
+      }
+      continuationToken = headers.get('x-ms-continuationtoken') || undefined;
+      if (continuationToken && (seen.has(continuationToken) || seen.size >= 99)) shape();
+      if (continuationToken) seen.add(continuationToken);
+    } while (continuationToken);
+    return rows;
+  }
   /** Asks Azure DevOps to evaluate a policy again (for a build policy: queue its pipeline on the current head). */
-  async requeuePolicyEvaluation(project: string, evaluationId: string) {
-    return (await this.c.request<{ status?: string; evaluationId?: string }>('PATCH', `policy/evaluations/${encodeURIComponent(evaluationId)}`, { project, apiVersion: '7.1-preview.1' })).data;
+  async requeuePolicyEvaluation(project: string, evaluationId: string, beforeSend?: () => Promise<void>) {
+    return (await this.c.request<{ status?: string; evaluationId?: string }>('PATCH', `policy/evaluations/${encodeURIComponent(evaluationId)}`, { project, apiVersion: '7.1-preview.1', beforeSend })).data;
   }
   /**
    * The identity that pushed `expectedHead` to `refName` (full ref name) in this repository, when the newest push to that ref is such a push; otherwise null.
