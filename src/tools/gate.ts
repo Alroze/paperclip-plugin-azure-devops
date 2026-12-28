@@ -703,7 +703,11 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         || !target?.configurationId || !target.buildDefinitionId || !evaluationId || target.enabled !== true
         || target.state === 'notApplicable' || target.state === 'unknown'
         || evaluationIds.filter((id) => id === evaluationId.toLowerCase()).length !== 1) return null;
-      return { ...target, evaluationId, org: cfg.organization.name, projectId: project.projectId, repoId, repository: repo, prId, commit, targetRef: pr.targetRefName };
+      return { ...target, evaluationId, org: cfg.organization.name, projectId: project.projectId, repoId, prId, commit, targetRef: pr.targetRefName };
+    };
+    const buildHashForReplay = (target: NonNullable<Awaited<ReturnType<typeof buildNow>>>, row: ActionRow) => {
+      const hash = hashArgs(target);
+      return hash === row.args_hash ? hash : hashArgs({ ...target, repository: repo });
     };
     const typeName = 'Minimum number of reviewers';
     // Read only: nothing is persisted and the automatic heal does not run, so proposing, refusing or re-checking writes no vote and no policy.
@@ -757,7 +761,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
           const target = await buildNow();
           if (!target) throw new ToolError('not_ready', 'Cannot prove a unique, enabled and applicable Build target on this PR head. Use ado_pr_build_evaluations_list and select its configurationId.');
           const { state, ...proposalScope } = target;
-          const args = { ...target, project: project.name, reason };
+          const args = { ...target, repository: repo, project: project.name, reason };
           return { issueId: issue.id, hash: hashArgs(target), proposalScope, args, prompt: `Approve: ${policyQueueAction(args)}?`,
             details: `Evaluation: ${target.evaluationId} (${state}). This queues one build and does not change a policy, vote or merge.\n\nReason: ${reason || 'not given'}` };
         }
@@ -768,8 +772,8 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
           prompt: `Refresh the reviewers policy on ${l.snap.repoName} !${prId}?`,
           details: `Pull request **${l.snap.repoName} !${prId}** at commit \`${l.snap.lastMergeSourceCommit.slice(0, 12)}\`. This zeroes and then restores the reviewer identity's own ${l.ownVote} vote on this pull request (about 2 seconds at 0), then asks Azure DevOps to evaluate the pending ${typeName} policy again. It never changes another reviewer's vote, and it does not merge.\n\nReason: ${reason || 'not given'}` };
       },
-      recheck: async () => {
-        if (kind === 'build') { const target = await buildNow(); return { hash: target ? hashArgs(target) : '' }; }
+      recheck: async (row) => {
+        if (kind === 'build') { const target = await buildNow(); return { hash: target ? buildHashForReplay(target, row) : '' }; }
         const l = await live(); return { hash: l.hash, problems: l.problems };
       },
       execute: async (row) => {
@@ -778,7 +782,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
           const evaluationId = str(row.args_redacted.evaluationId)!;
           const done = await api.requeuePolicyEvaluation(project.projectId, evaluationId, async () => {
             const target = await buildNow();
-            if (!target || target.evaluationId !== evaluationId || hashArgs(target) !== row.args_hash) throw new ToolError('state_changed', 'The PR head or selected Build policy changed after approval; propose it again');
+            if (!target || target.evaluationId !== evaluationId || buildHashForReplay(target, row) !== row.args_hash) throw new ToolError('state_changed', 'The PR head or selected Build policy changed after approval; propose it again');
           });
           const { commit, state, buildDefinitionId } = row.args_redacted;
           return { summary: `Build policy configuration ${configurationId} queued on ${repo} !${prId}.`, data: { prId, commit, configurationId, buildDefinitionId, evaluations: [{ evaluationId, before: state, after: done?.status ?? null }] } };

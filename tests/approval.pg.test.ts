@@ -797,19 +797,24 @@ ok('exact Build mapping lists non-applicable rows across pages; a human-approved
   } finally { fake.extra = null; }
 });
 
-ok('exact Build repeats reuse the pending proposal and respect rejection across evaluation status changes', async () => {
+ok('exact Build repeats reuse the pending proposal and respect rejection across repository aliases and evaluation states', async () => {
   setMode({ mode: 'board' });
-  const { prId, queue, patches } = await buildQueuePR('ENG-456');
+  const { pr, prId, queue, patches } = await buildQueuePR('ENG-456');
+  const repositories = ['widgets', 'WIDGETS', pr.repository.id];
   fake.evaluations.set(prId, [buildPolicy(41, 101)]);
   const first = data(await queue({ configurationId: 41 }));
   assert.equal(first.status, 'awaiting_confirmation');
 
   fake.evaluations.set(prId, [buildPolicy(41, 101, 'running')]);
-  assert.equal(data(await queue()).actionId, first.actionId);
+  for (const repository of repositories) assert.equal(data(await queue({ repository }))?.actionId, first.actionId, repository);
   const card = h!.interactions.get(first.interactionId)!;
   card.status = 'resolved'; card.outcome = 'rejected'; card.resolvedByUserId = 'board-user';
   assert.equal((await queue({ actionId: first.actionId })).error, 'action_rejected');
-  assert.equal((await queue({ configurationId: 41 })).error, 'recently_rejected');
+  for (const repository of repositories) assert.equal((await queue({ repository, configurationId: 41 })).error, 'recently_rejected', repository);
+  fake.evaluations.set(prId, [buildPolicy(41, 101, 'running'), buildPolicy(42, 101)]);
+  const distinct = data(await queue({ repository: pr.repository.id, configurationId: 42 }));
+  assert.equal(distinct.status, 'awaiting_confirmation');
+  assert.notEqual(distinct.actionId, first.actionId);
   assert.deepEqual(patches(), []);
 });
 
