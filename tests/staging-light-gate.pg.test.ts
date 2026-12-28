@@ -382,7 +382,7 @@ test('TechLead minimum vote and later veto are enforced on the same head', async
   greenReview(f.pr);
   f.pr.reviewers = [];
   await tick(f.args.prId);
-  assert.equal((await state(f.args.prId)).reason_code, 'verdict_missing');
+  assert.equal((await state(f.args.prId)).reason_code, 'unresolved_review');
   assert.equal(patches().length, 0);
 });
 

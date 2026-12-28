@@ -52,7 +52,7 @@ const good = (over: Partial<ReadyFacts> = {}): ReadyFacts => ({
   approval: cfgWith({}).approval,
   requiredFunctions: ['security'], armedBy: AUTHOR, threads: 0, labels: [], issue: { status: 'in_progress', assigneeAgentId: AUTHOR },
   authorized: true, linked: true, policiesReadable: true,
-  dailyUsed: 0, dailyMax: 10, capCheck: true, ...over,
+  dailyUsed: 0, dailyMax: 10, capCheck: true, unresolved: false, ...over,
 });
 const codes = (f: ReadyFacts) => readiness(f).code;
 
@@ -211,6 +211,8 @@ for (const phase of ['readiness', 'send guard'] as const) {
           authorityAndVerdicts: async () => ({
             prAuthorId: authorId(), exactLinkAuthors: await exactPrLinkAuthors(), authors: currentAuthors(), verdicts: asVerdicts(),
           }),
+          hasUnresolvedReviewMarker: async () => false,
+          claimReviewDispatch: async () => async () => {},
           verdictsFor, audit,
         },
       } as unknown as Service;

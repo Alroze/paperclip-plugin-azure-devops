@@ -1,4 +1,5 @@
 // SQL for the plugin schema. Every statement is company scoped. The schema name is derived once (namespace.ts).
+import { randomUUID } from 'node:crypto';
 import type { Db } from './host.ts';
 import { NS } from './namespace.ts';
 import { pgTextArray } from './pg-array.ts';
@@ -17,6 +18,8 @@ export interface ReleaseTuple { companyId: string; releaseIssueId: string; sourc
 export interface ReleaseVerdictRow extends ReleaseTuple { id: string; fn: string; agentId: string; vote: number; summaryRedacted: string; runId: string | null; createdAt: string }
 
 const iso = (v: unknown): string | null => (v instanceof Date ? v.toISOString() : typeof v === 'string' ? v : null);
+const reviewMarkerPrefix = (companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string) =>
+  `unresolved-review:${companyId}:${org}:${projectId}:${repoId}:${prId}:${commit}:`.toLowerCase();
 
 function prFromRow(r: Record<string, unknown>): PrRow {
   return {
@@ -268,6 +271,50 @@ export class Store {
   /** True when the key was already recorded for the company. Does not record it. */
   async seen(companyId: string, key: string): Promise<boolean> {
     return (await this.db.query<{ one: number }>(`SELECT 1 AS one FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 LIMIT 1`, [companyId, key])).length > 0;
+  }
+
+  /** Record an unresolved-review marker before provider write. Survives restart. Includes run identity for per-operation isolation. */
+  async markUnresolvedReview(companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string, operationId: string): Promise<boolean> {
+    const fence = reviewMarkerPrefix(companyId, org, projectId, repoId, prId, commit);
+    const release = await this.claimReviewFence(companyId, fence);
+    if (!release) return false;
+    try {
+      return await this.once(companyId, fence + operationId, new Date().toISOString(), 'reviewer-write', 'pending');
+    } finally { await release(); }
+  }
+
+  private async claimReviewFence(companyId: string, fence: string): Promise<(() => Promise<void>) | null> {
+    const token = randomUUID();
+    if (!(await this.once(companyId, fence, new Date().toISOString(), 'review-dispatch', token))) return null;
+    return async () => {
+      await this.db.execute(`DELETE FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 AND owner='review-dispatch' AND outcome=$3`, [companyId, fence, token]);
+    };
+  }
+
+  async claimReviewDispatch(companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string): Promise<(() => Promise<void>) | null> {
+    const release = await this.claimReviewFence(companyId, reviewMarkerPrefix(companyId, org, projectId, repoId, prId, commit));
+    if (!release) return null;
+    let allowed = false;
+    try {
+      allowed = !(await this.hasUnresolvedReviewMarker(companyId, org, projectId, repoId, prId, commit));
+      return allowed ? release : null;
+    } finally {
+      if (!allowed) await release();
+    }
+  }
+
+  /** Check if unresolved-review marker exists for this PR/commit (matches any pending marker for canonical PR/head). */
+  async hasUnresolvedReviewMarker(companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string): Promise<boolean> {
+    const prefix = reviewMarkerPrefix(companyId, org, projectId, repoId, prId, commit);
+    const rows = await this.db.query(`SELECT 1 FROM ${NS}.effect WHERE company_id=$1 AND owner='reviewer-write' AND outcome='pending' AND starts_with(effect_key,$2) LIMIT 1`, [companyId, prefix]);
+    return rows.length > 0;
+  }
+
+  /** Clear the unresolved-review marker for the current operation only. */
+  async clearUnresolvedReviewMarker(companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string, operationId: string): Promise<void> {
+    const key = reviewMarkerPrefix(companyId, org, projectId, repoId, prId, commit) + operationId;
+    await this.db.execute(
+      `DELETE FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 AND owner='reviewer-write' AND outcome='pending'`, [companyId, key]);
   }
   async forget(companyId: string, key: string): Promise<void> { await this.db.execute(`DELETE FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [companyId, key]); }
   /** Release an unconfirmed claim only if its timestamp and owner both match. */

@@ -529,6 +529,11 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (!STRATEGIES.includes(strategy)) throw new ToolError('bad_request', `mergeStrategy must be one of ${STRATEGIES.join(', ')}`);
     const opts = { mergeStrategy: strategy, deleteSourceBranch: stored ? stored.deleteSourceBranch !== false : a.deleteSourceBranch !== false, transitionWorkItems: stored ? stored.transitionWorkItems === true : a.transitionWorkItems === true };
     const current = (id: number) => svc.syncPr(run.companyId, cfg, project, repo, id, 'gate:ado_pr_complete_apply');
+    const rejectUnresolvedReview = async (snap: PrSnapshot) => {
+      if (await svc.store.hasUnresolvedReviewMarker(run.companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit)) {
+        throw new ToolError('not_ready', `An unresolved review write is pending on commit ${snap.lastMergeSourceCommit.slice(0, 7)}.`);
+      }
+    };
     const approvedFields = (snap: Awaited<ReturnType<typeof current>>['snap']) => ({ prId: snap.prId, repository: snap.repoName, project: snap.projectName, strategy, deleteSourceBranch: opts.deleteSourceBranch, transitionWorkItems: opts.transitionWorkItems, target: snap.targetRef, commit: snap.lastMergeSourceCommit, protectedTarget: project.protectedBranches.includes(snap.targetRef) });
     return twoPhase(run, 'ado_pr_complete_apply', str(a.actionId), {
       facts: async () => { const { snap, links } = await current(prId); return evaluateApproval(svc, run.companyId, cfg, project, snap, links, { proposerId: run.agentId }); },
@@ -545,6 +550,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         if (!isOperator && !linkAuthors.some((id) => id.toLowerCase() === run.agentId.toLowerCase())) throw new ToolError('role_denied', 'Only an operator, or the agent that authored this pull request, may propose completing it');
         const problems = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
         if (problems.length) throw new ToolError('not_ready', `Not ready to complete: ${problems.join('; ')}.`);
+        await rejectUnresolvedReview(snap);
         const hashed = approvedFields(snap);
         const issueId = await issueFor(run, links);
         const reason = neutralize(String(a.reason ?? '').slice(0, 500));
@@ -557,6 +563,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         const problems = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
         // Verdicts and the gate are keyed by commit: a push after approval empties them, so approved code is exactly what gets merged.
         if (row.gate_mode !== 'board') problems.push(...(await evaluateApproval(svc, run.companyId, cfg, project, snap, links, { proposerId: row.agent_id })).missing);
+        else await rejectUnresolvedReview(snap);
         return { hash: hashArgs(approvedFields(snap)), problems };
       },
       execute: async (row) => {
@@ -564,7 +571,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         // The merge is of the commit that was approved. Azure DevOps refuses it if the branch moved; so do we, before asking.
         const approved = str(row.args_redacted.commit);
         if (!approved || approved !== snap.lastMergeSourceCommit) throw new ToolError('state_changed', 'The pull request has a new commit since it was approved; propose it again');
-        const beforeSend = argsMatchFixedScope(cfg, snap.projectName, snap.repoName) ? async () => {
+        const checkScope = argsMatchFixedScope(cfg, snap.projectName, snap.repoName) ? async () => {
           // A pre-existing legacy action can race activation or a retarget in this repository.
           const liveCfg = await svc.cfg(run.companyId);
           if (!stagingLightGateOf(liveCfg).enabled) return;
@@ -579,7 +586,17 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
             throw new ToolError('state_changed', 'The pull request repository or target changed after approval.');
           }
         } : undefined;
-        const done = await svc.api(run.companyId, cfg, 'author').completePr(snap.projectId, snap.repoId, prId, approved, opts, beforeSend);
+        const dispatch: { release?: () => Promise<void> } = {};
+        const beforeSend = async () => {
+          if (checkScope) await checkScope();
+          const release = await svc.store.claimReviewDispatch(run.companyId, snap.org, snap.projectId, snap.repoId, snap.prId, approved);
+          if (!release) {
+            throw new ToolError('not_ready', `An unresolved review write or merge dispatch is pending on commit ${approved.slice(0, 7)}.`);
+          }
+          dispatch.release = release;
+        };
+        const done = await svc.api(run.companyId, cfg, 'author').completePr(snap.projectId, snap.repoId, prId, approved, opts, beforeSend)
+          .finally(async () => { await dispatch.release?.().catch(() => host.log.error('could not release merge dispatch fence', { prId })); });
         const after = await current(prId);
         return { summary: `Pull request !${prId} ${done.status === 'completed' ? 'was completed' : 'completion was queued (' + done.status + ')'}.`, data: { prStatus: done.status, ...prView(after.snap, false) } };
       },
