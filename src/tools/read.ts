@@ -12,6 +12,7 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v 
 const bool = (v: unknown): boolean => v === true;
 const short = (s: string, n = 120): string => neutralize(s.replace(/\s+/g, ' ').slice(0, n));
 export const positiveId = (v: unknown): number | null => typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : null;
+export const isBuildEvaluationState = (v: unknown): v is string => typeof v === 'string' && ['queued', 'running', 'approved', 'rejected', 'broken', 'notApplicable'].some((state) => state.toLowerCase() === v.toLowerCase());
 
 export async function readBuildEvaluations(api: AdoApi, projectId: string, repo: string, prId: number) {
   const rows = await api.allPolicyEvaluations(projectId, prId);
@@ -27,7 +28,7 @@ export async function readBuildEvaluations(api: AdoApi, projectId: string, repo:
     buildDefinitionId: positiveId(row.configuration?.settings?.buildDefinitionId),
     revision: positiveId(row.configuration?.revision),
     enabled: typeof row.configuration?.isEnabled === 'boolean' ? row.configuration.isEnabled : null,
-    state: ['queued', 'running', 'approved', 'rejected', 'broken', 'notApplicable'].find((state) => state.toLowerCase() === str(row.status)?.toLowerCase()) ?? 'unknown',
+    state: isBuildEvaluationState(row.status) ? row.status : 'unknown',
   }));
   return { pr, repoId, evaluations, evaluationIds: rows.map((row) => typeof row.evaluationId === 'string' ? row.evaluationId.toLowerCase() : null) };
 }

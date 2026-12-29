@@ -1177,6 +1177,29 @@ ok('Build background settle: a verified human acceptance with unreadable 2xx rep
   } finally { fake.bodyReadFailures = 0; }
 });
 
+ok('Build background settle: a nonblank unrecognized PATCH status is uncertain, terminal, and never retried', async () => {
+  const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
+  decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user' });
+  fake.extra = (method, path) => method === 'PATCH' && /policy\/evaluations\//.test(path) ? { status: 200, body: { status: 'mystery' } } : undefined;
+  try {
+    assert.equal(await settleApprovedActions(svc, run), 1);
+    const terminal = await rowOf(p.actionId);
+    assert.equal(terminal.status, 'failed');
+    assert.equal(terminal.result?.error, 'outcome_unknown');
+    assert.deepEqual(p.patches(), ['build-41'], 'one PATCH and no fallback or retry');
+    const issueId = (await h!.pg.query<{ issue_id: string }>(`SELECT issue_id FROM ${NS}.action WHERE id=$1`, [p.actionId]))[0]!.issue_id;
+    const notice = h!.issues.get(issueId)!.comments.at(-1) ?? '';
+    assert.match(notice, /approved Azure DevOps action has an unknown outcome/i);
+    assert.doesNotMatch(notice, /applied|not applied|could not be applied/i);
+    assert.equal((await unknownOutcome(p.queue({ actionId: p.actionId }))).error, 'outcome_unknown');
+    assert.deepEqual(p.patches(), ['build-41'], 'terminal replay writes nothing');
+    const fresh = data(await p.queue({ configurationId: 41 }));
+    assert.equal(fresh.status, 'awaiting_confirmation');
+    assert.equal(p.patches().length, 1, 'fresh proposal writes nothing before approval');
+    assert.match((await cardOf(fresh.actionId)).prompt, /earlier attempt was interrupted and its outcome is unknown/i);
+  } finally { fake.extra = null; }
+});
+
 ok('Build acceptance: a 2xx PATCH whose body read drops the connection is unknown, one attempt, no fallback', async () => {
   const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
   decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user' });
