@@ -353,8 +353,12 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       if (latest && await recoverClaim(run, latest)) { latest = await newest(); if (latest?.status === 'failed') closed(latest); }
       if (latest && isBuildQueue(tool, latest.args_redacted)) {
         const marker = await host.db.query(`SELECT 1 AS x FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${latest.id}`]);
-        if (marker.length && UNDECIDED.includes(latest.status)) {
-          if (!(await endUnknown(run, latest, { from: UNDECIDED }))) return overtaken(run, latest.id);
+        if (marker.length && [...UNDECIDED, 'rejected', 'expired'].includes(latest.status)) {
+          const at = (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${latest.id}`]))[0]?.at;
+          if (at && host.now() - new Date(at).getTime() < ABANDONED_MS && UNDECIDED.includes(latest.status)) {
+            return { content: 'This action is already being applied.', data: { actionId: latest.id, status: 'applying' } };
+          }
+          if (!(await endUnknown(run, latest, { from: [...UNDECIDED, 'rejected', 'expired'] }))) return overtaken(run, latest.id);
           markUnsure(); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME);
         }
       }
@@ -430,7 +434,15 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (row.agent_id.toLowerCase() !== run.agentId.toLowerCase()) throw new ToolError('action_not_yours', 'This action was proposed by another agent');
     const build = isBuildQueue(tool, row.args_redacted);
     const marker = build ? (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0] : undefined;
-    if (marker && !running.has(claimOf(row).claim ?? '')) {
+    const activeClaim = claimOf(row).claim;
+    if (row.status === 'applying' && activeClaim && running.has(activeClaim)) {
+      return { content: 'This action is already being applied.', data: { actionId: row.id, status: 'applying' } };
+    }
+    if (marker && !running.has(activeClaim ?? '')) {
+      const markerAge = host.now() - new Date(marker.at).getTime();
+      if (markerAge < ABANDONED_MS && ['approved', 'awaiting_confirmation', 'escalated', 'applying'].includes(row.status)) {
+        return { content: 'This action is already being applied.', data: { actionId: row.id, status: 'applying' } };
+      }
       if (!(await endUnknown(run, row, { from: [...UNDECIDED, 'rejected', 'expired', 'applying'] }))) return overtaken(run, row.id);
       markUnsure(); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME);
     }

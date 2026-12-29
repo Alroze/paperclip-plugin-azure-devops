@@ -1,17 +1,33 @@
-# ALR-1192 follow-up candidate evidence
+# ALR-1192 local correction evidence
 
-Base: `ba019122d3013dc42633f2dca46a5c7817be3813` (parent `66946c7412963b72d0f7163200dc1fbed66853bd`).
+Base and required parent: `ece70195aa994b442147867ccb04eb3c4704a397`.
 
-Changes: Build apply markers are selected for background settlement even after expiry and settled before card/retirement checks; Build marker checks now precede replay terminal decisions and proposal replacement; the independent Board requeue action requires an explicit evaluation and refuses Build evaluations; the mismatch-path marker lookup is Build-only.
+## Correction and evidence
 
-Validation (Node v24.24.0, npm 11.21.3; existing dependencies):
+- `src/tools/gate.ts`: Build marker handling now precedes closed/reported/expiry/provenance/drift paths. A recent marker holds an undecided action as in-flight; an abandoned marker or a terminal rejected/expired row becomes durable `outcome_unknown`. Direct replay also returns the applying state to a claim still owned by an active local call instead of retiring/replaying it.
+- `src/tools/index.ts`: background selection includes Build actions with apply markers despite expiry or the 24-hour approval query limit, while retaining the Build-only restriction. Marker-bearing rows go through the gate before card-read or reported-card retirement checks.
+- `src/board-policy-requeue.ts`, `src/worker.ts`: the independent Board requeue route delegates to a single-evaluation guard; it refuses a selected Build evaluation before PATCH, while the selected non-Build route remains available. It still requires `evaluationId` and does not restore fan-out.
+- `tests/approval.pg.test.ts`: added host-clock 14/16-minute controls; active-owner concurrency; genuine unresolved, unreadable and expired background rows; approval-age exclusion; terminal rejection/expiry plus reported marker; drift and replacement controls; and the Board Build refusal/non-Build positive mock. Existing exact-target/human-approval, reviewer, non-Build, and zero-write controls remain in the suite.
 
-- `npm run typecheck` — exit 0, `tsc --noEmit`, no diagnostics.
-- `node --test --test-concurrency=1 tests/approval.pg.test.ts` — 86 tests, 86 pass, 0 fail.
-- `node --test --test-concurrency=1 tests/reviewer-heal.pg.test.ts` — 43 tests, 43 pass, 0 fail.
-- `node --test --test-concurrency=1 tests/autocomplete.pg.test.ts tests/flows.pg.test.ts tests/units.test.ts` — 115 tests, 115 pass, 0 fail.
-- `git diff --check` — exit 0, no diagnostics.
+The tests assert no additional provider PATCH for refused or duplicate retries and no new confirmation card for a refused replacement. No reason-validation scope was expanded. Exact-target selection and the human-approval gate remain unchanged.
 
-The existing approval tests cover exact-target Build approvals and legacy marker handling; the reviewer suite confirms no automatic Build retry. The requested independent additions for expired/unresolved/unreadable-card settlement, proposal replacement and 14/16-minute marker combinations, and a mock of the disabled Board route were not added in this follow-up. Runtime reason type/length validation also remains unresolved (current coercion/truncation behavior is unchanged). These are explicit evidence gaps; passing totals above do not establish those scenarios.
+## Validation
 
-No external service, provider, PR, CI, or deployment action was taken. Existing untracked review reports were excluded from the commit.
+Run in the required worktree with its existing dependencies. Exact commands and raw TAP totals:
+
+| Exact command | Raw result |
+|---|---|
+| `npm run typecheck` | `tsc --noEmit`; no diagnostics; exit 0. |
+| `node --test --test-concurrency=1 tests/approval.pg.test.ts` | `tests 92; suites 0; pass 92; fail 0; cancelled 0; skipped 0; todo 0`. |
+| `node --test --test-concurrency=1 tests/reviewer-heal.pg.test.ts` | `tests 43; suites 0; pass 43; fail 0; cancelled 0; skipped 0; todo 0`. |
+| `node --test --test-concurrency=1 tests/autocomplete.pg.test.ts tests/flows.pg.test.ts tests/units.test.ts` | `tests 115; suites 0; pass 115; fail 0; cancelled 0; skipped 0; todo 0`. |
+
+A deprecation warning about overlapping `client.query()` appeared during the autocomplete/flows/units command; all 115 tests passed. The full repository test suite was not run.
+
+## Boundaries and provenance
+
+- The starting HEAD was exactly `ece70195aa994b442147867ccb04eb3c4704a397`; preserved pre-existing untracked reports were not modified.
+- `/home/paperclip/bin/code-graph --help`, `affected src/tools/gate.ts src/tools/index.ts src/worker.ts`, and `outline src/tools/gate.ts src/tools/index.ts src/worker.ts` were used before broad source reads. Their gate/import/test paths were confirmed against the source and local mocked tests.
+- Worker/session/model for this execution: session `ses_d3ef530d3ffecOwNcosZn8Cfir`; model `orca-developer-secure` (`omniroute/orca-developer-secure`).
+- Validation is synthetic/local only. No live Azure DevOps call, GitHub/PR update, PR 990 action, CI, push, publication, merge, plugin install or reload was performed. No statement files, statement fixtures, or personal data were opened. No repository copy or dependency installation was made.
+- No changes were made to historical untracked reports. P3 strict reason type/length validation remains out of scope.
