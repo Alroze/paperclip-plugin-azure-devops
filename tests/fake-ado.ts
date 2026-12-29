@@ -41,6 +41,7 @@ export class FakeAdo {
     for (const pr of this.prs.values()) if (pr.completionQueueTime && pr.status === 'active') { pr.status = 'completed'; pr.lastMergeCommit = { commitId: 'c'.repeat(40) }; delete pr.completionQueueTime; }
   }
   evaluations = new Map<number, Array<{ status: string; configuration: { isBlocking: boolean; isEnabled: boolean; type: { displayName: string } }; context?: Record<string, unknown> }>>();
+  policyEvaluationPages: Map<number, Array<unknown>> | null = null;
   /**
    * Test hooks for GET .../pushes (the newest push to the ref asked for). `lastPusherId` is its pusher, null = no push listed. `lastPushHead` is the commit
    * it set the ref to (default: the head of the pull request on that ref). `lastPushRefUpdates` replaces its ref updates (default: that one ref update;
@@ -265,7 +266,7 @@ export class FakeAdo {
     if ((g = /^(?:\/[^/]+)?\/_apis\/policy\/evaluations\/([^/]+)$/.exec(p)) && req.method === 'PATCH') return send(200, { evaluationId: g[1], status: 'queued' });
     if ((g = /^(?:\/[^/]+)?\/_apis\/policy\/evaluations$/.exec(p))) {
       const art = url.searchParams.get('artifactId') ?? ''; const id = Number(art.split('/').pop());
-      const rows = (this.evaluations.get(id) ?? []).map((e, i) => ({ evaluationId: `e${i}`, ...e }));
+      const rows = this.policyEvaluationPages?.get(id) ?? (this.evaluations.get(id) ?? []).map((e, i) => ({ evaluationId: `e${i}`, ...e }));
       const skip = Number(url.searchParams.get('$skip') ?? 0), top = Number(url.searchParams.get('$top') ?? rows.length);
       return send(200, { value: rows.slice(skip, skip + top) });
     }

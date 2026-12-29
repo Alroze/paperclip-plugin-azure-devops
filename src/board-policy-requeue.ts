@@ -17,7 +17,10 @@ export async function requeueBoardPolicyEvaluation(
   prId: number,
   evaluationId: string,
 ): Promise<Array<{ evaluationId: string; before: string | null; after: string | null }>> {
-  const evaluations = await svc.read(companyId, cfg, (api) => api.allPolicyEvaluations(projectId, prId));
+  const evaluations = await svc.read(companyId, cfg, (api) => api.allPolicyEvaluations(projectId, prId)).catch((err) => {
+    if ((err as { code?: string }).code === 'ado_bad_request') return [];
+    throw err;
+  });
   const matches = evaluations.filter((e) => typeof e.evaluationId === 'string' && e.evaluationId.toLowerCase() === evaluationId.toLowerCase());
   if (matches.length !== 1) return [];
   const selected = matches[0]!;

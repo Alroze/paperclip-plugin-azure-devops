@@ -129,7 +129,10 @@ export class AdoApi {
     for (let skip = 0; ; skip += top) {
       const { data } = await this.c.request('GET', 'policy/evaluations', { project: projectId, apiVersion: '7.1-preview.1', query: { artifactId: `vstfs:///CodeReview/CodeReviewId/${projectId}/${prId}`, includeNotApplicable: true, '$top': top, '$skip': skip } });
       const page = strictValues(data);
-      for (const row of page) rows.push(row as AdoPolicyEvaluation);
+      for (const row of page) {
+        text(record(record(record(row).configuration).type).displayName);
+        rows.push(row as AdoPolicyEvaluation);
+      }
       if (page.length < top) return rows;
       if (skip >= 9900) shape();
     }

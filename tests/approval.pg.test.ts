@@ -838,6 +838,23 @@ ok('exact Build mapping lists non-applicable rows across pages; a human-approved
   } finally { fake.extra = null; }
 });
 
+ok('malformed later policy row refuses an approved Build apply before any write', async () => {
+  setMode({ mode: 'board' });
+  const { prId, queue, patches } = await buildQueuePR('ENG-455');
+  fake.evaluations.set(prId, [buildPolicy(41, 101)]);
+  const proposal = data(await queue({ configurationId: 41 }));
+  assert.equal(proposal.status, 'awaiting_confirmation');
+  const card = h!.interactions.get(proposal.interactionId)!;
+  card.status = 'resolved'; card.outcome = 'accepted'; card.resolvedByUserId = 'board-user';
+  const firstPage = [buildPolicy(41, 101), ...Array.from({ length: 99 }, (_, i) => buildPolicy(100 + i, 101))];
+  fake.policyEvaluationPages = new Map([[prId, [...firstPage, { evaluationId: 'malformed', status: 'queued', configuration: { type: {} } }]]]);
+  try {
+    assert.equal((await queue({ actionId: proposal.actionId })).error, 'ado_bad_request');
+    assert.deepEqual(patches(), []);
+    await h!.pg.execute(`UPDATE ${NS}.action SET status='failed' WHERE id=$1`, [proposal.actionId]);
+  } finally { fake.policyEvaluationPages = null; }
+});
+
 ok('exact Build repeats reuse the pending proposal and respect rejection across repository aliases and evaluation states', async () => {
   setMode({ mode: 'board' });
   const { pr, prId, queue, patches } = await buildQueuePR('ENG-456');
