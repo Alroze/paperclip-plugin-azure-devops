@@ -917,10 +917,26 @@ ok('Board requeue refuses a selected Build evaluation before any provider write 
   await assert.rejects(requeueBoardPolicyEvaluation(svc, COMPANY, cfg, project.name, project.projectId, prId, 'e0'), /exact-target approval tool/);
   assert.equal(writes(), before, 'a Build evaluation is refused before PATCH');
 
+  const refused = async (rows: any[], label: string) => {
+    fake.evaluations.set(prId, rows);
+    assert.deepEqual(await requeueBoardPolicyEvaluation(svc, COMPANY, cfg, project.name, project.projectId, prId, 'e0'), [], label);
+    assert.equal(writes(), before, `${label}: no provider write`);
+  };
+  await refused([{ evaluationId: 'e0', status: 'queued', configuration: { type: {} } }], 'unknown policy type');
+  await refused([{ evaluationId: 'e0', status: 'queued', configuration: {} }], 'missing policy type');
+  await refused([
+    { evaluationId: 'e0', status: 'queued', configuration: { type: { displayName: 'Status' } } },
+    { evaluationId: 'e0', status: 'queued', configuration: { type: { displayName: 'Build' } } },
+  ], 'conflicting policy identity');
+  await refused([
+    { evaluationId: 'e0', status: 'queued', configuration: { type: { displayName: 'Status' } } },
+    { evaluationId: 'e0', status: 'queued', configuration: { type: { displayName: 'Status' } } },
+  ], 'ambiguous matching evaluation');
+
   fake.evaluations.set(prId, [{ status: 'queued', configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Status' } } }]);
   const out = await requeueBoardPolicyEvaluation(svc, COMPANY, cfg, project.name, project.projectId, prId, 'e0');
   assert.deepEqual(out, [{ evaluationId: 'e0', before: 'queued', after: 'queued' }]);
-  assert.equal(writes(), before + 1, 'a selected non-Build evaluation retains the Board action behavior');
+  assert.equal(writes(), before + 1, 'a uniquely identified non-Build evaluation retains the Board action behavior');
 });
 
 // ALR-1192: a Build policy queue is accepted by a verified person on its exact target, in every approval mode (ALR-1213).
