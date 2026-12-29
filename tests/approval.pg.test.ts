@@ -808,8 +808,9 @@ ok('exact Build mapping lists non-applicable rows across pages; a human-approved
   fake.extra = (method, path, query) => {
     if (method !== 'GET' || !path.endsWith('/policy/evaluations') || !query.get('artifactId')?.endsWith(`/${prId}`)) return;
     assert.equal(query.get('includeNotApplicable'), 'true');
-    return query.get('continuationToken') === 'next' ? { status: 200, body: { value: [...lastPage, reviewer] } }
-      : { status: 200, body: { value: firstPage }, headers: { 'x-ms-continuationtoken': 'next' } };
+    assert.equal(query.get('$top'), '100');
+    return query.get('$skip') === '100' ? { status: 200, body: { value: [...lastPage, reviewer] } }
+      : { status: 200, body: { value: [...firstPage, ...Array.from({ length: 98 }, (_, i) => ({ ...reviewer, evaluationId: `reviewer-${i}` }))] } };
   };
   try {
     const calls = fake.calls.length;
@@ -922,21 +923,25 @@ ok('Board requeue refuses a selected Build evaluation before any provider write 
     assert.deepEqual(await requeueBoardPolicyEvaluation(svc, COMPANY, cfg, project.name, project.projectId, prId, 'e0'), [], label);
     assert.equal(writes(), before, `${label}: no provider write`);
   };
+  const status = { id: 'cbdc66da-9728-4af8-aada-9a5a32e4a226', displayName: 'Status' };
   await refused([{ evaluationId: 'e0', status: 'queued', configuration: { type: { displayName: 'Mystery policy' } } }], 'unknown nonblank policy type');
+  await refused([{ evaluationId: 'e0', status: 'queued', configuration: { type: { id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', displayName: 'Status' } } }], 'unknown type ID');
   await refused([{ evaluationId: 'e0', status: 'queued', configuration: { type: {} } }], 'unknown policy type');
   await refused([{ evaluationId: 'e0', status: 'queued', configuration: {} }], 'missing policy type');
-  await refused([{ evaluationId: 'e0', status: 'queued', configuration: { isEnabled: false, type: { displayName: 'Status' } } }, { evaluationId: 'e0', status: 'queued', configuration: { isEnabled: true, type: { displayName: 'Status' } } }], 'disabled conflicting evaluation ID');
-  await refused([{ evaluationId: 'e0', status: 'queued', configuration: { type: { displayName: 'Status', name: 'Build' } } }], 'contradictory provider identity');
+  await refused([{ evaluationId: 'e0', status: 'queued', configuration: { isEnabled: false, type: status } }, { evaluationId: 'e0', status: 'queued', configuration: { isEnabled: true, type: status } }], 'disabled conflicting evaluation ID');
+  fake.evaluations.set(prId, [{ evaluationId: 'e0', status: 'queued', configuration: { type: { id: status.id, displayName: 'Build' } } }] as never);
+  await assert.rejects(requeueBoardPolicyEvaluation(svc, COMPANY, cfg, project.name, project.projectId, prId, 'e0'), /exact-target approval tool/);
+  assert.equal(writes(), before, 'a Build display name with a different ID is refused before PATCH');
   await refused([
-    { evaluationId: 'e0', status: 'queued', configuration: { type: { displayName: 'Status' } } },
-    { evaluationId: 'e0', status: 'queued', configuration: { type: { displayName: 'Build' } } },
+    { evaluationId: 'e0', status: 'queued', configuration: { type: status } },
+    { evaluationId: 'e0', status: 'queued', configuration: { type: { id: '0609b952-1397-4640-95ec-e00a01b2c241', displayName: 'Build' } } },
   ], 'conflicting policy identity');
   await refused([
-    { evaluationId: 'e0', status: 'queued', configuration: { type: { displayName: 'Status' } } },
-    { evaluationId: 'e0', status: 'queued', configuration: { type: { displayName: 'Status' } } },
+    { evaluationId: 'e0', status: 'queued', configuration: { type: status } },
+    { evaluationId: 'e0', status: 'queued', configuration: { type: status } },
   ], 'ambiguous matching evaluation');
 
-  fake.evaluations.set(prId, [{ status: 'queued', configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Status' } } }]);
+  fake.evaluations.set(prId, [{ evaluationId: 'e0', status: 'queued', configuration: { isBlocking: true, isEnabled: true, type: status } }] as never);
   const out = await requeueBoardPolicyEvaluation(svc, COMPANY, cfg, project.name, project.projectId, prId, 'e0');
   assert.deepEqual(out, [{ evaluationId: 'e0', before: 'queued', after: 'queued' }]);
   assert.equal(writes(), before + 1, 'a uniquely identified non-Build evaluation retains the Board action behavior');

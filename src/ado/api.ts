@@ -125,19 +125,14 @@ export class AdoApi {
   }
   async allPolicyEvaluations(projectId: string, prId: number): Promise<AdoPolicyEvaluation[]> {
     const rows: AdoPolicyEvaluation[] = [];
-    const seen = new Set<string>();
-    let continuationToken: string | undefined;
-    do {
-      const { data, headers } = await this.c.request('GET', 'policy/evaluations', { project: projectId, apiVersion: '7.1-preview.1', query: { artifactId: `vstfs:///CodeReview/CodeReviewId/${projectId}/${prId}`, includeNotApplicable: true, continuationToken } });
-      for (const row of strictValues(data)) {
-        text(record(record(record(row).configuration).type).displayName);
-        rows.push(row as AdoPolicyEvaluation);
-      }
-      continuationToken = headers.get('x-ms-continuationtoken') || undefined;
-      if (continuationToken && (seen.has(continuationToken) || seen.size >= 99)) shape();
-      if (continuationToken) seen.add(continuationToken);
-    } while (continuationToken);
-    return rows;
+    const top = 100;
+    for (let skip = 0; ; skip += top) {
+      const { data } = await this.c.request('GET', 'policy/evaluations', { project: projectId, apiVersion: '7.1-preview.1', query: { artifactId: `vstfs:///CodeReview/CodeReviewId/${projectId}/${prId}`, includeNotApplicable: true, '$top': top, '$skip': skip } });
+      const page = strictValues(data);
+      for (const row of page) rows.push(row as AdoPolicyEvaluation);
+      if (page.length < top) return rows;
+      if (skip >= 9900) shape();
+    }
   }
   /** Asks Azure DevOps to evaluate a policy again (for a build policy: queue its pipeline on the current head). */
   async requeuePolicyEvaluation(project: string, evaluationId: string, beforeSend?: () => Promise<void>) {

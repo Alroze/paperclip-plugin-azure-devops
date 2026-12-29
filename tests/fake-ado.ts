@@ -265,7 +265,9 @@ export class FakeAdo {
     if ((g = /^(?:\/[^/]+)?\/_apis\/policy\/evaluations\/([^/]+)$/.exec(p)) && req.method === 'PATCH') return send(200, { evaluationId: g[1], status: 'queued' });
     if ((g = /^(?:\/[^/]+)?\/_apis\/policy\/evaluations$/.exec(p))) {
       const art = url.searchParams.get('artifactId') ?? ''; const id = Number(art.split('/').pop());
-      return send(200, { value: (this.evaluations.get(id) ?? []).map((e, i) => ({ evaluationId: `e${i}`, ...e })) });
+      const rows = (this.evaluations.get(id) ?? []).map((e, i) => ({ evaluationId: `e${i}`, ...e }));
+      const skip = Number(url.searchParams.get('$skip') ?? 0), top = Number(url.searchParams.get('$top') ?? rows.length);
+      return send(200, { value: rows.slice(skip, skip + top) });
     }
     if ((g = /^\/[^/]+\/_apis\/git\/repositories\/([^/]+)\/items$/.exec(p)) && !url.searchParams.get('scopePath')) { const f = this.files.get(url.searchParams.get('path') ?? ''); if (f === undefined) return send(404, { message: 'no file' }); if ((url.searchParams.get('path') ?? '').endsWith('.html')) { res.statusCode = 200; res.setHeader('content-type', 'text/html'); return void res.end(f); } return send(200, f); }
     if ((g = /^\/[^/]+\/_apis\/build\/builds\/(\d+)$/.exec(p)) && req.method === 'PATCH') { const b = this.builds.get(Number(g[1])); if (!b) return send(404, { message: 'no build' }); if ((body as { status?: string }).status === 'cancelling') b.status = 'cancelling'; return send(200, b); }
