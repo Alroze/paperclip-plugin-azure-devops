@@ -423,7 +423,15 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (row.agent_id.toLowerCase() !== run.agentId.toLowerCase()) throw new ToolError('action_not_yours', 'This action was proposed by another agent');
     if (await retireReported(run, row)) throw new ToolError('action_expired', REPORTED);
     const over = closed(row); if (over) return over;
-    if (new Date(row.expires_at).getTime() < host.now()) { await setStatus(run, row.id, 'expired'); throw new ToolError('action_expired', 'The confirmation expired; propose the action again'); }
+    if (new Date(row.expires_at).getTime() < host.now()) {
+      const old = (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0];
+      if (old && host.now() - new Date(old.at).getTime() >= ABANDONED_MS) {
+        // An expired row with an abandoned apply marker: the prior write may have landed. Preserve its uncertainty instead of calling it expired.
+        if (!(await endUnknown(run, row, { from: UNDECIDED }))) return overtaken(run, row.id);
+        markUnsure(); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME);
+      }
+      await setStatus(run, row.id, 'expired'); throw new ToolError('action_expired', 'The confirmation expired; propose the action again');
+    }
     // ALR-1192: a Build policy queue is accepted by a verified person on its own card, whatever mode was saved (rows from before the exact-target
     // change included). This runs on every route to the apply (replay and background settle alike), before any Azure DevOps write. A row that fails it
     // is ended as failed, so nothing applies it later, and no agent can stand in for the person.
@@ -433,8 +441,10 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       const personMode = row.gate_mode === 'board' || row.gate_mode === 'both' || toPerson(row);
       if (!exact || !personMode) {
         // An earlier version marked the apply before writing it: that write may have landed, so the outcome is unknown, not refused.
-        if ((await host.db.query(`SELECT 1 AS x FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`])).length) {
-          await endUnknown(run, row, { from: ['approved'] }); return overtaken(run, row.id);
+        const old = (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0];
+        if (old) {
+          if (!(await endUnknown(run, row, { from: ['approved', 'awaiting_confirmation', 'escalated'] }))) return overtaken(run, row.id);
+          markUnsure(); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME);
         }
         const error = exact ? 'build_needs_person' : 'legacy_build_action';
         if (!(await setStatus(run, row.id, 'failed', { result: { error } }))) return overtaken(run, row.id);
@@ -476,7 +486,18 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       if (!(await setStatus(run, row.id, 'approved', { approvedBy: inter.resolvedByUserId }))) return overtaken(run, row.id);
     } else if (row.status !== 'approved' && !(await setStatus(run, row.id, 'approved'))) return overtaken(run, row.id);
     const re = await plan.recheck(row);
-    if (re.hash !== row.args_hash) { if (!(await setStatus(run, row.id, 'expired'))) return overtaken(run, row.id); await audit(svc, host, run, tool, row.args_redacted, 'refused:state_changed', row.issue_id); throw new ToolError('state_changed', 'The pull request or pipeline changed after approval; propose the action again'); }
+    if (re.hash !== row.args_hash) {
+      // Head / repository / selected-target drift after approval: refuse the NEW write. But an abandoned apply marker means
+      // a prior write may already have landed, so its uncertainty is preserved instead of calling it expired.
+      const old = (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0];
+      if (old && host.now() - new Date(old.at).getTime() >= ABANDONED_MS) {
+        if (!(await endUnknown(run, row, { from: ['approved', 'awaiting_confirmation', 'escalated'] }))) return overtaken(run, row.id);
+        markUnsure(); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME);
+      }
+      if (!(await setStatus(run, row.id, 'expired'))) return overtaken(run, row.id);
+      await audit(svc, host, run, tool, row.args_redacted, 'refused:state_changed', row.issue_id);
+      throw new ToolError('state_changed', 'The pull request or pipeline changed after approval; propose the action again');
+    }
     if (re.problems?.length) { await audit(svc, host, run, tool, row.args_redacted, 'refused:not_ready', row.issue_id, { problems: re.problems }); throw new ToolError('not_ready', `Not ready any more: ${re.problems.join('; ')}.`); }
     // Earlier versions marked an apply with this key and left the row approved. Such an apply may have run, so it is not run again.
     const old = (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0];

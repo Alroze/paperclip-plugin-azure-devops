@@ -1073,6 +1073,120 @@ ok('Build acceptance: expiry refusal is unchanged, and a person acceptance on an
   assert.deepEqual(p.patches(), []);
 });
 
+// Finding A: head-drift recheck with abandoned 15-minute marker → outcome_unknown (direct replay)
+ok('Build head drift + abandoned marker on direct replay: outcome_unknown not state_changed', async () => {
+  setMode(approval({ mode: 'board' }));
+  const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
+  decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user' });
+  // Move the head to trigger drift
+  await h!.pg.execute(`UPDATE ${NS}.action SET status='approved', approved_by_agent_id=$2, approved_at=now() WHERE id=$1`, [p.actionId, CEO]);
+  // Simulate head drift
+  p.pr.lastMergeSourceCommit = { commitId: 'b'.repeat(40) };
+  // Add abandoned apply marker older than 15 minutes
+  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, $3)`, [COMPANY, `apply:${p.actionId}`, new Date(h!.host.now() - 16 * 60_000)]);
+  // Set row status to approved with head drift to trigger recheck path
+  await h!.pg.execute(`UPDATE ${NS}.action SET status='approved', approved_by_agent_id=$2, approved_at=now() WHERE id=$1`, [p.actionId, CEO]);
+  const out = await unknownOutcome(p.queue({ actionId: p.actionId }));
+  assert.equal(out.error, 'outcome_unknown', 'head drift + abandoned marker gives outcome_unknown, not state_changed');
+  assert.equal((await rowOf(p.actionId)).status, 'failed');
+  assert.equal((await rowOf(p.actionId)).result?.error, 'outcome_unknown');
+  assert.deepEqual(p.patches(), [], 'no provider writes');
+});
+
+// Finding A: head-drift recheck with abandoned 15-minute marker → outcome_unknown (background settle)
+ok('Build head drift + abandoned marker on background settlement: outcome_unknown not state_changed', async () => {
+  setMode(approval({ mode: 'board' }));
+  const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
+  decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user' });
+  await h!.pg.execute(`UPDATE ${NS}.action SET status='approved', approved_by_agent_id=$2, approved_at=now() WHERE id=$1`, [p.actionId, CEO]);
+  // Simulate head drift
+  p.pr.lastMergeSourceCommit = { commitId: 'b'.repeat(40) };
+  // Add abandoned apply marker older than 15 minutes
+  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, $3)`, [COMPANY, `apply:${p.actionId}`, new Date(h!.host.now() - 16 * 60_000)]);
+  // First accept the card, then settle
+  decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user' });
+  const settled = await settleApprovedActions(svc, run);
+  assert.equal(settled, 1, 'background settlement observes and terminally settles the legacy row');
+  const rowAfter = await rowOf(p.actionId);
+  assert.equal(rowAfter.status, 'failed');
+  assert.equal(rowAfter.result?.error, 'outcome_unknown', 'background settlement ends as outcome_unknown, not state_changed');
+  assert.deepEqual(p.patches(), [], 'background settlement never replays the prior attempt');
+});
+
+// Finding B: pending awaiting_confirmation row with invalid exact target + marker → outcome_unknown (direct replay)
+ok('Build pending awaiting_confirmation + invalid exact target + abandoned marker → outcome_unknown (direct replay)', async () => {
+  setMode(approval({ mode: 'board' }));
+  const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
+  decide(await cardOf(p.actionId), { resolvedByUserId: null });
+  // Set row to awaiting_confirmation and remove exact target (legacy mode, no config/buildDef/evalId)
+  await h!.pg.execute(`UPDATE ${NS}.action SET status='awaiting_confirmation', gate_mode='board' WHERE id=$1`, [p.actionId]);
+  await h!.pg.execute(`UPDATE ${NS}.action SET args_redacted = args_redacted - 'configurationId' - 'buildDefinitionId' - 'evaluationId' WHERE id=$1`, [p.actionId]);
+  // Add abandoned apply marker older than 15 minutes
+  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, $3)`, [COMPANY, `apply:${p.actionId}`, new Date(h!.host.now() - 16 * 60_000)]);
+  const out = await unknownOutcome(p.queue({ actionId: p.actionId }));
+  assert.equal(out.error, 'outcome_unknown', 'pending row with invalid exact target + marker gives outcome_unknown, not wrong_state');
+  assert.equal((await rowOf(p.actionId)).status, 'failed');
+  assert.equal((await rowOf(p.actionId)).result?.error, 'outcome_unknown');
+  assert.deepEqual(p.patches(), [], 'no provider writes');
+});
+
+// Finding B: pending awaiting_confirmation row with invalid exact target + marker → outcome_unknown (background settle)
+ok('Build pending awaiting_confirmation + invalid exact target + abandoned marker → outcome_unknown (background settle)', async () => {
+  setMode(approval({ mode: 'board' }));
+  const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
+  decide(await cardOf(p.actionId), { resolvedByUserId: null });
+  // Set row to awaiting_confirmation and remove exact target (legacy mode, no config/buildDef/evalId)
+  await h!.pg.execute(`UPDATE ${NS}.action SET status='awaiting_confirmation', gate_mode='board' WHERE id=$1`, [p.actionId]);
+  await h!.pg.execute(`UPDATE ${NS}.action SET args_redacted = args_redacted - 'configurationId' - 'buildDefinitionId' - 'evaluationId' WHERE id=$1`, [p.actionId]);
+  // Add abandoned apply marker older than 15 minutes
+  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, $3)`, [COMPANY, `apply:${p.actionId}`, new Date(h!.host.now() - 16 * 60_000)]);
+  // First accept the card, then settle
+  decide(await cardOf(p.actionId), { resolvedByUserId: null });
+  const settled = await settleApprovedActions(svc, run);
+  assert.equal(settled, 1, 'background settlement observes and terminally settles the pending row');
+  const rowAfter = await rowOf(p.actionId);
+  assert.equal(rowAfter.status, 'failed');
+  assert.equal(rowAfter.result?.error, 'outcome_unknown', 'background settlement ends as outcome_unknown, not wrong_state');
+  assert.deepEqual(p.patches(), [], 'no provider writes');
+});
+
+// Finding B: legacy approvers-only (personMode false) + abandoned marker → outcome_unknown (direct replay)
+ok('Build legacy approvers-only mode + abandoned marker → outcome_unknown (direct replay)', async () => {
+  setMode(approval({ mode: 'approvers', pipelineRunsByApprovers: true }));
+  const p = await buildProposal(nextKey(), approval({ mode: 'approvers', pipelineRunsByApprovers: true }));
+  decide(await cardOf(p.actionId), { resolvedByUserId: null });
+  // Set row to legacy approvers-only: remove exact target and set gate_mode to approvers
+  await h!.pg.execute(`UPDATE ${NS}.action SET args_redacted = args_redacted - 'configurationId' - 'buildDefinitionId' - 'evaluationId' WHERE id=$1`, [p.actionId]);
+  await h!.pg.execute(`UPDATE ${NS}.action SET gate_mode='approvers' WHERE id=$1`, [p.actionId]);
+  // Add abandoned apply marker older than 15 minutes
+  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, $3)`, [COMPANY, `apply:${p.actionId}`, new Date(h!.host.now() - 16 * 60_000)]);
+  const out = await unknownOutcome(p.queue({ actionId: p.actionId }));
+  assert.equal(out.error, 'outcome_unknown', 'legacy approvers-only + marker gives outcome_unknown, not wrong_state');
+  assert.equal((await rowOf(p.actionId)).status, 'failed');
+  assert.equal((await rowOf(p.actionId)).result?.error, 'outcome_unknown');
+  assert.deepEqual(p.patches(), [], 'no provider writes');
+});
+
+// Finding B: legacy approvers-only (personMode false) + abandoned marker → outcome_unknown (background settle)
+ok('Build legacy approvers-only mode + abandoned marker → outcome_unknown (background settle)', async () => {
+  setMode(approval({ mode: 'approvers', pipelineRunsByApprovers: true }));
+  const p = await buildProposal(nextKey(), approval({ mode: 'approvers', pipelineRunsByApprovers: true }));
+  decide(await cardOf(p.actionId), { resolvedByUserId: null });
+  // Set row to legacy approvers-only: remove exact target and set gate_mode to approvers
+  await h!.pg.execute(`UPDATE ${NS}.action SET args_redacted = args_redacted - 'configurationId' - 'buildDefinitionId' - 'evaluationId' WHERE id=$1`, [p.actionId]);
+  await h!.pg.execute(`UPDATE ${NS}.action SET gate_mode='approvers' WHERE id=$1`, [p.actionId]);
+  // Add abandoned apply marker older than 15 minutes
+  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, $3)`, [COMPANY, `apply:${p.actionId}`, new Date(h!.host.now() - 16 * 60_000)]);
+  // First accept the card, then settle
+  decide(await cardOf(p.actionId), { resolvedByUserId: null });
+  const settled = await settleApprovedActions(svc, run);
+  assert.equal(settled, 1, 'background settlement observes and terminally settles the legacy row');
+  const rowAfter = await rowOf(p.actionId);
+  assert.equal(rowAfter.status, 'failed');
+  assert.equal(rowAfter.result?.error, 'outcome_unknown', 'background settlement ends as outcome_unknown, not wrong_state');
+  assert.deepEqual(p.patches(), [], 'no provider writes');
+});
+
 // ALRAA-2987 (review round 2): manual checks are read only, every pending evaluation is read again before its turn, and a requeue failure after a
 // confirmed restore keeps the record of what was done.
 const pair = (prId: number, secondStatus: string) => [{ evaluationId: `ev-${prId}-a`, ...revPolicy('queued') }, { evaluationId: `ev-${prId}-b`, ...revPolicy(secondStatus) }];
