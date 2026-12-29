@@ -856,34 +856,64 @@ ok('malformed later policy row refuses an approved Build apply before any write'
 });
 
 ok('later policy pages require valid evaluation IDs before Board or human Build PATCH', async () => {
+  setMode({ mode: 'board' });
   const { prId, queue, patches } = await buildQueuePR('ENG-455-ids');
-  const project = (await svc.cfg(COMPANY)).projects[0]!;
-  const page = [buildPolicy(41, 101), ...Array.from({ length: 99 }, (_, i) => buildPolicy(100 + i, 101))];
-  const boardPage = [{ evaluationId: 'E0', status: 'queued', configuration: { type: { displayName: 'Status' } } }, ...Array.from({ length: 99 }, (_, i) => ({ evaluationId: `other-${i}`, status: 'queued', configuration: { type: { displayName: 'Status' } } }))];
-  const badRows = [
-    { evaluationId: undefined, status: 'queued', configuration: { type: { displayName: 'Status' } } },
-    { evaluationId: 'bad/id', status: 'queued', configuration: { type: { displayName: 'Status' } } },
-    { evaluationId: 'valid-id', status: 'queued', configuration: {} },
+  const cfg = await svc.cfg(COMPANY);
+  const project = cfg.projects[0]!;
+  const statusType = { id: 'cbdc66da-9728-4af8-aada-9a5a32e4a226', displayName: 'Status' };
+  const boardPage = [
+    { evaluationId: 'E0', status: 'queued', configuration: { isEnabled: true, type: statusType } },
+    ...Array.from({ length: 99 }, (_, i) => ({ evaluationId: `other-${i}`, status: 'queued', configuration: { isEnabled: true, type: statusType } })),
   ];
+  const validLaterRow = { evaluationId: 'E1', status: 'queued', configuration: { isEnabled: true, type: statusType } };
+  const badRows = [
+    { evaluationId: undefined, status: 'queued', configuration: { isEnabled: true, type: statusType } },
+    { evaluationId: 'bad/id', status: 'queued', configuration: { isEnabled: true, type: statusType } },
+    { evaluationId: 'valid-id', status: 'queued', configuration: { isEnabled: true, type: {} } },
+  ];
+  const evaluationPatches = () => fake.calls.filter((c) => c.method === 'PATCH' && /policy\/evaluations\//.test(c.path));
+  const mockPages = (laterRow: object) => {
+    fake.extra = (method, path, query) => {
+      if (method !== 'GET' || !path.endsWith('/policy/evaluations') || !query.get('artifactId')?.endsWith(`/${prId}`)) return;
+      assert.equal(query.get('includeNotApplicable'), 'true');
+      assert.equal(query.get('$top'), '100');
+      if (query.get('$skip') === '100') return { status: 200, body: { value: [laterRow] } };
+      if (query.get('$skip') === '0') return { status: 200, body: { value: boardPage } };
+      return;
+    };
+  };
+  mockPages(validLaterRow);
+  try {
+    const readsBefore = fake.calls.filter((c) => c.method === 'GET' && c.path.endsWith('/policy/evaluations')).length;
+    const writesBefore = evaluationPatches().length;
+    assert.deepEqual(await requeueBoardPolicyEvaluation(svc, COMPANY, cfg, project.name, project.projectId, prId, 'E0'), [
+      { evaluationId: 'E0', before: 'queued', after: 'queued' },
+    ]);
+    assert.equal(fake.calls.filter((c) => c.method === 'GET' && c.path.endsWith('/policy/evaluations')).length - readsBefore, 2, 'both pages were read');
+    assert.equal(evaluationPatches().length - writesBefore, 1);
+    assert.equal(evaluationPatches().at(-1)?.path.split('/').at(-1), 'E0');
+  } finally { fake.extra = null; }
+
   for (const bad of badRows) {
-    fake.extra = (method, path, query) => method === 'GET' && path.endsWith('/policy/evaluations') && query.get('$skip') === '100'
-      ? { status: 200, body: { value: [bad] } }
-      : method === 'GET' && path.endsWith('/policy/evaluations') && query.get('$skip') === '0'
-        ? { status: 200, body: { value: boardPage } } : undefined;
+    mockPages(bad);
     try {
-      const before = fake.calls.filter((c) => c.method === 'PATCH' && /policy\/evaluations\//.test(c.path)).length;
-      assert.deepEqual(await requeueBoardPolicyEvaluation(svc, COMPANY, await svc.cfg(COMPANY), project.name, project.projectId, prId, 'E0'), []);
-      assert.equal(fake.calls.filter((c) => c.method === 'PATCH' && /policy\/evaluations\//.test(c.path)).length, before);
+      const readsBefore = fake.calls.filter((c) => c.method === 'GET' && c.path.endsWith('/policy/evaluations')).length;
+      const writesBefore = evaluationPatches().length;
+      assert.deepEqual(await requeueBoardPolicyEvaluation(svc, COMPANY, cfg, project.name, project.projectId, prId, 'E0'), []);
+      assert.equal(fake.calls.filter((c) => c.method === 'GET' && c.path.endsWith('/policy/evaluations')).length - readsBefore, 2, 'malformed later page was read');
+      assert.equal(evaluationPatches().length, writesBefore, 'no evaluation was PATCHed');
     } finally { fake.extra = null; }
   }
+
+  const page = [buildPolicy(41, 101), ...Array.from({ length: 99 }, (_, i) => buildPolicy(100 + i, 101))];
   for (const bad of badRows) {
     fake.evaluations.set(prId, [buildPolicy(41, 101)]);
     const proposal = data(await queue({ configurationId: 41 }));
     const card = h!.interactions.get(proposal.interactionId)!;
     decide(card, { resolvedByUserId: 'board-user' });
-    fake.extra = (method, path, query) => method === 'GET' && path.endsWith('/policy/evaluations') && query.get('$skip') === '100'
+    fake.extra = (method, path, query) => method === 'GET' && path.endsWith('/policy/evaluations') && query.get('artifactId')?.endsWith(`/${prId}`) && query.get('$skip') === '100'
       ? { status: 200, body: { value: [bad] } }
-      : method === 'GET' && path.endsWith('/policy/evaluations') && query.get('$skip') === '0'
+      : method === 'GET' && path.endsWith('/policy/evaluations') && query.get('artifactId')?.endsWith(`/${prId}`) && query.get('$skip') === '0'
         ? { status: 200, body: { value: page } } : undefined;
     try {
       const before = patches().length;
