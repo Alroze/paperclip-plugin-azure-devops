@@ -18,8 +18,8 @@ export interface ReleaseTuple { companyId: string; releaseIssueId: string; sourc
 export interface ReleaseVerdictRow extends ReleaseTuple { id: string; fn: string; agentId: string; vote: number; summaryRedacted: string; runId: string | null; createdAt: string }
 
 const iso = (v: unknown): string | null => (v instanceof Date ? v.toISOString() : typeof v === 'string' ? v : null);
-const reviewMarkerPrefix = (companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string) =>
-  `unresolved-review:${companyId}:${org}:${projectId}:${repoId}:${prId}:${commit}:`.toLowerCase();
+const reviewMarkerPrefix = (companyId: string, org: string, projectId: string, repoId: string, prId: number) =>
+  `unresolved-review:${companyId}:${org}:${projectId}:${repoId}:${prId}:`.toLowerCase();
 
 function prFromRow(r: Record<string, unknown>): PrRow {
   return {
@@ -217,6 +217,9 @@ export class Store {
     await this.db.execute(`INSERT INTO ${NS}.verdict (id,company_id,org,project_id,repo_id,pr_id,commit_id,iteration,agent_id,verdict_function,vote,run_id,at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
       [v.id, v.companyId, v.org, v.projectId, v.repoId, v.prId, v.commit, v.iteration, v.agentId, v.fn, v.vote, v.runId, v.at]);
   }
+  async forgetVerdicts(ids: string[]): Promise<void> {
+    if (ids.length) await this.db.execute(`DELETE FROM ${NS}.verdict WHERE id=ANY($1::uuid[])`, [pgTextArray(ids)]);
+  }
   /** Every verdict given on exactly this commit, oldest first. A later row by the same agent replaces an earlier one. */
   async verdictsFor(companyId: string, projectId: string, repoId: string, prId: number, commit: string): Promise<Array<{ agentId: string; fn: string; vote: number; at: string }>> {
     const rows = await this.db.query<{ agent_id: string; verdict_function: string; vote: number; at: Date | string }>(`SELECT agent_id,verdict_function,vote,at FROM ${NS}.verdict WHERE company_id=$1 AND project_id=$2 AND repo_id=$3 AND pr_id=$4 AND commit_id=$5 ORDER BY at, id`, [companyId, projectId, repoId, prId, commit]);
@@ -275,11 +278,12 @@ export class Store {
 
   /** Record an unresolved-review marker before provider write. Survives restart. Includes run identity for per-operation isolation. */
   async markUnresolvedReview(companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string, operationId: string): Promise<boolean> {
-    const fence = reviewMarkerPrefix(companyId, org, projectId, repoId, prId, commit);
+    const fence = reviewMarkerPrefix(companyId, org, projectId, repoId, prId);
     const release = await this.claimReviewFence(companyId, fence);
     if (!release) return false;
     try {
-      return await this.once(companyId, fence + operationId, new Date().toISOString(), 'reviewer-write', 'pending');
+      if (await this.hasUnresolvedReviewMarker(companyId, org, projectId, repoId, prId, commit)) return false;
+      return await this.once(companyId, `${fence}${commit.toLowerCase()}:${operationId}`, new Date().toISOString(), 'reviewer-write', 'pending');
     } finally { await release(); }
   }
 
@@ -292,7 +296,7 @@ export class Store {
   }
 
   async claimReviewDispatch(companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string): Promise<(() => Promise<void>) | null> {
-    const release = await this.claimReviewFence(companyId, reviewMarkerPrefix(companyId, org, projectId, repoId, prId, commit));
+    const release = await this.claimReviewFence(companyId, reviewMarkerPrefix(companyId, org, projectId, repoId, prId));
     if (!release) return null;
     let allowed = false;
     try {
@@ -305,16 +309,19 @@ export class Store {
 
   /** Check if unresolved-review marker exists for this PR/commit (matches any pending marker for canonical PR/head). */
   async hasUnresolvedReviewMarker(companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string): Promise<boolean> {
-    const prefix = reviewMarkerPrefix(companyId, org, projectId, repoId, prId, commit);
+    const prefix = reviewMarkerPrefix(companyId, org, projectId, repoId, prId);
     const rows = await this.db.query(`SELECT 1 FROM ${NS}.effect WHERE company_id=$1 AND owner='reviewer-write' AND outcome='pending' AND starts_with(effect_key,$2) LIMIT 1`, [companyId, prefix]);
     return rows.length > 0;
   }
 
-  /** Clear the unresolved-review marker for the current operation only. */
+  /** Persist a confirmed outcome for this exact review/head; only pending rows block eligibility. */
+  async settleUnresolvedReviewMarker(companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string, operationId: string, outcome: 'known' | 'veto' | 'refused'): Promise<boolean> {
+    const key = `${reviewMarkerPrefix(companyId, org, projectId, repoId, prId)}${commit.toLowerCase()}:${operationId}`;
+    return (await this.db.execute(
+      `UPDATE ${NS}.effect SET outcome=$3 WHERE company_id=$1 AND effect_key=$2 AND owner='reviewer-write' AND outcome='pending'`, [companyId, key, outcome])).rowCount > 0;
+  }
   async clearUnresolvedReviewMarker(companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string, operationId: string): Promise<void> {
-    const key = reviewMarkerPrefix(companyId, org, projectId, repoId, prId, commit) + operationId;
-    await this.db.execute(
-      `DELETE FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 AND owner='reviewer-write' AND outcome='pending'`, [companyId, key]);
+    await this.settleUnresolvedReviewMarker(companyId, org, projectId, repoId, prId, commit, operationId, 'known');
   }
   async forget(companyId: string, key: string): Promise<void> { await this.db.execute(`DELETE FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [companyId, key]); }
   /** Release an unconfirmed claim only if its timestamp and owner both match. */

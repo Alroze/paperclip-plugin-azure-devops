@@ -56,7 +56,7 @@ async function setup(t: TestContext) {
     assert.ok([thread, reply, status, vote].includes(operation), `Unexpected mock operation: ${operation}`);
     writes.push({ prId, operation });
     if (operation === thread && typeof init?.body === 'string') threadBodies.push(JSON.parse(init.body));
-    return mock.respond?.(operation) ?? Response.json({ id: 3, comments: [{ id: 1 }] });
+    return mock.respond?.(operation) ?? Response.json(operation === vote ? { vote: 10 } : { id: 3, comments: [{ id: 1 }] });
   };
 
   const runner = () => makeToolRunner(new Service(harness.host), async () => 'Test agent');
@@ -155,8 +155,13 @@ for (const scenario of cases) {
     assert.deepEqual(operations(), scenario.operations);
 
     const changed = await run(scenario.tool, { ...scenario.args, ...scenario.changed }, ctx(scenario.agent));
-    assert.equal(changed.error, undefined, changed.content);
-    assert.deepEqual(operations(), [...scenario.operations, ...scenario.operations]);
+    if (scenario.tool === 'ado_pr_review_post') {
+      assert.equal(changed.error, 'review_busy');
+      assert.deepEqual(operations(), scenario.operations, 'unknown review outcome blocks every later review on the PR');
+    } else {
+      assert.equal(changed.error, undefined, changed.content);
+      assert.deepEqual(operations(), [...scenario.operations, ...scenario.operations]);
+    }
     const otherPr = await run(scenario.tool, { ...scenario.args, prId: 42 }, ctx(scenario.agent));
     assert.equal(otherPr.error, undefined, otherPr.content);
     assert.deepEqual(operations(42), scenario.operations);

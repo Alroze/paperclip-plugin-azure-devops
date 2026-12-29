@@ -225,7 +225,7 @@ test('security verdict: missing, on an older head, or -5 is not ready; the reque
   // A -5 from the security reviewer: the completion gate already refuses a rejecting vote, and the verdict function is not satisfied either.
   await verdict(PR, SECURITY, -5); green(PR);
   await tick();
-  assert.equal((await stateOf()).reason_code, 'unresolved_review', 'a -5 vote leaves a marker on that head');
+  assert.equal((await stateOf()).reason_code, 'not_ready', 'a known -5 veto is not an unresolved write');
   assert.equal(patches().length, 0);
   await run(CANCEL, { prId: PR, repository: 'KippiOwl', reason: 'reset for next case' }, ctx(OPERATOR_AGENT));
   // On an older head: the verdict was given on H0, the armed head is H1.
@@ -985,10 +985,11 @@ test('armed auto-complete: review-first, unreadable review gate, and merge-first
   assert.equal((await stateOf()).reason_code, 'unresolved_review');
 
   await svc.store.clearUnresolvedReviewMarker(...key);
+  const lateKey = [key[0], key[1], key[2], key[3], key[4], key[5], 'synthetic-review-late'] as const;
   const claim = svc.store.claimReviewDispatch;
   let injected = false;
   svc.store.claimReviewDispatch = async (...args) => {
-    injected = await svc.store.markUnresolvedReview(...key);
+    injected = await svc.store.markUnresolvedReview(...lateKey);
     return claim.call(svc.store, ...args);
   };
   try { await tick(); } finally { svc.store.claimReviewDispatch = claim; }
@@ -999,7 +1000,7 @@ test('armed auto-complete: review-first, unreadable review gate, and merge-first
   assert.ok(await guardRefusal('unresolved_review'));
   assert.equal(await new AutoCompleteStore(h!.host.db).claimedOn(COMPANY, day(h!.now.t)), 0);
 
-  await svc.store.clearUnresolvedReviewMarker(...key);
+  await svc.store.clearUnresolvedReviewMarker(...lateKey);
   svc.store.claimReviewDispatch = async () => { throw new Error('review dispatch gate unavailable'); };
   try { await tick(); } finally { svc.store.claimReviewDispatch = claim; }
   assert.equal(patches().length, 0);
@@ -1033,7 +1034,7 @@ test('last read: connection bookkeeping is written after the completion call has
   const original = store.setConnection;
   let armedWrite = false; const left: number[] = [];
   store.setConnection = async (...a: unknown[]) => { if (armedWrite) { armedWrite = false; left.push(patches().length); } return original.apply(svc.store, a as never); };
-  atPrRead(4, () => { armedWrite = true; });
+  atPrRead(5, () => { armedWrite = true; });
   try { await tick(); } finally { store.setConnection = original; fake.extra = null; }
   assert.equal(patches().length, 1, 'the eligible pull request is completed once');
   assert.equal(left.length, 1, 'fixture: the bookkeeping of the last check was written');

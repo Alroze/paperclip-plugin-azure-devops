@@ -394,9 +394,17 @@ export class Service {
       return { result: 'skipped', reason };
     }
     const original = expectedVote;
+    const operationId = this.host.uuid();
+    if (!(await this.store.markUnresolvedReview(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId))) {
+      return { result: 'failed', error: 'a review or merge dispatch is in progress', uncertain: false };
+    }
     const zeroed = await this.writeOwnVote(api, project.projectId, snap, botId, 0, [original], false);
-    if (zeroed.result === 'skipped') { this.host.log.info('skipped the reviewer refresh: the pull request or the reviewer vote changed', { ...pr, reason: zeroed.reason }); return { result: 'skipped', reason: zeroed.reason }; }
+    if (zeroed.result === 'skipped') {
+      await this.store.settleUnresolvedReviewMarker(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId, 'refused');
+      this.host.log.info('skipped the reviewer refresh: the pull request or the reviewer vote changed', { ...pr, reason: zeroed.reason }); return { result: 'skipped', reason: zeroed.reason };
+    }
     if (zeroed.result === 'failed') {
+      if (!zeroed.uncertain) await this.store.settleUnresolvedReviewMarker(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId, 'refused');
       // Uncertain: the zeroing failed but the vote reads 0, which may be our write or a withdrawal. Nothing is restored over it.
       if (zeroed.uncertain) this.host.log.warn('the reviewer vote reads 0 after a failed refresh: the zeroing is not confirmed; the vote was NOT restored, check the reviewer vote by hand', { ...pr, vote: original, error: zeroed.error });
       else this.host.log.warn('could not refresh the reviewer vote on a stuck reviewer policy', { ...pr, error: zeroed.error });
@@ -409,7 +417,10 @@ export class Service {
     this.host.metric('ado.policy.reviewer_refresh_sent', 1, { company: companyId });
     await (this.host.clientDeps?.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(2000);
     const restored = await this.writeOwnVote(api, project.projectId, snap, botId, original, [0], true);
-    if (restored.result === 'written') { this.host.log.info('refreshed the reviewer vote on a stuck reviewer policy', { ...pr }); return { result: 'refreshed' }; }
+    if (restored.result === 'written') {
+      await this.store.settleUnresolvedReviewMarker(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId, 'known');
+      this.host.log.info('refreshed the reviewer vote on a stuck reviewer policy', { ...pr }); return { result: 'refreshed' };
+    }
     const why = restored.result === 'skipped'
       ? ({
         head_changed: 'the head changed; the vote stays 0 on the old head and needs a fresh review',

@@ -57,14 +57,14 @@ const refused = (out: Awaited<ReturnType<typeof run>>) => {
   assert.equal(completions().length, 0);
 };
 
-ok('concurrent review runs: a successful vote clears only its own marker; positive readback, later verdict and restart do not resolve the other', async () => {
+ok('concurrent review runs: unknown outcome blocks new review, restart, and every later PR head', async () => {
   setMode();
   const { prId, pr } = await readyPr();
   const first = ctx(REVIEWER_AGENT); const second = ctx(REVIEWER_AGENT);
   let started!: () => void; let release!: () => void;
   const firstSend = new Promise<void>(resolve => { started = resolve; });
   const finishFirst = new Promise<void>(resolve => { release = resolve; });
-  const markers = () => h!.pg.query<{ effect_key: string }>(`SELECT effect_key FROM ${NS}.effect WHERE owner='reviewer-write' ORDER BY effect_key`);
+  const markers = () => h!.pg.query<{ effect_key: string }>(`SELECT effect_key FROM ${NS}.effect WHERE owner='reviewer-write' AND outcome='pending' ORDER BY effect_key`);
   fake.extra = async (method, path, _query, body) => {
     if (method !== 'PUT' || !path.includes(`/pullrequests/${prId}/reviewers/`)) return;
     if ((body as { vote: number }).vote === 5) {
@@ -80,8 +80,7 @@ ok('concurrent review runs: a successful vote clears only its own marker; positi
   try {
     await Promise.race([firstSend, uncertain.then(out => assert.fail(JSON.stringify(out)))]);
     h!.now.t += 1000;
-    const success = await review(prId, 10, second);
-    assert.equal(success.error, undefined, JSON.stringify(success));
+    assert.equal((await review(prId, 10, second)).error, 'review_busy');
     assert.equal((await markers()).length, 1);
     assert.match((await markers())[0]!.effect_key, new RegExp(first.runId));
     refused(await propose(prId));
@@ -93,12 +92,12 @@ ok('concurrent review runs: a successful vote clears only its own marker; positi
   const failure = await uncertain;
   assert.ok(failure instanceof UnknownWriteOutcome);
   assert.equal(failure.out.error, 'ado_unavailable');
-  assert.ok(pr.reviewers.some(reviewer => reviewer.vote === 10));
+  assert.ok(pr.reviewers.every(reviewer => reviewer.vote !== 5), 'the unknown response did not confirm an applied vote');
   const restarted = runner(new Service(h!.host));
   const readback = await facts(prId, restarted);
   assert.equal(data(readback).ready, false);
   assert.match(data(readback).missing.join('; '), /unresolved review write/);
-  assert.ok(data(readback).verdicts.some((verdict: { vote: number }) => verdict.vote === 10));
+  assert.ok(data(readback).verdicts.some((verdict: { vote: number }) => verdict.vote === 5));
   refused(await propose(prId, restarted));
 
   await h!.pg.execute(`UPDATE ${NS}.effect SET at='2020-01-01' WHERE owner='reviewer-write'`);
@@ -113,16 +112,48 @@ ok('concurrent review runs: a successful vote clears only its own marker; positi
 
   const oldHead = pr.lastMergeSourceCommit.commitId;
   pr.lastMergeSourceCommit = { commitId: 'b'.repeat(40) };
-  assert.equal((await review(prId)).error, undefined);
+  assert.equal((await review(prId)).error, 'review_busy');
   assert.equal(await has(prId, oldHead), true);
+  assert.equal(await has(prId), true);
+  assert.equal(data(await facts(prId)).ready, false);
+  const proposal = await propose(prId);
+  assert.equal(proposal.error, 'not_ready');
+  assert.equal(completions().length, 0);
+});
+
+ok('known veto and definitive refusal are durable outcomes, not unresolved markers; same-head review can safely retry', async () => {
+  setMode();
+  const { prId } = await readyPr();
+  assert.equal((await review(prId, -10)).error, undefined);
   assert.equal(await has(prId), false);
-  assert.equal(data(await facts(prId)).ready, true);
+  assert.equal((await review(prId, 10)).error, undefined);
+  assert.equal(await has(prId), false);
+
+  const context = ctx(REVIEWER_AGENT);
+  fake.fail(/^PUT .*\/reviewers\//, 400);
+  assert.equal((await review(prId, 5, context)).error, 'ado_bad_request');
+  assert.equal(await has(prId), false);
+  assert.equal((await review(prId, 5, context)).error, undefined);
+  assert.equal(await has(prId), false);
+});
+
+ok('unusable success stays blocked for approval and final manual completion', async () => {
+  setMode();
+  const { prId, pr } = await readyPr();
+  assert.equal((await review(prId, 10)).error, undefined);
   const proposal = await propose(prId);
   assert.equal(proposal.error, undefined, JSON.stringify(proposal));
-  assert.equal((await approve(data(proposal).actionId, pr.lastMergeSourceCommit.commitId)).error, undefined);
-  assert.equal((await apply(data(proposal).actionId)).error, undefined);
-  assert.equal(completions().length, 1);
-  completions().forEach(call => assert.deepEqual((call.body as { lastMergeSourceCommit: unknown }).lastMergeSourceCommit, pr.lastMergeSourceCommit));
+  const actionId = data(proposal).actionId as string;
+  assert.equal((await approve(actionId, pr.lastMergeSourceCommit.commitId)).error, undefined);
+  fake.extra = async (method, path, _query, body) => method === 'PUT' && path.includes(`/pullrequests/${prId}/reviewers/`) && (body as { vote: number }).vote === 5
+    ? { status: 200, body: {} } : undefined;
+  try {
+    await assert.rejects(review(prId, 5), (error: unknown) => error instanceof UnknownWriteOutcome);
+  } finally { fake.extra = null; }
+  assert.equal(await has(prId), true);
+  assert.equal(data(await facts(prId)).ready, false);
+  assert.equal((await apply(actionId)).error, 'not_ready');
+  assert.equal(completions().length, 0);
 });
 
 for (const mode of ['approvers', 'board', 'both']) {
@@ -141,7 +172,7 @@ for (const mode of ['approvers', 'board', 'both']) {
       await svc.store.clearUnresolvedReviewMarker(...markerArgs(prId), 'after-proposal');
       assert.equal((await approve(actionId, pr.lastMergeSourceCommit.commitId)).error, undefined);
       interactionId = (await h!.pg.query<{ interaction_id: string }>(`SELECT interaction_id FROM ${NS}.action WHERE id=$1`, [actionId]))[0]!.interaction_id;
-      await mark(prId, 'after-proposal');
+      await mark(prId, 'after-approval');
     }
     if (mode !== 'approvers') {
       const card = h!.interactions.get(interactionId)!;
@@ -149,6 +180,7 @@ for (const mode of ['approvers', 'board', 'both']) {
     }
     refused(await apply(actionId));
     await svc.store.clearUnresolvedReviewMarker(...markerArgs(prId), 'after-proposal');
+    await svc.store.clearUnresolvedReviewMarker(...markerArgs(prId), 'after-approval');
 
     const original = svc.store.claimReviewDispatch;
     let injected = false;
@@ -242,7 +274,7 @@ ok('a held dispatch fence refuses a late veto without a verdict or provider writ
     assert.equal(fake.calls.slice(start).filter(call => call.method === 'PUT' || call.method === 'POST').length, 0);
     assert.deepEqual(await svc.store.verdictsFor(company, project, repo, prId, head), []);
     assert.equal(await svc.store.claimReviewDispatch(...markerArgs(prId)), null);
-    assert.equal(await svc.store.markUnresolvedReview(...markerArgs(prId, 'f'.repeat(40)), 'other-head'), true);
+    assert.equal(await svc.store.markUnresolvedReview(...markerArgs(prId, 'f'.repeat(40)), 'other-head'), false);
   } finally { await release(); }
   assert.equal(await mark(prId, 'after-release'), true);
   assert.equal(await otherStore.claimReviewDispatch(...markerArgs(prId)), null);

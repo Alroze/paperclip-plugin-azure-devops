@@ -282,7 +282,9 @@ export class AdoApi {
   }
   /** `noRetry`: the automatic heal sends one attempt per call and reconciles by a read; the board's manual action keeps the client's retries. */
   async putReviewer(project: string, repo: string, prId: number, reviewerId: string, vote: number, opts: { noRetry?: boolean } = {}) {
-    return (await this.c.request<{ vote?: number }>('PUT', `${git(repo)}/pullrequests/${prId}/reviewers/${enc(reviewerId)}`, { project, body: { vote }, noRetry: opts.noRetry })).data;
+    const data = (await this.c.request<{ vote?: number }>('PUT', `${git(repo)}/pullrequests/${prId}/reviewers/${enc(reviewerId)}`, { project, body: { vote }, noRetry: opts.noRetry })).data;
+    if (!data || data.vote !== vote) throw new AdoError('ado_unavailable', 200, 'Azure DevOps did not confirm the reviewer vote');
+    return data;
   }
   async postStatus(project: string, repo: string, prId: number, s: { state: 'pending' | 'succeeded' | 'failed' | 'error' | 'notApplicable'; description: string; genre: string; name: string; targetUrl?: string; iterationId?: number }) {
     const body: Record<string, unknown> = { state: s.state, description: s.description.slice(0, 400), context: { name: s.name, genre: s.genre } };

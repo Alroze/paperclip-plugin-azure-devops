@@ -258,8 +258,27 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       try { interactionId = await humanCard(run.companyId, issueId, actionId, prompt, details, `Approved by ${await agentName(run.companyId, run.agentId)}.`); }
       catch (e) { if (e instanceof ToolError && e.code === 'task_unreadable') await endUnreadable(run, row.tool, actionId, issueId); throw e; }
     }
-    const r = await host.db.execute(`UPDATE ${NS}.action SET status=$3, approved_by_agent_id=$4, approved_commit=$5, approved_at=$6::timestamptz, interaction_id=COALESCE($7::uuid,interaction_id), precondition_snapshot=$8::jsonb WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`,
-      [run.companyId, actionId, both ? 'awaiting_confirmation' : 'approved', run.agentId, commitNow || null, nowIso(), interactionId, JSON.stringify(facts ?? {})]);
+    let r: { rowCount: number };
+    if (row.tool === 'ado_pr_complete_apply') {
+      const stored = row.args_redacted; const prId = num(stored.prId)!;
+      const { project, repo } = await requireRepo(svc, run.companyId, cfg, { repository: str(stored.repository), project: str(stored.project) });
+      const { snap: beforeFence } = await svc.syncPr(run.companyId, cfg, project, repo, prId, 'gate:ado_pr_approval_fence');
+      const release = await svc.store.claimReviewDispatch(run.companyId, beforeFence.org, beforeFence.projectId, beforeFence.repoId, prId, beforeFence.lastMergeSourceCommit);
+      if (!release) throw new ToolError('not_ready', 'An unresolved review write or merge dispatch is pending; approval was not recorded.');
+      try {
+        const { snap, links } = await svc.syncPr(run.companyId, cfg, project, repo, prId, 'gate:ado_pr_approval_fresh');
+        if (snap.lastMergeSourceCommit !== commitNow) throw new ToolError('commit_changed', 'The pull request changed while approval was being recorded. Read it again.');
+        facts = await evaluateApproval(svc, run.companyId, cfg, project, snap, links, { approverId: run.agentId, proposerId: row.agent_id });
+        const live = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
+        if (live.length) facts.missing.push(...live);
+        if (facts.missing.length) throw new ToolError('not_ready', `Not ready to approve: ${[...new Set(facts.missing)].join('; ')}.`);
+        r = await host.db.execute(`UPDATE ${NS}.action SET status=$3, approved_by_agent_id=$4, approved_commit=$5, approved_at=$6::timestamptz, interaction_id=COALESCE($7::uuid,interaction_id), precondition_snapshot=$8::jsonb WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`,
+          [run.companyId, actionId, both ? 'awaiting_confirmation' : 'approved', run.agentId, commitNow, nowIso(), interactionId, JSON.stringify(facts)]);
+      } finally { await release(); }
+    } else {
+      r = await host.db.execute(`UPDATE ${NS}.action SET status=$3, approved_by_agent_id=$4, approved_commit=$5, approved_at=$6::timestamptz, interaction_id=COALESCE($7::uuid,interaction_id), precondition_snapshot=$8::jsonb WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`,
+        [run.companyId, actionId, both ? 'awaiting_confirmation' : 'approved', run.agentId, commitNow || null, nowIso(), interactionId, JSON.stringify(facts ?? {})]);
+    }
     if (!r.rowCount) throw new ToolError('wrong_state', 'The action changed while you were deciding');
     const who = await agentName(run.companyId, run.agentId);
     await audit(svc, host, run, row.tool, row.args_redacted, 'approved', issueId, { by: who, commit: commitNow.slice(0, 7), verdicts: facts?.verdicts.map((v) => `${v.fn}:${v.vote}`) });
@@ -561,7 +580,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       recheck: async (row) => {
         const { snap, links } = await current(prId);
         const problems = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
-        // Verdicts and the gate are keyed by commit: a push after approval empties them, so approved code is exactly what gets merged.
+        // Board mode has no agent verdict requirements, but it still re-reads the unresolved marker.
         if (row.gate_mode !== 'board') problems.push(...(await evaluateApproval(svc, run.companyId, cfg, project, snap, links, { proposerId: row.agent_id })).missing);
         else await rejectUnresolvedReview(snap);
         return { hash: hashArgs(approvedFields(snap)), problems };
@@ -590,10 +609,14 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         const beforeSend = async () => {
           if (checkScope) await checkScope();
           const release = await svc.store.claimReviewDispatch(run.companyId, snap.org, snap.projectId, snap.repoId, snap.prId, approved);
-          if (!release) {
-            throw new ToolError('not_ready', `An unresolved review write or merge dispatch is pending on commit ${approved.slice(0, 7)}.`);
-          }
+          if (!release) throw new ToolError('not_ready', `An unresolved review write or merge dispatch is pending on commit ${approved.slice(0, 7)}.`);
           dispatch.release = release;
+          const fresh = await current(prId);
+          if (fresh.snap.lastMergeSourceCommit !== approved) throw new ToolError('state_changed', 'The pull request head changed before completion.');
+          const problems = completionProblems(fresh.snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
+          if (row.gate_mode !== 'board') problems.push(...(await evaluateApproval(svc, run.companyId, cfg, project, fresh.snap, fresh.links, { proposerId: row.agent_id })).missing);
+          else await rejectUnresolvedReview(fresh.snap);
+          if (problems.length) throw new ToolError('not_ready', `Not ready to complete: ${[...new Set(problems)].join('; ')}.`);
         };
         const done = await svc.api(run.companyId, cfg, 'author').completePr(snap.projectId, snap.repoId, prId, approved, opts, beforeSend)
           .finally(async () => { await dispatch.release?.().catch(() => host.log.error('could not release merge dispatch fence', { prId })); });

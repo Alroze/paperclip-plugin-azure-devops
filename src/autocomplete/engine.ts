@@ -303,7 +303,7 @@ export async function settleAutoComplete(svc: Service, host: Host, companyId: st
  * Returns the refusal or the evaluation that authorizes the call.
  */
 async function decideAt(svc: Service, host: Host, companyId: string, row: RequestRow, day: string, claimedAt: string, store: AutoCompleteStore,
-  o: Observed): Promise<{ refusal: Refusal | null; evaluation: Record<string, unknown> | null }> {
+  o: Observed, allowDispatched = false): Promise<{ refusal: Refusal | null; evaluation: Record<string, unknown> | null }> {
   const refuse = (code: string, terminal: boolean, reason: string): { refusal: Refusal; evaluation: null } => ({ refusal: { code, terminal, release: true, reasons: [reason] }, evaluation: null });
   // 1. The bound issue. Its link, scoped authorship and verdicts are read in step 3, in one statement.
   const issueRef = row.issue_id ? await host.issues.get(companyId, row.issue_id).catch(() => null) : null;
@@ -313,7 +313,7 @@ async function decideAt(svc: Service, host: Host, companyId: string, row: Reques
   if (after.reconcile.paused) return refuse('paused', false, 'the company reconcile is paused');
   if (!fixedProject(after)) return refuse('out_of_scope', true, `the ${AUTOCOMPLETE_FIXED.project} project is no longer configured`);
   const cur = await store.byId(companyId, row.id);
-  if (!cur || cur.state !== 'applying' || cur.dispatched_at || cur.claimed_at === null || iso(ms(cur.claimed_at)) !== claimedAt) {
+  if (!cur || cur.state !== 'applying' || (!allowDispatched && cur.dispatched_at) || cur.claimed_at === null || iso(ms(cur.claimed_at)) !== claimedAt) {
     return { refusal: { code: 'not_applying', terminal: false, release: false, reasons: ['the request changed before the call'] }, evaluation: null };
   }
   const scope = scopeOf(after, o.snap, cur.repo_id);
@@ -450,17 +450,24 @@ async function settleArmed(svc: Service, host: Host, companyId: string, cfg: Con
     if (!(await store.markDispatched(companyId, row.id, iso(at), { claimedAt: nowIso, day: bounds.day }))) {
       throw refuse({ code: 'dispatch_lost', terminal: false, release: true, reasons: ['the claim, its expiry or its UTC day changed before the call'] });
     }
-    // 5. The last provider check. The guard's own reads and the audit and mark writes above wait on the database, and a PR editor can move the target or the head
-    //    during that time; nothing above re-reads the pull request after read 3. So the repository, target and armed head are read from Azure DevOps here, after
-    //    the mark. Check the review marker after that provider read, then check expiry and the UTC day with no further waits before sending.
+    // 5. Hold the PR-wide review fence while the final provider and ledger evidence is read. Otherwise a review could finish
+    //    between the evidence read and dispatch, leaving a stale verdict/thread snapshot despite having no pending marker.
     let stale: Refusal | null;
     try {
-      const check = await lastProviderCheck(svc, companyId, fresh, project2, row);
-      state.book = check.book;
-      stale = check.refusal;
-      if (!stale) {
-        state.releaseReviewDispatch = await svc.store.claimReviewDispatch(companyId, live.snap.org, live.snap.projectId, live.snap.repoId, row.pr_id, row.head_commit);
-        if (!state.releaseReviewDispatch) stale = { code: 'unresolved_review', terminal: false, release: true, reasons: ['there is an unresolved review write or merge dispatch pending on this commit'] };
+      state.releaseReviewDispatch = await svc.store.claimReviewDispatch(companyId, live.snap.org, live.snap.projectId, live.snap.repoId, row.pr_id, o.snap.lastMergeSourceCommit);
+      if (!state.releaseReviewDispatch) stale = { code: 'unresolved_review', terminal: false, release: true, reasons: ['there is an unresolved review write or merge dispatch pending on this pull request'] };
+      else {
+        const latest = await observe(svc, host, companyId, fresh, project2, row);
+        if (!latest) stale = { code: 'out_of_scope', terminal: true, release: true, reasons: ['the pull request is outside the configured scope'] };
+        else {
+          const final = await decideAt(svc, host, companyId, row, bounds.day, nowIso, store, latest, true);
+          stale = final.refusal;
+        }
+        if (!stale) {
+          const check = await lastProviderCheck(svc, companyId, fresh, project2, row);
+          state.book = check.book;
+          stale = check.refusal;
+        }
       }
     } catch (e) { stale = unreadable(e); }
     const sendMs = host.now();
