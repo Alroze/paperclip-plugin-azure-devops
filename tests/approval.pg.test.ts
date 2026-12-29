@@ -1016,14 +1016,14 @@ ok('Build acceptance: a legacy row an earlier version already marked as applying
   assert.deepEqual(p.patches(), []);
 });
 
-// ALR-1209 correction: exact legacy approved Board action, accepted card without host-recorded human provenance.
+// ALR-1192: exact legacy approved Board action, accepted card without host-recorded human provenance.
 // Marker ages are relative to the test host clock so both sides of the 15-minute window are deterministic.
-ok('Build legacy Board apply marker: direct replay and background settlement preserve terminal uncertainty without writing', async () => {
+ok('Build legacy Board apply marker older than 15 minutes: direct replay and background settlement end as unknown without writing', async () => {
   setMode(approval({ mode: 'board' }));
   const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
   await h!.pg.execute(`UPDATE ${NS}.action SET status='approved', approved_at=$2 WHERE id=$1`, [p.actionId, new Date(h!.host.now())]);
   decide(await cardOf(p.actionId), { resolvedByUserId: null });
-  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, $3)`, [COMPANY, `apply:${p.actionId}`, new Date(h!.host.now() - 9 * 60_000)]);
+  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, $3)`, [COMPANY, `apply:${p.actionId}`, new Date(h!.host.now() - 16 * 60_000)]);
   const qResult = await unknownOutcome(p.queue({ actionId: p.actionId }));
   assert.equal(qResult.error, 'outcome_unknown');
   assert.equal((await rowOf(p.actionId)).status, 'failed');
@@ -1033,7 +1033,7 @@ ok('Build legacy Board apply marker: direct replay and background settlement pre
   const q2 = await buildProposal(nextKey(), approval({ mode: 'board' }));
   await h!.pg.execute(`UPDATE ${NS}.action SET status='approved', approved_at=$2 WHERE id=$1`, [q2.actionId, new Date(h!.host.now())]);
   decide(await cardOf(q2.actionId), { resolvedByUserId: null });
-  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, $3)`, [COMPANY, `apply:${q2.actionId}`, new Date(h!.host.now() - 9 * 60_000)]);
+  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, $3)`, [COMPANY, `apply:${q2.actionId}`, new Date(h!.host.now() - 16 * 60_000)]);
   assert.equal(await settleApprovedActions(svc, run), 1, 'background settlement observes and terminally settles the legacy row');
   assert.equal((await rowOf(q2.actionId)).status, 'failed');
   assert.equal((await rowOf(q2.actionId)).result?.error, 'outcome_unknown');
@@ -1044,7 +1044,7 @@ ok('Build old marker on a pending accepted card is terminal uncertainty, not wro
   setMode(approval({ mode: 'board' }));
   const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
   decide(await cardOf(p.actionId), { resolvedByUserId: null });
-  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, $3)`, [COMPANY, `apply:${p.actionId}`, new Date(h!.host.now() - 9 * 60_000)]);
+  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, $3)`, [COMPANY, `apply:${p.actionId}`, new Date(h!.host.now() - 16 * 60_000)]);
   const out = await unknownOutcome(p.queue({ actionId: p.actionId }));
   assert.equal(out.error, 'outcome_unknown');
   assert.notEqual(out.error, 'wrong_state');
