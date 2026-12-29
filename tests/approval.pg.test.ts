@@ -922,8 +922,11 @@ ok('Board requeue refuses a selected Build evaluation before any provider write 
     assert.deepEqual(await requeueBoardPolicyEvaluation(svc, COMPANY, cfg, project.name, project.projectId, prId, 'e0'), [], label);
     assert.equal(writes(), before, `${label}: no provider write`);
   };
+  await refused([{ evaluationId: 'e0', status: 'queued', configuration: { type: { displayName: 'Mystery policy' } } }], 'unknown nonblank policy type');
   await refused([{ evaluationId: 'e0', status: 'queued', configuration: { type: {} } }], 'unknown policy type');
   await refused([{ evaluationId: 'e0', status: 'queued', configuration: {} }], 'missing policy type');
+  await refused([{ evaluationId: 'e0', status: 'queued', configuration: { isEnabled: false, type: { displayName: 'Status' } } }, { evaluationId: 'e0', status: 'queued', configuration: { isEnabled: true, type: { displayName: 'Status' } } }], 'disabled conflicting evaluation ID');
+  await refused([{ evaluationId: 'e0', status: 'queued', configuration: { type: { displayName: 'Status', name: 'Build' } } }], 'contradictory provider identity');
   await refused([
     { evaluationId: 'e0', status: 'queued', configuration: { type: { displayName: 'Status' } } },
     { evaluationId: 'e0', status: 'queued', configuration: { type: { displayName: 'Build' } } },
