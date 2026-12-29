@@ -156,6 +156,21 @@ test('signed artifact downloads: default guard, no authorization header, no redi
   } finally { await fake.stop(); }
 });
 
+test('unreadable reviewer PUT response retains prior error handling instead of Build-only unknown-reply opt-in', async () => {
+  const fake = await new FakeAdo().start();
+  try {
+    const client = new AdoClient('reviewer', cfgFor(fake), {
+      ...deps(fake),
+      fetch: async () => new Response(new ReadableStream<Uint8Array>({ start(controller) { controller.error(new Error('synthetic body-read failure')); } }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    });
+    const out = async () => {
+      try { await client.request('PUT', 'git/repositories/r1/pullRequests/1/reviewers/reviewer-bot', { body: { vote: 10 } }); return {}; }
+      catch (e) { return { error: (e as Error).message }; }
+    };
+    await assert.rejects(() => trackWrites(true, out), (e: unknown) => e instanceof UnknownWriteOutcome, 'reviewer writes still cannot report success on a body-read failure');
+  } finally { await fake.stop(); }
+});
+
 test('HTML 502 write: ado_unavailable, claim stays open -> UnknownWriteOutcome', async () => {
   const toolOut = async (p: Promise<unknown>): Promise<{ error?: string }> => {
     try { await p; return {}; } catch (e) { return { error: (e as AdoError).code }; }

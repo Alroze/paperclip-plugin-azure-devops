@@ -881,7 +881,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
           const done = await api.requeuePolicyEvaluation(project.projectId, evaluationId, async () => {
             const target = await buildNow();
             if (!target || target.evaluationId !== evaluationId || buildHashForReplay(target, row) !== row.args_hash) throw new ToolError('state_changed', 'The PR head or selected Build policy changed after approval; propose it again');
-          });
+          }, true);
           const { commit, state, buildDefinitionId } = row.args_redacted;
           if (typeof done?.status !== 'string' || !done.status.trim()) {
             return { summary: `Build policy configuration ${configurationId} queue outcome is unknown on ${repo} !${prId}; check Azure DevOps before trying again.`, error: 'outcome_unknown', data: { prId, commit, configurationId, buildDefinitionId, outcome: 'unknown', evaluations: [{ evaluationId, before: state, after: null, outcome: 'unknown' }] } };

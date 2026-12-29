@@ -1158,6 +1158,25 @@ ok('Build acceptance: an unreadable 2xx PATCH reply is unknown and is never retr
   } finally { fake.extra = null; }
 });
 
+ok('Build background settle: a verified human acceptance with unreadable 2xx reply records uncertainty and posts the outcome-unknown notice', async () => {
+  const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
+  const card = await cardOf(p.actionId);
+  decide(card, { resolvedByUserId: 'board-user' });
+  fake.bodyReadFailures = 1;
+  try {
+    assert.equal(await settleApprovedActions(svc, run), 1);
+    const terminal = await rowOf(p.actionId);
+    assert.equal(terminal.status, 'failed');
+    assert.equal(terminal.result?.error, 'outcome_unknown');
+    assert.deepEqual(p.patches(), ['build-41'], 'the approved exact target was written once');
+    const issueId = (await h!.pg.query<{ issue_id: string }>(`SELECT issue_id FROM ${NS}.action WHERE id=$1`, [p.actionId]))[0]!.issue_id;
+    const issue = h!.issues.get(issueId)!;
+    const notice = issue.comments.at(-1) ?? '';
+    assert.match(notice, /approved Azure DevOps action has an unknown outcome/i);
+    assert.doesNotMatch(notice, /could not be applied/i);
+  } finally { fake.bodyReadFailures = 0; }
+});
+
 ok('Build acceptance: a 2xx PATCH whose body read drops the connection is unknown, one attempt, no fallback', async () => {
   const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
   decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user' });
@@ -1167,6 +1186,18 @@ ok('Build acceptance: a 2xx PATCH whose body read drops the connection is unknow
     assert.equal(result.error, 'outcome_unknown', JSON.stringify(result));
     assert.equal(data(result).outcome, 'unknown');
     assert.deepEqual(p.patches(), ['build-41'], 'one attempt, no fallback on body read failure');
+    const terminal = await rowOf(p.actionId);
+    assert.equal(terminal.status, 'failed');
+    assert.equal(terminal.result?.error, 'outcome_unknown');
+    assert.equal((await unknownOutcome(p.queue({ actionId: p.actionId }))).error, 'outcome_unknown', 'terminal replay preserves uncertainty');
+    assert.deepEqual(p.patches(), ['build-41'], 'terminal replay sends no additional write');
+
+    const fresh = data(await p.queue({ configurationId: 41 }));
+    assert.notEqual(fresh.actionId, p.actionId, 'a new proposal is a fresh action');
+    assert.equal(fresh.status, 'awaiting_confirmation');
+    assert.equal(p.patches().length, 1, 'a fresh proposal writes nothing before approval');
+    const freshCard = await cardOf(fresh.actionId);
+    assert.match(freshCard.prompt, /earlier attempt was interrupted and its outcome is unknown/i, 'the new human card preserves the earlier-attempt warning');
   } finally { fake.bodyReadFailures = 0; }
 });
 

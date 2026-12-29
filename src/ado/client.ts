@@ -142,7 +142,7 @@ export class AdoClient {
    * One REST call. Retries only idempotent transient failures, at most twice, honouring Retry-After.
    * `noRetry` turns every transport retry off: a caller that writes state (the automatic reviewer vote) must re-read and reconcile itself.
    */
-  async request<T = unknown>(method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', path: string, opts: { query?: Record<string, string | number | boolean | undefined>; body?: unknown; contentType?: string; apiVersion?: string; project?: string; etag?: string; allowNotModified?: boolean; baseUrl?: string; raw?: boolean; accept?: string; noRetry?: boolean; beforeSend?: () => Promise<void>; bytes?: boolean; /** A POST that only reads (a query or a preview). */ readOnly?: boolean } = {}): Promise<{ status: number; data: T; etag: string | null; headers: Headers }> {
+  async request<T = unknown>(method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', path: string, opts: { query?: Record<string, string | number | boolean | undefined>; body?: unknown; contentType?: string; apiVersion?: string; project?: string; etag?: string; allowNotModified?: boolean; baseUrl?: string; raw?: boolean; accept?: string; noRetry?: boolean; beforeSend?: () => Promise<void>; bytes?: boolean; /** A response body read failure after an acknowledged Build evaluation PATCH means the write outcome is unknown. */ allowUnreadableWriteReply?: boolean; /** A POST that only reads (a query or a preview). */ readOnly?: boolean } = {}): Promise<{ status: number; data: T; etag: string | null; headers: Headers }> {
     const parked = this.gate.parkedSeconds();
     if (parked > 0) throw new AdoError('ado_rate_limited', 429, `identity ${this.role} is parked`, parked);
     const base = opts.baseUrl ?? this.orgBase;
@@ -193,7 +193,10 @@ export class AdoClient {
       if (opts.bytes) data = Buffer.from(await res.arrayBuffer());
       else {
         try { text = await res.text(); }
-        catch { text = null; }
+        catch (e) {
+          if (!opts.allowUnreadableWriteReply) throw e;
+          text = null;
+        }
         if (opts.raw) data = text;
         else if (text) { try { data = JSON.parse(text); } catch { data = undefined; } }
       }

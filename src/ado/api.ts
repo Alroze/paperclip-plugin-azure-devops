@@ -145,8 +145,8 @@ export class AdoApi {
     }
   }
   /** Asks Azure DevOps to evaluate a policy again (for a build policy: queue its pipeline on the current head). */
-  async requeuePolicyEvaluation(project: string, evaluationId: string, beforeSend?: () => Promise<void>) {
-    return (await this.c.request<{ status?: string; evaluationId?: string }>('PATCH', `policy/evaluations/${encodeURIComponent(evaluationId)}`, { project, apiVersion: '7.1-preview.1', beforeSend })).data;
+  async requeuePolicyEvaluation(project: string, evaluationId: string, beforeSend?: () => Promise<void>, allowUnreadableWriteReply = false) {
+    return (await this.c.request<{ status?: string; evaluationId?: string }>('PATCH', `policy/evaluations/${encodeURIComponent(evaluationId)}`, { project, apiVersion: '7.1-preview.1', beforeSend, allowUnreadableWriteReply })).data;
   }
   /**
    * The identity that pushed `expectedHead` to `refName` (full ref name) in this repository, when the newest push to that ref is such a push; otherwise null.
