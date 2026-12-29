@@ -855,6 +855,45 @@ ok('malformed later policy row refuses an approved Build apply before any write'
   } finally { fake.policyEvaluationPages = null; }
 });
 
+ok('later policy pages require valid evaluation IDs before Board or human Build PATCH', async () => {
+  const { prId, queue, patches } = await buildQueuePR('ENG-455-ids');
+  const project = (await svc.cfg(COMPANY)).projects[0]!;
+  const page = [buildPolicy(41, 101), ...Array.from({ length: 99 }, (_, i) => buildPolicy(100 + i, 101))];
+  const boardPage = [{ evaluationId: 'E0', status: 'queued', configuration: { type: { displayName: 'Status' } } }, ...Array.from({ length: 99 }, (_, i) => ({ evaluationId: `other-${i}`, status: 'queued', configuration: { type: { displayName: 'Status' } } }))];
+  const badRows = [
+    { evaluationId: undefined, status: 'queued', configuration: { type: { displayName: 'Status' } } },
+    { evaluationId: 'bad/id', status: 'queued', configuration: { type: { displayName: 'Status' } } },
+    { evaluationId: 'valid-id', status: 'queued', configuration: {} },
+  ];
+  for (const bad of badRows) {
+    fake.extra = (method, path, query) => method === 'GET' && path.endsWith('/policy/evaluations') && query.get('$skip') === '100'
+      ? { status: 200, body: { value: [bad] } }
+      : method === 'GET' && path.endsWith('/policy/evaluations') && query.get('$skip') === '0'
+        ? { status: 200, body: { value: boardPage } } : undefined;
+    try {
+      const before = fake.calls.filter((c) => c.method === 'PATCH' && /policy\/evaluations\//.test(c.path)).length;
+      assert.deepEqual(await requeueBoardPolicyEvaluation(svc, COMPANY, await svc.cfg(COMPANY), project.name, project.projectId, prId, 'E0'), []);
+      assert.equal(fake.calls.filter((c) => c.method === 'PATCH' && /policy\/evaluations\//.test(c.path)).length, before);
+    } finally { fake.extra = null; }
+  }
+  for (const bad of badRows) {
+    fake.evaluations.set(prId, [buildPolicy(41, 101)]);
+    const proposal = data(await queue({ configurationId: 41 }));
+    const card = h!.interactions.get(proposal.interactionId)!;
+    decide(card, { resolvedByUserId: 'board-user' });
+    fake.extra = (method, path, query) => method === 'GET' && path.endsWith('/policy/evaluations') && query.get('$skip') === '100'
+      ? { status: 200, body: { value: [bad] } }
+      : method === 'GET' && path.endsWith('/policy/evaluations') && query.get('$skip') === '0'
+        ? { status: 200, body: { value: page } } : undefined;
+    try {
+      const before = patches().length;
+      assert.equal((await queue({ actionId: proposal.actionId })).error, 'ado_bad_request');
+      assert.equal(patches().length, before);
+      await h!.pg.execute(`UPDATE ${NS}.action SET status='failed' WHERE id=$1`, [proposal.actionId]);
+    } finally { fake.extra = null; }
+  }
+});
+
 ok('exact Build repeats reuse the pending proposal and respect rejection across repository aliases and evaluation states', async () => {
   setMode({ mode: 'board' });
   const { pr, prId, queue, patches } = await buildQueuePR('ENG-456');
@@ -964,6 +1003,14 @@ ok('Board requeue refuses a selected Build evaluation before any provider write 
   assert.deepEqual(out, [{ evaluationId: 'E0', before: 'queued', after: 'queued' }]);
   assert.equal(writes(), before + 1, 'a uniquely identified non-Build evaluation retains the Board action behavior');
 
+  fake.extra = (method, path) => method === 'PATCH' && /policy\/evaluations\//.test(path)
+    ? { status: 200, body: {} } : undefined;
+  try {
+    const unknown = await requeueBoardPolicyEvaluation(svc, COMPANY, cfg, project.name, project.projectId, prId, 'E0');
+    assert.deepEqual(unknown, [{ evaluationId: 'E0', before: 'queued', after: null, outcome: 'unknown' }]);
+    assert.equal(writes(), before + 2, 'one attempted PATCH and no fallback or retry');
+  } finally { fake.extra = null; }
+
   fake.extra = (method, path, query) => {
     if (method !== 'GET' || !path.endsWith('/policy/evaluations') || !query.get('artifactId')?.endsWith(`/${prId}`)) return;
     assert.equal(query.get('includeNotApplicable'), 'true');
@@ -974,7 +1021,7 @@ ok('Board requeue refuses a selected Build evaluation before any provider write 
   };
   try {
     assert.deepEqual(await requeueBoardPolicyEvaluation(svc, COMPANY, cfg, project.name, project.projectId, prId, 'e0'), [], 'same-ID duplicate on later evaluation page');
-    assert.equal(writes(), before + 1, 'same-ID duplicate on later evaluation page: no provider write');
+    assert.equal(writes(), before + 2, 'only the prior verified and unreadable attempts wrote; duplicate page does not PATCH');
   } finally { fake.extra = null; }
 });
 
@@ -1352,6 +1399,15 @@ ok('marked terminal rejection and expiry are replaced by outcome_unknown before 
     assert.equal(out.error, 'outcome_unknown', `${status} cannot hide a prior write`);
     assert.equal((await rowOf(p.actionId)).result?.error, 'outcome_unknown');
     assert.deepEqual(p.patches(), []);
+  }
+  for (const status of ['rejected', 'expired']) {
+    const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
+    await h!.pg.execute(`UPDATE ${NS}.action SET status=$2 WHERE id=$1`, [p.actionId, status]);
+    await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id,effect_key,at) VALUES ($1,$2,$3)`, [COMPANY, `apply:${p.actionId}`, new Date(h!.host.now() - 16 * 60_000)]);
+    assert.equal(await settleApprovedActions(svc, run), 1, `${status} terminal marker is selected by background settlement`);
+    assert.equal((await rowOf(p.actionId)).status, 'failed');
+    assert.equal((await rowOf(p.actionId)).result?.error, 'outcome_unknown');
+    assert.deepEqual(p.patches(), [], 'terminal-marker settlement never writes to the provider');
   }
 });
 

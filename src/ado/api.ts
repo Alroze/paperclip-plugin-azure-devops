@@ -130,7 +130,9 @@ export class AdoApi {
       const { data } = await this.c.request('GET', 'policy/evaluations', { project: projectId, apiVersion: '7.1-preview.1', query: { artifactId: `vstfs:///CodeReview/CodeReviewId/${projectId}/${prId}`, includeNotApplicable: true, '$top': top, '$skip': skip } });
       const page = strictValues(data);
       for (const row of page) {
-        text(record(record(record(row).configuration).type).displayName);
+        const evaluation = record(row);
+        if (typeof evaluation.evaluationId !== 'string' || !/^[a-z0-9_-]{1,100}$/i.test(evaluation.evaluationId)) shape();
+        text(record(record(evaluation.configuration).type).displayName);
         rows.push(row as AdoPolicyEvaluation);
       }
       if (page.length < top) return rows;

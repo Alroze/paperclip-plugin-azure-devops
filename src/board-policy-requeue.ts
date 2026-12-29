@@ -16,7 +16,7 @@ export async function requeueBoardPolicyEvaluation(
   projectId: string,
   prId: number,
   evaluationId: string,
-): Promise<Array<{ evaluationId: string; before: string | null; after: string | null }>> {
+): Promise<Array<{ evaluationId: string; before: string | null; after: string | null; outcome?: 'unknown' }>> {
   const evaluations = await svc.read(companyId, cfg, (api) => api.allPolicyEvaluations(projectId, prId)).catch((err) => {
     if ((err as { code?: string }).code === 'ado_bad_request') return [];
     throw err;
@@ -39,5 +39,8 @@ export async function requeueBoardPolicyEvaluation(
   if (!expectedName || typeName !== expectedName) return [];
   const result = await svc.readPrimary(companyId, cfg, (api) => api.requeuePolicyEvaluation(projectName, selected.evaluationId!))
     .catch((err) => ({ status: `error: ${String((err as Error)?.message ?? err).slice(0, 160)}` }));
-  return [{ evaluationId: selected.evaluationId!, before: selected.status ?? null, after: result?.status ?? null }];
+  if (typeof result?.status !== 'string' || !result.status.trim()) {
+    return [{ evaluationId: selected.evaluationId!, before: selected.status ?? null, after: null, outcome: 'unknown' }];
+  }
+  return [{ evaluationId: selected.evaluationId!, before: selected.status ?? null, after: result.status }];
 }
