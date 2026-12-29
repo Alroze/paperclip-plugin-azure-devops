@@ -16,7 +16,7 @@ import type { IssueRef } from '../host.ts';
 import { audit, CARD_PROBLEMS, identityId, readCard, requireReadableTask, requireRepo, roleAllowed, toRef, ToolError, workProductStep, type RunCtx, type ToolOut } from './common.ts';
 import { markUnsure } from '../write-outcome.ts';
 import { evaluateApproval, type ApprovalFacts } from './approval.ts';
-import { isBuildEvaluationState, positiveId, prView, readBuildEvaluations } from './read.ts';
+import { buildEvaluationState, positiveId, prView, readBuildEvaluations } from './read.ts';
 import { armAutoComplete } from '../autocomplete/engine.ts';
 import { argsMatchFixedScope, scopeOf } from '../autocomplete/scope.ts';
 import { inStagingLightScope, lightGateCandidate } from '../gate/staging-observation.ts';
@@ -883,10 +883,11 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
             if (!target || target.evaluationId !== evaluationId || buildHashForReplay(target, row) !== row.args_hash) throw new ToolError('state_changed', 'The PR head or selected Build policy changed after approval; propose it again');
           }, true);
           const { commit, state, buildDefinitionId } = row.args_redacted;
-          if (!isBuildEvaluationState(done?.status)) {
+          const after = buildEvaluationState(done?.status);
+          if (!after) {
             return { summary: `Build policy configuration ${configurationId} queue outcome is unknown on ${repo} !${prId}; check Azure DevOps before trying again.`, error: 'outcome_unknown', data: { prId, commit, configurationId, buildDefinitionId, outcome: 'unknown', evaluations: [{ evaluationId, before: state, after: null, outcome: 'unknown' }] } };
           }
-          return { summary: `Build policy configuration ${configurationId} queued on ${repo} !${prId}.`, data: { prId, commit, configurationId, buildDefinitionId, evaluations: [{ evaluationId, before: state, after: done.status }] } };
+          return { summary: `Build policy configuration ${configurationId} queued on ${repo} !${prId}.`, data: { prId, commit, configurationId, buildDefinitionId, evaluations: [{ evaluationId, before: state, after }] } };
         }
         const l = await live(); const out: Array<{ evaluationId: string; before: string | null; after: string | null; refresh?: string; requeue?: 'failed' }> = [];
         // Reviewers: the approved tuple (head, pending evaluations, the reviewer's own 5 or 10 vote) must be exactly what the approver saw, read again

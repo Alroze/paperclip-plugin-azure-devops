@@ -802,7 +802,7 @@ async function buildQueuePR(key: string) {
 ok('exact Build mapping lists non-applicable rows across pages; a human-approved selection queues only that evaluation', async () => {
   setMode({ mode: 'board' });
   const { pr, prId, args, queue, patches } = await buildQueuePR('ENG-452');
-  const firstPage = [buildPolicy(41, 101), buildPolicy(42, 102, 'notApplicable')];
+  const firstPage = [buildPolicy(41, 101), buildPolicy(42, 102, 'notApplicable'), buildPolicy(45, 105, 'NOTAPPLICABLE')];
   const lastPage = [buildPolicy(43, 101, 'rejected'), buildPolicy(44, 104, 'queued', false)];
   const reviewer = { evaluationId: 'reviewers', status: 'queued', configuration: { id: 45, type: { displayName: 'Minimum number of reviewers' } } };
   fake.extra = (method, path, query) => {
@@ -817,7 +817,7 @@ ok('exact Build mapping lists non-applicable rows across pages; a human-approved
     const mapped = await run('ado_pr_build_evaluations_list', { prId, repository: args.repository }, ctx(AUTHOR_AGENT));
     assert.equal(mapped.error, undefined, JSON.stringify(mapped));
     assert.deepEqual(data(mapped).evaluations, [...firstPage, ...lastPage].map((row) => ({ evaluationId: row.evaluationId, configurationId: row.configuration.id,
-      buildDefinitionId: row.configuration.settings.buildDefinitionId, revision: 1, enabled: row.configuration.isEnabled, state: row.status })));
+      buildDefinitionId: row.configuration.settings.buildDefinitionId, revision: 1, enabled: row.configuration.isEnabled, state: row.status.toLowerCase() === 'notapplicable' ? 'notApplicable' : row.status })));
     assert.equal(data(mapped).headCommit, pr.lastMergeSourceCommit.commitId);
     assert.ok(fake.calls.slice(calls).every((call) => call.method === 'GET'));
     assert.equal((await queue()).error, 'not_ready');
@@ -958,15 +958,26 @@ ok('exact Build queue refuses malformed, missing, disabled, non-applicable, and 
   const target = buildPolicy(41, 101);
   for (const configurationId of [0, 1.5, '41', null]) assert.equal((await queue({ configurationId })).error, 'bad_request');
   for (const [rows, expected] of [
-    [[buildPolicy(42, 101)], 'not_ready'], [[buildPolicy(41, 101, 'queued', false)], 'not_ready'], [[buildPolicy(41, 101, 'notApplicable')], 'not_ready'],
+    [[buildPolicy(42, 101)], 'not_ready'], [[buildPolicy(41, 101, 'queued', false)], 'not_ready'], [[buildPolicy(41, 101, 'notApplicable')], 'not_ready'], [[buildPolicy(41, 101, 'NOTAPPLICABLE')], 'not_ready'],
     [[buildPolicy(41, 0)], 'not_ready'], [[buildPolicy(41, 101, 'unrecognized')], 'not_ready'],
     [[target, buildPolicy(41, 102, 'notApplicable', true, 'duplicate-config')], 'not_ready'],
     [[target, buildPolicy(42, 102, 'queued', true, target.evaluationId)], 'ado_bad_request'],
   ] as const) {
     fake.evaluations.set(prId, [...rows]);
+    const cards = h!.interactions.size;
     assert.equal((await queue({ configurationId: 41 })).error, expected, JSON.stringify(rows));
+    assert.equal(h!.interactions.size, cards, 'invalid selected retry creates no card');
   }
   assert.deepEqual(patches(), []);
+});
+
+ok('exact Build replay treats a status-only case change as the same selected target', async () => {
+  const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
+  decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user' });
+  fake.evaluations.get(p.prId)![0]!.status = 'QUEUED';
+  const applied = await p.queue({ actionId: p.actionId });
+  assert.equal(data(applied).status, 'applied', JSON.stringify(applied));
+  assert.deepEqual(p.patches(), ['build-41']);
 });
 
 ok('exact Build replay refuses head, repository and selected-target drift, including drift after recheck', async () => {
@@ -1175,6 +1186,32 @@ ok('Build background settle: a verified human acceptance with unreadable 2xx rep
     assert.match(notice, /approved Azure DevOps action has an unknown outcome/i);
     assert.doesNotMatch(notice, /could not be applied/i);
   } finally { fake.bodyReadFailures = 0; }
+});
+
+ok('Build acceptance: a mixed-case recognized PATCH status is returned canonically', async () => {
+  const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
+  decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user' });
+  fake.extra = (method, path) => method === 'PATCH' && /policy\/evaluations\//.test(path) ? { status: 200, body: { status: 'APPROVED' } } : undefined;
+  try {
+    const result = await p.queue({ actionId: p.actionId });
+    assert.equal(data(result).evaluations[0].after, 'approved');
+    assert.deepEqual(p.patches(), ['build-41']);
+  } finally { fake.extra = null; }
+});
+
+ok('Build acceptance: empty, invalid JSON and nonstring PATCH statuses are unknown and never retried', async () => {
+  for (const response of [{ status: 204 }, { status: 200, body: 'not-json' }, { status: 200, body: { status: 42 } }]) {
+    const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
+    decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user' });
+    fake.extra = (method, path) => method === 'PATCH' && /policy\/evaluations\//.test(path) ? response : undefined;
+    try {
+      assert.equal((await unknownOutcome(p.queue({ actionId: p.actionId }))).error, 'outcome_unknown');
+      assert.deepEqual(p.patches(), ['build-41'], 'one attempt and no retry');
+      assert.equal((await rowOf(p.actionId)).result?.error, 'outcome_unknown');
+      assert.equal((await unknownOutcome(p.queue({ actionId: p.actionId }))).error, 'outcome_unknown');
+      assert.deepEqual(p.patches(), ['build-41'], 'replay writes nothing');
+    } finally { fake.extra = null; }
+  }
 });
 
 ok('Build background settle: a nonblank unrecognized PATCH status is uncertain, terminal, and never retried', async () => {
