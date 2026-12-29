@@ -883,7 +883,10 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
             if (!target || target.evaluationId !== evaluationId || buildHashForReplay(target, row) !== row.args_hash) throw new ToolError('state_changed', 'The PR head or selected Build policy changed after approval; propose it again');
           });
           const { commit, state, buildDefinitionId } = row.args_redacted;
-          return { summary: `Build policy configuration ${configurationId} queued on ${repo} !${prId}.`, data: { prId, commit, configurationId, buildDefinitionId, evaluations: [{ evaluationId, before: state, after: done?.status ?? null }] } };
+          if (typeof done?.status !== 'string' || !done.status.trim()) {
+            return { summary: `Build policy configuration ${configurationId} queue outcome is unknown on ${repo} !${prId}; check Azure DevOps before trying again.`, error: 'outcome_unknown', data: { prId, commit, configurationId, buildDefinitionId, outcome: 'unknown', evaluations: [{ evaluationId, before: state, after: null, outcome: 'unknown' }] } };
+          }
+          return { summary: `Build policy configuration ${configurationId} queued on ${repo} !${prId}.`, data: { prId, commit, configurationId, buildDefinitionId, evaluations: [{ evaluationId, before: state, after: done.status }] } };
         }
         const l = await live(); const out: Array<{ evaluationId: string; before: string | null; after: string | null; refresh?: string; requeue?: 'failed' }> = [];
         // Reviewers: the approved tuple (head, pending evaluations, the reviewer's own 5 or 10 vote) must be exactly what the approver saw, read again

@@ -125,13 +125,18 @@ export class AdoApi {
   }
   async allPolicyEvaluations(projectId: string, prId: number): Promise<AdoPolicyEvaluation[]> {
     const rows: AdoPolicyEvaluation[] = [];
+    const seenIds = new Set<string>();
     const top = 100;
     for (let skip = 0; ; skip += top) {
       const { data } = await this.c.request('GET', 'policy/evaluations', { project: projectId, apiVersion: '7.1-preview.1', query: { artifactId: `vstfs:///CodeReview/CodeReviewId/${projectId}/${prId}`, includeNotApplicable: true, '$top': top, '$skip': skip } });
       const page = strictValues(data);
       for (const row of page) {
         const evaluation = record(row);
-        if (typeof evaluation.evaluationId !== 'string' || !/^[a-z0-9_-]{1,100}$/i.test(evaluation.evaluationId)) shape();
+        const evaluationId = evaluation.evaluationId;
+        if (typeof evaluationId !== 'string' || !/^[a-z0-9_-]{1,100}$/i.test(evaluationId)) shape();
+        const seenKey = (evaluationId as string).toLowerCase();
+        if (seenIds.has(seenKey)) shape();
+        seenIds.add(seenKey);
         text(record(record(evaluation.configuration).type).displayName);
         rows.push(row as AdoPolicyEvaluation);
       }

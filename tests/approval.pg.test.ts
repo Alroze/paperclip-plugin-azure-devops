@@ -905,6 +905,13 @@ ok('later policy pages require valid evaluation IDs before Board or human Build 
     } finally { fake.extra = null; }
   }
 
+  mockPages({ evaluationId: 'OTHER-0', status: 'queued', configuration: { isEnabled: true, type: statusType } });
+  try {
+    const writesBefore = evaluationPatches().length;
+    assert.deepEqual(await requeueBoardPolicyEvaluation(svc, COMPANY, cfg, project.name, project.projectId, prId, 'E0'), [], 'unrelated case-insensitive duplicate on later evaluation page');
+    assert.equal(evaluationPatches().length, writesBefore, 'unrelated duplicate refuses before PATCH');
+  } finally { fake.extra = null; }
+
   const page = [buildPolicy(41, 101), ...Array.from({ length: 99 }, (_, i) => buildPolicy(100 + i, 101))];
   for (const bad of badRows) {
     fake.evaluations.set(prId, [buildPolicy(41, 101)]);
@@ -950,11 +957,14 @@ ok('exact Build queue refuses malformed, missing, disabled, non-applicable, and 
   const { prId, queue, patches } = await buildQueuePR('ENG-453');
   const target = buildPolicy(41, 101);
   for (const configurationId of [0, 1.5, '41', null]) assert.equal((await queue({ configurationId })).error, 'bad_request');
-  for (const rows of [[buildPolicy(42, 101)], [buildPolicy(41, 101, 'queued', false)], [buildPolicy(41, 101, 'notApplicable')],
-    [buildPolicy(41, 0)], [buildPolicy(41, 101, 'unrecognized')], [target, buildPolicy(41, 102, 'notApplicable', true, 'duplicate-config')],
-    [target, buildPolicy(42, 102, 'queued', true, target.evaluationId)]]) {
-    fake.evaluations.set(prId, rows);
-    assert.equal((await queue({ configurationId: 41 })).error, 'not_ready', JSON.stringify(rows));
+  for (const [rows, expected] of [
+    [[buildPolicy(42, 101)], 'not_ready'], [[buildPolicy(41, 101, 'queued', false)], 'not_ready'], [[buildPolicy(41, 101, 'notApplicable')], 'not_ready'],
+    [[buildPolicy(41, 0)], 'not_ready'], [[buildPolicy(41, 101, 'unrecognized')], 'not_ready'],
+    [[target, buildPolicy(41, 102, 'notApplicable', true, 'duplicate-config')], 'not_ready'],
+    [[target, buildPolicy(42, 102, 'queued', true, target.evaluationId)], 'ado_bad_request'],
+  ] as const) {
+    fake.evaluations.set(prId, [...rows]);
+    assert.equal((await queue({ configurationId: 41 })).error, expected, JSON.stringify(rows));
   }
   assert.deepEqual(patches(), []);
 });
@@ -1134,6 +1144,19 @@ for (const mode of PERSON_MODES) {
     assert.deepEqual([...p.patches(), ...q.patches()], []);
   });
 }
+
+ok('Build acceptance: an unreadable 2xx PATCH reply is unknown and is never retried', async () => {
+  const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
+  decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user' });
+  fake.extra = (method, path) => method === 'PATCH' && /policy\/evaluations\//.test(path) ? { status: 200, body: {} } : undefined;
+  try {
+    const result = await unknownOutcome(p.queue({ actionId: p.actionId }));
+    assert.equal(result.error, 'outcome_unknown', JSON.stringify(result));
+    assert.equal(data(result).outcome, 'unknown');
+    assert.equal(data(result).status, 'failed');
+    assert.deepEqual(p.patches(), ['build-41'], 'one attempt, with no retry');
+  } finally { fake.extra = null; }
+});
 
 ok('Build acceptance: a previously pending Build action that an agent already approved (exact target) is refused on auto-settle with zero provider writes', async () => {
   const p = await buildProposal(nextKey(), approval({ pipelineRunsByApprovers: true }));
@@ -1949,4 +1972,22 @@ ok('Board requeue: exactly one PATCH on rate-limit 429 during PATCH, no retry', 
     assert.match(String(out[0]?.after), /error:/, 'the PATCH rate-limit error surfaces');
     assert.equal(writes(), before + 1, 'exactly one PATCH request, no retry');
   } finally { fake.failures.length = 0; }
+});
+
+ok('Build paged list refuses an unrelated case-insensitive duplicate before human-approved PATCH', async () => {
+  setMode({ mode: 'board' });
+  const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
+  decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user' });
+  fake.extra = (method, path, query) => method === 'GET' && path.endsWith('/policy/evaluations') && query.get('artifactId')?.endsWith(`/${p.prId}`)
+    ? query.get('$skip') === '100'
+      ? { status: 200, body: { value: [buildPolicy(900, 101, 'queued', true, 'OTHER-0')] } }
+      : query.get('$skip') === '0'
+        ? { status: 200, body: { value: [buildPolicy(41, 101), buildPolicy(100, 101, 'queued', true, 'other-0'), ...Array.from({ length: 98 }, (_, i) => buildPolicy(101 + i, 101))] } }
+        : undefined
+    : undefined;
+  try {
+    const before = p.patches().length;
+    assert.equal((await p.queue({ actionId: p.actionId })).error, 'ado_bad_request', 'all evaluation IDs must be unique case-insensitively');
+    assert.equal(p.patches().length, before, 'duplicate refuses before Build PATCH');
+  } finally { fake.extra = null; }
 });
