@@ -1065,12 +1065,32 @@ ok('Build marker inside the 15-minute window is pending, not an ordinary refusal
   assert.deepEqual(p.patches(), [], 'recent marker also forbids replay');
 });
 
-ok('Build acceptance: expiry refusal is unchanged, and a person acceptance on an expired action queues nothing', async () => {
+ok('Build expiry with no marker remains expired; abandoned prior-write marker takes precedence without replay', async () => {
   const p = await buildProposal(nextKey(), approval({ pipelineRunsByApprovers: true }));
   decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user' });
   await h!.pg.execute(`UPDATE ${NS}.action SET expires_at=$2 WHERE id=$1`, [p.actionId, new Date(h!.host.now() - 60_000)]);
   assert.equal((await p.queue({ actionId: p.actionId })).error, 'action_expired');
   assert.deepEqual(p.patches(), []);
+
+  const abandoned = await buildProposal(nextKey(), approval({ pipelineRunsByApprovers: true }));
+  decide(await cardOf(abandoned.actionId), { resolvedByUserId: 'board-user' });
+  await h!.pg.execute(`UPDATE ${NS}.action SET expires_at=$2 WHERE id=$1`, [abandoned.actionId, new Date(h!.host.now() - 60_000)]);
+  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id,effect_key,at) VALUES ($1,$2,$3)`, [COMPANY, `apply:${abandoned.actionId}`, new Date(h!.host.now() - 16 * 60_000)]);
+  assert.equal((await unknownOutcome(abandoned.queue({ actionId: abandoned.actionId }))).error, 'outcome_unknown');
+  assert.equal((await rowOf(abandoned.actionId)).result?.error, 'outcome_unknown');
+  assert.deepEqual(abandoned.patches(), [], 'expired Build action with a possible prior write is not replayed');
+});
+
+ok('non-Build expiry keeps its existing refusal with an abandoned marker', async () => {
+  setMode(approval());
+  const { prId } = await readyPr(nextKey(), 'alice/non-build-expiry-marker');
+  await review(prId, REVIEWER_AGENT); await review(prId, SECURITY);
+  const proposal = data(await run('ado_pr_complete_apply', { prId, repository: 'widgets', mergeStrategy: 'squash' }, ctx(OPERATOR_AGENT)));
+  await h!.pg.execute(`UPDATE ${NS}.action SET expires_at=$2 WHERE id=$1`, [proposal.actionId, new Date(h!.host.now() - 60_000)]);
+  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id,effect_key,at) VALUES ($1,$2,$3)`, [COMPANY, `apply:${proposal.actionId}`, new Date(h!.host.now() - 16 * 60_000)]);
+  const before = fake.calls.length;
+  assert.equal((await run('ado_pr_complete_apply', { actionId: proposal.actionId }, ctx(OPERATOR_AGENT))).error, 'action_expired');
+  assert.equal(fake.calls.length, before, 'non-Build expiry makes no provider write');
 });
 
 // Finding A: head-drift recheck with abandoned 15-minute marker → outcome_unknown (direct replay)
@@ -1155,8 +1175,7 @@ ok('Build legacy approvers-only mode + abandoned marker → outcome_unknown (dir
   setMode(approval({ mode: 'approvers', pipelineRunsByApprovers: true }));
   const p = await buildProposal(nextKey(), approval({ mode: 'approvers', pipelineRunsByApprovers: true }));
   decide(await cardOf(p.actionId), { resolvedByUserId: null });
-  // Set row to legacy approvers-only: remove exact target and set gate_mode to approvers
-  await h!.pg.execute(`UPDATE ${NS}.action SET args_redacted = args_redacted - 'configurationId' - 'buildDefinitionId' - 'evaluationId' WHERE id=$1`, [p.actionId]);
+  // Keep the exact Build target valid: this isolates legacy approvers-only mode.
   await h!.pg.execute(`UPDATE ${NS}.action SET gate_mode='approvers' WHERE id=$1`, [p.actionId]);
   // Add abandoned apply marker older than 15 minutes
   await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, $3)`, [COMPANY, `apply:${p.actionId}`, new Date(h!.host.now() - 16 * 60_000)]);
@@ -1172,8 +1191,7 @@ ok('Build legacy approvers-only mode + abandoned marker → outcome_unknown (bac
   setMode(approval({ mode: 'approvers', pipelineRunsByApprovers: true }));
   const p = await buildProposal(nextKey(), approval({ mode: 'approvers', pipelineRunsByApprovers: true }));
   decide(await cardOf(p.actionId), { resolvedByUserId: null });
-  // Set row to legacy approvers-only: remove exact target and set gate_mode to approvers
-  await h!.pg.execute(`UPDATE ${NS}.action SET args_redacted = args_redacted - 'configurationId' - 'buildDefinitionId' - 'evaluationId' WHERE id=$1`, [p.actionId]);
+  // Keep the exact Build target valid: this isolates legacy approvers-only mode.
   await h!.pg.execute(`UPDATE ${NS}.action SET gate_mode='approvers' WHERE id=$1`, [p.actionId]);
   // Add abandoned apply marker older than 15 minutes
   await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, $3)`, [COMPANY, `apply:${p.actionId}`, new Date(h!.host.now() - 16 * 60_000)]);

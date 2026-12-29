@@ -423,8 +423,9 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (row.agent_id.toLowerCase() !== run.agentId.toLowerCase()) throw new ToolError('action_not_yours', 'This action was proposed by another agent');
     if (await retireReported(run, row)) throw new ToolError('action_expired', REPORTED);
     const over = closed(row); if (over) return over;
+    const build = isBuildQueue(tool, row.args_redacted);
     if (new Date(row.expires_at).getTime() < host.now()) {
-      const old = (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0];
+      const old = build ? (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0] : undefined;
       if (old && host.now() - new Date(old.at).getTime() >= ABANDONED_MS) {
         // An expired row with an abandoned apply marker: the prior write may have landed. Preserve its uncertainty instead of calling it expired.
         if (!(await endUnknown(run, row, { from: UNDECIDED }))) return overtaken(run, row.id);
@@ -435,7 +436,6 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     // ALR-1192: a Build policy queue is accepted by a verified person on its own card, whatever mode was saved (rows from before the exact-target
     // change included). This runs on every route to the apply (replay and background settle alike), before any Azure DevOps write. A row that fails it
     // is ended as failed, so nothing applies it later, and no agent can stand in for the person.
-    const build = isBuildQueue(tool, row.args_redacted);
     if (build) {
       const exact = positiveId(row.args_redacted.configurationId) && positiveId(row.args_redacted.buildDefinitionId) && !!str(row.args_redacted.evaluationId);
       const personMode = row.gate_mode === 'board' || row.gate_mode === 'both' || toPerson(row);
@@ -457,6 +457,14 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (needsAgent) return { content: 'Still waiting for an approver. They decide with ado_pr_approval_post; the plugin applies the action once approved.', data: { actionId: row.id, status: row.status } };
     const needsHuman = row.gate_mode === 'board' || row.gate_mode === 'both' || toPerson(row);
     if (needsHuman) {
+      // For Build only, an abandoned marker records a possible earlier write. Resolve that uncertainty before card status/readability can imply a safe refusal.
+      if (build) {
+        const old = (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0];
+        if (old && host.now() - new Date(old.at).getTime() >= ABANDONED_MS) {
+          if (!(await endUnknown(run, row, { from: ['approved', 'awaiting_confirmation', 'escalated'] }))) return overtaken(run, row.id);
+          markUnsure(); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME);
+        }
+      }
       const read = await readCard(host, run.companyId, row.issue_id, row.interaction_id);
       if ('problem' in read) throw new ToolError(read.problem, CARD_PROBLEMS[read.problem]);
       const inter = read.card;
@@ -490,7 +498,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       // Head / repository / selected-target drift after approval: refuse the NEW write. But an abandoned apply marker means
       // a prior write may already have landed, so its uncertainty is preserved instead of calling it expired.
       const old = (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0];
-      if (old && host.now() - new Date(old.at).getTime() >= ABANDONED_MS) {
+      if (build && old && host.now() - new Date(old.at).getTime() >= ABANDONED_MS) {
         if (!(await endUnknown(run, row, { from: ['approved', 'awaiting_confirmation', 'escalated'] }))) return overtaken(run, row.id);
         markUnsure(); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME);
       }
