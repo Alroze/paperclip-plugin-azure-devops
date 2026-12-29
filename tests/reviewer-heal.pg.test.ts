@@ -394,13 +394,14 @@ ok('an interrupted save does not leave a first-seen record: a policy missing fro
   await interruptedSaveThen(682, []);
 });
 
-ok('a Build policy with no build is requeued once, 8 minutes after the first look that saw it, however often it is read', async () => {
+ok('a Build policy with no build is detected but not requeued automatically, 8 minutes after the first look that saw it, however often it is read', async () => {
   hourAligned();
   add(653, bot(10), [{ status: 'queued', configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' } } }]);
   const seen: number[] = [];
   for (let i = 0; i < 6; i++) { if (i > 0) h!.now.t += 2 * MIN; await look(653); seen.push(policyWrites(653)); }
-  assert.deepEqual(seen, [0, 0, 0, 0, 1, 1], 'one requeue, at the look 8 minutes after the first look');
+  assert.deepEqual(seen, [0, 0, 0, 0, 0, 0], 'no automatic requeue: detection only, a person must approve the exact target');
   assert.deepEqual(votesWritten(653), [], 'a Build policy never changes a vote');
+  assert.equal(count('ado.policy.requeued'), 0, 'no automatic build requeue metric');
 });
 
 // --- ALRAA-3019: a queued reviewer policy that already shows the current head as evaluatedSourceCommit (KippiOwl !362) ---

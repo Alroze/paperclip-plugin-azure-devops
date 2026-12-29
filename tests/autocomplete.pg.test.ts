@@ -541,18 +541,18 @@ test('target: a completion that lands on another target is reported as failed an
   assert.ok(issue.comments.some((c) => /not the one armed/.test(c)), 'a person is told');
 });
 
-// Finding 2: admission reads only. A refused arm must not requeue a stuck Build policy, which a syncPr would do once the policy is due.
-test('admission: a refused arm writes nothing to Azure DevOps, even when a stuck Build policy is due for a requeue', async t => {
+// Finding 2: admission reads only. A refused arm must not requeue a stuck Build policy, and automatic Build recovery is detection-only anyway.
+test('admission: a refused arm writes nothing to Azure DevOps, even when a stuck Build policy is due for detection', async t => {
   if (skip(t)) return;
   const issue = addIssue(h!, 'ALRAA-3190', { status: 'in_progress', assigneeAgentId: AUTHOR_AGENT });
   const stuck = [{ status: 'queued', configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' } } }];
-  // Precondition: on this setup a read that syncs the pull request does requeue a stuck Build policy once it is due (PR2 on another head).
+  // Automatic Build recovery is detection-only: a syncing read detects but never requeues a stuck Build policy (PR2 on another head).
   pr(PR2, { lastMergeSourceCommit: { commitId: H1 } }); fake.evaluations.set(PR2, stuck); green(PR2);
   await run('ado_pr_get', { prId: PR2, repository: 'KippiOwl' }, ctx(AUTHOR_AGENT));
   h!.now.t += 9 * 60_000;
   fake.calls.length = 0;
   await run('ado_pr_get', { prId: PR2, repository: 'KippiOwl' }, ctx(AUTHOR_AGENT));
-  assert.ok(fake.calls.some((c) => c.method === 'PATCH' && /policy\/evaluations/.test(c.path)), 'precondition: the due Build policy is requeued by a syncing read');
+  assert.deepEqual([...fake.calls.filter((c) => c.method === 'PATCH' && /policy\/evaluations/.test(c.path))], [], 'detection only: no automatic requeue by a syncing read');
   // The refused arm on PR: not linked to the author. A syncing arm would requeue PR's policy here.
   pr(PR); fake.evaluations.set(PR, stuck); green(PR);
   await run('ado_pr_get', { prId: PR, repository: 'KippiOwl' }, ctx(AUTHOR_AGENT));

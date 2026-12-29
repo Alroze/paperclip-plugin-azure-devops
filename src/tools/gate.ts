@@ -457,7 +457,13 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       // A person approves these cards. The host would let any agent with a run resolve one, so an agent's acceptance counts for nothing.
       if (inter.resolvedByAgentId) { await setStatus(run, row.id, 'failed', { result: { error: 'action_resolved_by_agent' } }); await audit(svc, host, run, tool, row.args_redacted, 'refused:resolved_by_agent', row.issue_id); throw new ToolError('action_resolved_by_agent', 'An agent resolved the confirmation. Only a person may approve it here; propose the action again.'); }
       // ALR-1192: a Build acceptance counts only with the host's record of an authenticated person. No recorded person means no write.
+      // But an old apply marker means the write may have already landed: check for that before refusing as unverified human approval.
       if (build && !inter.resolvedByUserId?.trim()) {
+        const old = (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0];
+        if (old) {
+          if (host.now() - new Date(old.at).getTime() < ABANDONED_MS) { await setStatus(run, row.id, 'failed', { result: { error: 'outcome_unknown' } }); await audit(svc, host, run, tool, row.args_redacted, 'refused:outcome_unknown', row.issue_id); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME); }
+          await endUnknown(run, row, { from: ['approved'] }); return overtaken(run, row.id);
+        }
         if (!(await setStatus(run, row.id, 'failed', { result: { error: 'unverified_human_approval' } }))) return overtaken(run, row.id);
         await audit(svc, host, run, tool, row.args_redacted, 'refused:unverified_human_approval', row.issue_id);
         throw new ToolError('unverified_human_approval', 'The acceptance of this Build policy queue has no verified person behind it, so nothing was queued. Propose it again and have a person accept the card.');
@@ -790,7 +796,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         if (!issue) throw new ToolError('no_issue_for_confirmation', 'Queueing a build policy needs an issue to ask on: this run has no single checked-out issue. Pass issueId (an issue assigned to you and in progress).');
         if (given && ((issue as IssueRef).assigneeAgentId !== run.agentId || (issue as IssueRef).status !== 'in_progress')) throw new ToolError('issue_not_yours', 'issueId must be an in-progress issue assigned to you');
         const reason = neutralize(String(a.reason ?? '').slice(0, 500));
-        if (cfg.approval.mode !== 'board' && cfg.approval.pipelineRunsByApprovers && !reason.trim()) throw new ToolError('bad_request', 'Queueing a build policy needs a reason: the approver decides on it');
+        if (kind === 'build' && !reason.trim()) throw new ToolError('bad_request', 'Queueing a build policy needs a reason: a person confirms it on the issue before it is queued');
         if (kind === 'build') {
           const target = await buildNow();
           if (!target) throw new ToolError('not_ready', 'Cannot prove a unique, enabled and applicable Build target on this PR head. Use ado_pr_build_evaluations_list and select its configurationId.');

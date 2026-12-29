@@ -177,7 +177,7 @@ ok('author and reviewer credentials fall back: reviewer auth failure still serve
   h!.now.t += 6 * 60_000;
 });
 
-ok('a Build policy that stays queued with no build is evaluated again once, on the unchanged head, after the next look', async () => {
+ok('a Build policy that stays queued with no build is detected but not requeued automatically, on the unchanged head, after the next look', async () => {
   fake.addPr({ pullRequestId: 520, title: 'Stuck policy', sourceRefName: 'refs/heads/alice/eng-520-stuck' });
   const stuck = [{ status: 'queued', context: { buildId: 0 }, configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' } } }] as any;
   fake.evaluations.set(520, stuck);
@@ -190,18 +190,18 @@ ok('a Build policy that stays queued with no build is evaluated again once, on t
   assert.equal(patches(), before, 'not before 8 minutes');
   h!.now.t += 11 * 60_000;
   await reconcileCompany(svc, h!.host, COMPANY, cfg());
-  assert.equal(patches(), before + 1, 'asked Azure DevOps to evaluate it again');
+  assert.equal(patches(), before, 'no automatic requeue: detection only, a person must approve the exact target');
   h!.now.t += 11 * 60_000;
   await reconcileCompany(svc, h!.host, COMPANY, cfg());
-  assert.equal(patches(), before + 1, 'not again within the hour');
+  assert.equal(patches(), before, 'still no automatic requeue');
   // a policy that really has a build is left alone
   fake.addPr({ pullRequestId: 521, title: 'Running', sourceRefName: 'refs/heads/alice/eng-521-run' });
   fake.evaluations.set(521, [{ status: 'queued', context: { buildId: 99 }, configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' } } }] as any);
   await reconcileCompany(svc, h!.host, COMPANY, cfg()); h!.now.t += 11 * 60_000; await reconcileCompany(svc, h!.host, COMPANY, cfg());
-  assert.equal(patches(), before + 1);
+  assert.equal(patches(), before);
 });
 
-ok('a Build policy still showing a build of an older commit is evaluated again once after the next look; manual-only and current ones are left alone', async () => {
+ok('a Build policy still showing a build of an older commit is detected but not requeued automatically; manual-only and current ones are left alone', async () => {
   fake.evaluations.delete(520); fake.evaluations.delete(521);
   const policy = (status: string, built: string, manual = false) => [{ status, context: { buildId: 70, lastMergeSourceCommitId: built }, configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' }, settings: { manualQueueOnly: manual } } }] as any;
   fake.addPr({ pullRequestId: 530, title: 'Pushed', sourceRefName: 'refs/heads/alice/eng-530-pushed', lastMergeSourceCommit: { commitId: 'c'.repeat(40) } });
@@ -223,8 +223,8 @@ ok('a Build policy still showing a build of an older commit is evaluated again o
   assert.equal(all(), before, 'not before 8 minutes');
   h!.now.t += 11 * 60_000;
   await look();
-  assert.equal(all(), before + 1, 'only the automatic policy on the active pull request was requeued');
+  assert.equal(all(), before, 'no automatic requeue for a stale Build policy: detection only, a person must approve the exact target');
   h!.now.t += 11 * 60_000;
   await look();
-  assert.equal(all(), before + 1, 'not again within the hour');
+  assert.equal(all(), before, 'still no automatic requeue');
 });

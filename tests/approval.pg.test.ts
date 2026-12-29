@@ -981,6 +981,29 @@ ok('Build acceptance: a legacy row an earlier version already marked as applying
   assert.deepEqual(p.patches(), []);
 });
 
+// ALR-1209 migration regression: an exact Build action approved by the board, with an accepted card but no recorded human provenance,
+// plus an old apply marker: the write may have landed, so report outcome_unknown (definitively unsent), not unverified_human_approval.
+// Background settle must reach the same conclusion without a provider write.
+ok('Build acceptance (board): accepted card without human provenance plus an old apply marker is an unknown outcome', async () => {
+  setMode(approval({ mode: 'board' }));
+  const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
+  decide(await cardOf(p.actionId), { resolvedByUserId: null }); // accepted, no recorded human provenance
+  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, now() - interval '1 hour')`, [COMPANY, `apply:${p.actionId}`]);
+  const qResult = await p.queue({ actionId: p.actionId });
+  assert.equal(qResult.error, 'outcome_unknown');
+  assert.equal((await rowOf(p.actionId)).status, 'failed');
+  assert.deepEqual(p.patches(), [], 'no provider write on direct queue');
+  // Background settle reaches the same unknown outcome without a provider write.
+  const q2 = await buildProposal(nextKey(), approval({ mode: 'board' }));
+  decide(await cardOf(q2.actionId), { resolvedByUserId: null });
+  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, now() - interval '1 hour')`, [COMPANY, `apply:${q2.actionId}`]);
+  const settleResult = await settleApprovedActions(svc, run);
+  assert.equal(settleResult, 1, 'background settle processed one action');
+  assert.equal((await rowOf(q2.actionId)).status, 'failed');
+  assert.equal((await rowOf(q2.actionId)).result?.error, 'outcome_unknown');
+  assert.deepEqual(q2.patches(), [], 'no provider write on background settle');
+});
+
 ok('Build acceptance: expiry refusal is unchanged, and a person acceptance on an expired action queues nothing', async () => {
   const p = await buildProposal(nextKey(), approval({ pipelineRunsByApprovers: true }));
   decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user' });
