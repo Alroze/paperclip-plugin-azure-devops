@@ -44,6 +44,8 @@ export interface ReadyFacts {
   policiesReadable: boolean;
   /** Completions already claimed on this UTC day, and the cap. `capCheck` false skips the cap (the claim itself enforces it). */
   dailyUsed: number; dailyMax: number; capCheck: boolean;
+  /** An unresolved-review marker means a provider review write is pending on this commit; eligibility stays blocked until it is cleared. */
+  unresolved: boolean;
 }
 export interface Readiness { ok: boolean; /** The first failing code, or null. */ code: string | null; /** Every failing condition, as plain text. */ reasons: string[] }
 
@@ -57,6 +59,7 @@ export function readiness(f: ReadyFacts): Readiness {
   if (lc(f.headNow) !== lc(f.armedHead)) hits.push({ code: 'head_changed', reason: `the head moved from ${f.armedHead.slice(0, 7)} to ${f.headNow.slice(0, 7)}` });
   else if (f.evidenceHeadMoved) hits.push({ code: 'head_changed', reason: 'the Azure DevOps head moved while reading the changed files' });
   if (f.authorUnverified) hits.push({ code: 'author_unverified', reason: 'the PR author could not be verified (missing author or unavailable lookup)' });
+  if (f.unresolved) hits.push({ code: 'unresolved_review', reason: 'there is an unresolved review write pending on this commit' });
   for (const p of f.completionProblems) hits.push({ code: 'not_ready', reason: p });
   const onHead = f.verdicts.filter((v) => v.agentId.toLowerCase() !== lc(f.armedBy));
   for (const fn of f.requiredFunctions) {

@@ -94,6 +94,25 @@ ok('iteration: a new push re-requests review, resets the status to pending, and 
   assert.ok(pr.statuses.some((s) => s.iterationId === 2 && s.state === 'pending'));
 });
 
+ok('iteration status reset denied by a review marker is durably retried on a later sync for the same iteration and head', async () => {
+  addIssue(h!, 'ENG-51');
+  const pr = fake.addPr({ pullRequestId: 505, sourceRefName: 'refs/heads/alice/eng-51-reset' });
+  const proj = project();
+  await svc.syncPr(COMPANY, cfg(), proj, 'r1', 505, 'test');
+  const oldHead = pr.lastMergeSourceCommit!.commitId!;
+  pr.iterations = 2; pr.lastMergeSourceCommit = { commitId: 'c'.repeat(40) };
+  const op = 'synthetic-review-held';
+  assert.equal(await svc.store.markUnresolvedReview(COMPANY, fake.org, fake.project.id, 'r1', 505, 'c'.repeat(40), op), true);
+  await svc.syncPr(COMPANY, cfg(), proj, 'r1', 505, 'test');
+  assert.equal(pr.statuses.some((s) => s.iterationId === 2 && s.state === 'pending'), false);
+  assert.equal((await svc.store.pendingReviewStatusResets(COMPANY, fake.org, fake.project.id, 'r1', 505)).length, 1, 'denied reset is stored');
+  assert.equal(await svc.store.hasUnresolvedReviewMarker(COMPANY, fake.org, fake.project.id, 'r1', 505, 'c'.repeat(40)), true);
+  await svc.store.settleUnresolvedReviewMarker(COMPANY, fake.org, fake.project.id, 'r1', 505, 'c'.repeat(40), op, 'known');
+  await svc.syncPr(COMPANY, cfg(), proj, 'r1', 505, 'test');
+  assert.equal(pr.statuses.some((s) => s.iterationId === 2 && s.state === 'pending'), true);
+  assert.equal(oldHead.length, 40);
+});
+
 ok('webhook security: bad token, bad basic auth, unknown project, stale event and malformed bodies are rejected without any ADO call', async () => {
   const before = fake.calls.length;
   assert.deepEqual([(await ingress.handle(hook({}, { 'x-paperclip-hook-token': 'wrong' }))).reason], ['bad_token']);

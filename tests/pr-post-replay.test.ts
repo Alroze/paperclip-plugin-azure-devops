@@ -33,6 +33,7 @@ async function setup(t: TestContext) {
 
   const writes: Array<{ prId: number; operation: string }> = [];
   const threadBodies: unknown[] = [];
+  const reviewerVotes = new Map<number, number>();
   const mock: { respond?: Wire; repository?: object } = {};
   harness.host.fetch = async (url, init) => {
     const path = new URL(url).pathname;
@@ -49,6 +50,7 @@ async function setup(t: TestContext) {
       sourceRefName: 'refs/heads/topic', targetRefName: 'refs/heads/main',
       createdBy: { id: 'test-author' }, lastMergeSourceCommit: { commitId: 'a'.repeat(40) },
       repository: mock.repository ?? { id: repoId, name: 'widgets', project: fake.project },
+      reviewers: reviewerVotes.has(prId) ? [{ id: 'test-reviewer', vote: reviewerVotes.get(prId) }] : [],
     });
     if (method === 'GET' && resource === 'iterations') return Response.json({ value: [{ id: 1 }] });
 
@@ -56,7 +58,14 @@ async function setup(t: TestContext) {
     assert.ok([thread, reply, status, vote].includes(operation), `Unexpected mock operation: ${operation}`);
     writes.push({ prId, operation });
     if (operation === thread && typeof init?.body === 'string') threadBodies.push(JSON.parse(init.body));
-    return mock.respond?.(operation) ?? Response.json({ id: 3, comments: [{ id: 1 }] });
+    if (operation === status) return mock.respond?.(operation) ?? Response.json({ status: JSON.parse(String(init?.body)).status });
+    const response = mock.respond?.(operation);
+    if (response) return response;
+    if (operation === vote) {
+      reviewerVotes.set(prId, Number(JSON.parse(String(init?.body)).vote));
+      return Response.json({ vote: reviewerVotes.get(prId) });
+    }
+    return Response.json({ id: 3, comments: [{ id: 1 }] });
   };
 
   const runner = () => makeToolRunner(new Service(harness.host), async () => 'Test agent');
@@ -155,8 +164,13 @@ for (const scenario of cases) {
     assert.deepEqual(operations(), scenario.operations);
 
     const changed = await run(scenario.tool, { ...scenario.args, ...scenario.changed }, ctx(scenario.agent));
-    assert.equal(changed.error, undefined, changed.content);
-    assert.deepEqual(operations(), [...scenario.operations, ...scenario.operations]);
+    if (scenario.failure === lost) {
+      assert.equal(changed.error, 'review_busy', 'an unresolved review or blocking-thread write holds every later PR review write');
+      assert.deepEqual(operations(), scenario.operations, 'the unresolved provider effect blocks all later review writes on this PR');
+    } else {
+      assert.equal(changed.error, undefined, changed.content);
+      assert.deepEqual(operations(), [...scenario.operations, ...scenario.operations], 'a confirmed provider refusal releases the cross-operation hold');
+    }
     const otherPr = await run(scenario.tool, { ...scenario.args, prId: 42 }, ctx(scenario.agent));
     assert.equal(otherPr.error, undefined, otherPr.content);
     assert.deepEqual(operations(42), scenario.operations);
@@ -278,7 +292,7 @@ for (const { name, scenario, args, equivalent, ...expected } of canonicalCases) 
   });
 }
 
-test('canonical: distinct inline comment paths, lines and sides can be posted', async (t) => {
+test('canonical: distinct inline comment paths, lines and sides remain blocked by an unresolved thread write', async (t) => {
   const harness = await setup(t);
   if (!harness) return;
   const { mock, runner, operations, threadBodies } = harness;
@@ -291,14 +305,11 @@ test('canonical: distinct inline comment paths, lines and sides can be posted', 
     { ...inline, filePath: '/src/example.ts', side: 'source' },
   ];
   for (const args of distinct) {
-    assert.equal((await runner()('ado_pr_comment_post', args, ctx(AUTHOR_AGENT))).error, undefined);
+    assert.equal((await runner()('ado_pr_comment_post', args, ctx(AUTHOR_AGENT))).error, 'review_busy');
   }
-  assert.deepEqual(operations(), [thread, thread, thread, thread]);
+  assert.deepEqual(operations(), [thread], 'different anchors do not bypass the PR-wide uncertainty marker');
   assert.deepEqual(threadBodies.map((body) => (body as { threadContext: unknown }).threadContext), [
     { filePath: '/src/example.ts', leftFileStart: { line: 7, offset: 1 }, leftFileEnd: { line: 7, offset: 1 } },
-    { filePath: '/other/example.ts', leftFileStart: { line: 7, offset: 1 }, leftFileEnd: { line: 7, offset: 1 } },
-    { filePath: '/src/example.ts', leftFileStart: { line: 8, offset: 1 }, leftFileEnd: { line: 8, offset: 1 } },
-    { filePath: '/src/example.ts', rightFileStart: { line: 7, offset: 1 }, rightFileEnd: { line: 7, offset: 1 } },
   ]);
 });
 

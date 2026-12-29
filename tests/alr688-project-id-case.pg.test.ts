@@ -335,7 +335,7 @@ ok('ALR-688: one scoped read returns the link and ledger authors, the first ledg
   assert.deepEqual([...facts.authors].sort(), [...(await svc.store.authorsForObject(COMPANY, fake.org, fake.project.id, 'r1', String(prId)))].sort(), 'the authors are those the separate read returns');
   assert.equal(facts.prAuthorId, (await svc.store.prAuthor(COMPANY, fake.org, fake.project.id, 'r1', String(prId)))?.agentId ?? null);
 
-  const empty = { authors: [], prAuthorId: null, exactLinkAuthors: [], verdicts: [] };
+  const empty = { authors: [], prAuthorId: null, exactLinkAuthors: [], verdicts: [], unresolved: false };
   assert.deepEqual(await svc.store.authorityAndVerdicts('00000000-0000-4000-8000-000000000099', fake.org, fake.project.id, 'r1', prId, head, issue.id), empty, 'another company sees nothing');
   const otherOrg = await svc.store.authorityAndVerdicts(COMPANY, `${fake.org}-other`, fake.project.id, 'r1', prId, head, issue.id);
   assert.deepEqual([otherOrg.authors, otherOrg.prAuthorId, otherOrg.exactLinkAuthors], [[], null, []], 'another org sees no author');

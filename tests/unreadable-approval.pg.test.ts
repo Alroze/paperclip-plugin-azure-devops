@@ -499,7 +499,7 @@ ok('after a person accepted, a temporary Azure DevOps error in the recheck is re
   const e = await escalated('ENG-703');
   fake.fail(new RegExp(`GET .*/pullrequests/${e.prId}$`, 'i'), 503, 100);
   try { assert.equal(await settleApprovedActions(svc, run), 0); } finally { fake.failures.length = 0; }
-  assert.equal(applied(e.issue), 0); assert.equal((await action(e.id)).status, 'approved');
+  assert.equal(applied(e.issue), 0); assert.equal((await action(e.id)).status, 'escalated', 'a failed fresh-evidence check does not record human approval');
   assert.equal(await settleApprovedActions(svc, run), 1);
   await appliedOnce(e);
 });
@@ -637,7 +637,7 @@ ok('a background apply that is not ready yet is reported once as pending, and th
   fake.evaluations.set(e.prId, [{ status: 'running', configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' } } }]);
   for (let i = 0; i < 3; i++) assert.equal(await settleApprovedActions(svc, run), 0);
   assert.equal(pending(), 1, e.issue.comments.join('\n')); assert.equal(applied(e.issue), 0);
-  assert.equal(await effect(`action:${e.id}:settled`), 0); assert.equal((await action(e.id)).status, 'approved');
+  assert.equal(await effect(`action:${e.id}:settled`), 0); assert.equal((await action(e.id)).status, 'escalated', 'pending evidence does not make the human decision durable approval');
   assert.equal((await audits(e.id)).filter((x) => x === 'waiting:not_ready').length, 1);
   fake.evaluations.set(e.prId, green);
   assert.equal(await settleApprovedActions(svc, run), 1); assert.equal(await settleApprovedActions(svc, run), 0);

@@ -154,15 +154,35 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
     const api = svc.api(run.companyId, cfg, role);
     if (snap.terminal) throw new ToolError('pr_closed', 'The pull request is already completed or abandoned');
     const body = post.content + footer(await agentName(run.companyId, run.agentId), null, run.runId);
-    const threadId = post.threadId;
-    let out: { threadId: number; commentId?: number };
-    if (threadId) { const c = await api.replyThread(snap.projectId, snap.repoId, snap.prId, threadId, body); out = { threadId, commentId: c.id }; if (post.status !== undefined) await api.setThreadStatus(snap.projectId, snap.repoId, snap.prId, threadId, post.status); }
-    else {
-      const th = await api.createThread(snap.projectId, snap.repoId, snap.prId, { ...post, content: body, iteration: snap.iterationCount });
-      out = { threadId: th.id, commentId: th.comments?.[0]?.id };
+    const operationId = host.uuid();
+    if (!(await svc.store.markUnresolvedReview(run.companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId))) {
+      throw new ToolError('review_busy', 'A review or completion is in progress on this pull request; retry after it finishes.');
     }
-    await audit(svc, host, run, 'ado_pr_comment_post', { prId: snap.prId, thread: out.threadId }, 'ok');
-    return { content: `Comment posted on !${snap.prId}.`, data: out };
+    let acknowledged = false;
+    try {
+      const threadId = post.threadId;
+      let out: { threadId: number; commentId?: number };
+      if (threadId) {
+        const c = await api.replyThread(snap.projectId, snap.repoId, snap.prId, threadId, body);
+        acknowledged = true;
+        out = { threadId, commentId: c.id };
+        if (post.status !== undefined) await api.setThreadStatus(snap.projectId, snap.repoId, snap.prId, threadId, post.status);
+      } else {
+        const th = await api.createThread(snap.projectId, snap.repoId, snap.prId, { ...post, content: body, iteration: snap.iterationCount });
+        acknowledged = true;
+        out = { threadId: th.id, commentId: th.comments[0]!.id };
+      }
+      await svc.store.settleUnresolvedReviewMarker(run.companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId, 'known');
+      await audit(svc, host, run, 'ado_pr_comment_post', { prId: snap.prId, thread: out.threadId }, 'ok');
+      return { content: `Comment posted on !${snap.prId}.`, data: out };
+    } catch (e) {
+      if (e instanceof AdoError && e.status >= 400 && e.status < 500 && e.status !== 408) {
+        await svc.store.settleUnresolvedReviewMarker(run.companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId, acknowledged ? 'known' : 'refused');
+      }
+      // Any non-definitive failure stays pending, including a failed thread-status change after a
+      // confirmed reply: the thread exists, but its final blocking state is not bound.
+      throw e;
+    }
   }
 
   async function prReview({ vote, summary, iteration, threads }: ReturnType<typeof reviewPost>, run: RunCtx, cfg: Config, snap: PrSnapshot, project: Target['project']): Promise<ToolOut> {
@@ -182,13 +202,47 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
     }
     if (!verdictFunctions.length) await refuse('not_a_verdict_function', 'No vote was posted because you are not registered in an approval verdict function. Use ado_pr_comment_post to leave review feedback');
     // Persist the current iteration first: the iteration effect (status pending) must happen BEFORE our verdict, never overwrite it.
-    await svc.syncPr(run.companyId, cfg, project, snap.repoId, snap.prId, 'tool:ado_pr_review_post:pre');
+    const fresh = await svc.syncPr(run.companyId, cfg, project, snap.repoId, snap.prId, 'tool:ado_pr_review_post:pre');
+    if (fresh.snap.terminal || fresh.snap.isDraft || fresh.snap.lastMergeSourceCommit !== snap.lastMergeSourceCommit || fresh.snap.iterationCount !== iteration
+      || fresh.snap.prId !== snap.prId || fresh.snap.projectId.toLowerCase() !== project.projectId.toLowerCase()
+      || fresh.snap.projectName.toLowerCase() !== project.name.toLowerCase() || fresh.snap.repoId.toLowerCase() !== snap.repoId.toLowerCase()
+      || fresh.snap.repoName.toLowerCase() !== snap.repoName.toLowerCase() || !/^[0-9a-f]{40}$/i.test(fresh.snap.lastMergeSourceCommit)) {
+      await refuse('pr_changed', 'The pull request target or full head changed before the review write; read it again before reviewing');
+    }
+    snap = fresh.snap;
     const reviewerId = await identityId(svc, run.companyId, cfg, 'reviewer');
     const name = await agentName(run.companyId, run.agentId);
-    await api.putReviewer(snap.projectId, snap.repoId, snap.prId, reviewerId, vote);
-    // The merge approval flow reads these rows: which agent (by function) voted what on exactly this commit.
+    // Establish durable uncertainty BEFORE verdict persistence and the provider write: the marker
+    // survives restart and blocks eligibility until the provider write outcome is known and safely durable.
+    const operationId = `${run.runId}:${host.uuid()}`;
+    if (!(await svc.store.markUnresolvedReview(run.companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId))) {
+      await refuse('review_busy', 'A review or merge dispatch is in progress on this commit; re-read the pull request before reviewing');
+    }
+    const verdictIds: string[] = [];
     for (const fn of verdictFunctions) {
-      await svc.store.addVerdict({ id: host.uuid(), companyId: run.companyId, org: snap.org, projectId: snap.projectId, repoId: snap.repoId, prId: snap.prId, commit: snap.lastMergeSourceCommit, iteration: snap.iterationCount, agentId: run.agentId, fn, vote, runId: run.runId, at: nowIso() });
+      const id = host.uuid();
+      verdictIds.push(id);
+      try { await svc.store.addVerdict({ id, companyId: run.companyId, org: snap.org, projectId: snap.projectId, repoId: snap.repoId, prId: snap.prId, commit: snap.lastMergeSourceCommit, iteration: snap.iterationCount, agentId: run.agentId, fn, vote, runId: run.runId, at: nowIso() }); }
+      catch { /* the insert may have committed; retain both the marker and provisional row */ throw new Error(`verdict_persist_failed:${fn}`); }
+    }
+    try {
+      await api.putReviewer(snap.projectId, snap.repoId, snap.prId, reviewerId, vote, { beforeSend: async () => {
+        const { data: live } = await api.getPr(snap.projectId, snap.repoId, snap.prId);
+        if (live.pullRequestId !== snap.prId || live.repository?.project?.id?.toLowerCase() !== snap.projectId.toLowerCase()
+          || live.repository?.project?.name?.toLowerCase() !== snap.projectName.toLowerCase()
+          || live.repository?.id?.toLowerCase() !== snap.repoId.toLowerCase() || live.repository?.name?.toLowerCase() !== snap.repoName.toLowerCase()
+          || (live.lastMergeSourceCommit?.commitId ?? '').toLowerCase() !== snap.lastMergeSourceCommit.toLowerCase()
+          || !/^[0-9a-f]{40}$/i.test(snap.lastMergeSourceCommit) || live.status !== 'active' || live.isDraft === true) {
+          throw new Error('review_dispatch_target_changed');
+        }
+      } });
+    }
+    catch (e) {
+      if (!mayHaveWritten()) {
+        await svc.store.forgetVerdicts(verdictIds);
+        await svc.store.settleUnresolvedReviewMarker(run.companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId, 'refused');
+      }
+      throw e;
     }
     for (const th of threads) {
       await api.createThread(snap.projectId, snap.repoId, snap.prId, { ...th, iteration: snap.iterationCount });
@@ -199,6 +253,19 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
     if (cfg.review.publishStatus && vote !== 0) {
       await api.postStatus(snap.projectId, snap.repoId, snap.prId, { state: vote >= 5 ? 'succeeded' : vote === -5 ? 'pending' : 'failed', description: vote >= 5 ? 'Approved by Paperclip review' : vote === -5 ? 'Waiting for the author' : 'Rejected by Paperclip review', genre: cfg.review.statusGenre, name: cfg.review.statusName, iterationId: snap.iterationCount });
     }
+    // Bind all provider acknowledgments to the exact reviewed tuple/head before making the durable
+    // verdict eligible. A mismatch or unreadable readback leaves the marker in place.
+    const { data: verified } = await api.getPr(snap.projectId, snap.repoId, snap.prId);
+    const reviewer = verified?.reviewers?.find((r) => (r.id ?? '').toLowerCase() === reviewerId.toLowerCase());
+    if (verified?.pullRequestId !== snap.prId || verified.repository?.project?.id?.toLowerCase() !== snap.projectId.toLowerCase()
+      || verified.repository?.project?.name?.toLowerCase() !== snap.projectName.toLowerCase()
+      || verified.repository?.id?.toLowerCase() !== snap.repoId.toLowerCase()
+      || verified.repository?.name?.toLowerCase() !== snap.repoName.toLowerCase()
+      || !/^[0-9a-f]{40}$/i.test(snap.lastMergeSourceCommit)
+      || (verified.lastMergeSourceCommit?.commitId ?? '').toLowerCase() !== snap.lastMergeSourceCommit.toLowerCase()
+      || verified.status !== 'active' || verified.isDraft === true || reviewer?.vote !== vote) throw new Error('review_outcome_unverified');
+    // A confirmed veto is represented by the durable verdict too; it is not an unknown write.
+    await svc.store.settleUnresolvedReviewMarker(run.companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId, vote <= -5 ? 'veto' : 'known');
     const { snap: next, links } = await svc.syncPr(run.companyId, cfg, project, snap.repoId, snap.prId, 'tool:ado_pr_review_post');
     for (const l of links) if (await svc.store.once(run.companyId, `review:${snap.projectId}/${snap.repoId}/${snap.prId}:${snap.iterationCount}:${vote}:${l.issueId}`, nowIso())) await host.issues.comment(run.companyId, l.issueId, `Review of !${snap.prId}: ${label} by ${neutralize(name.slice(0, 60))} (iteration ${snap.iterationCount}). ${snap.url}`).catch(() => {});
     await audit(svc, host, run, 'ado_pr_review_post', target, 'ok', links[0]?.issueId, { vote, threads: threads.length });

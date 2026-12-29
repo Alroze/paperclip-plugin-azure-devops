@@ -225,7 +225,7 @@ test('security verdict: missing, on an older head, or -5 is not ready; the reque
   // A -5 from the security reviewer: the completion gate already refuses a rejecting vote, and the verdict function is not satisfied either.
   await verdict(PR, SECURITY, -5); green(PR);
   await tick();
-  assert.equal((await stateOf()).reason_code, 'not_ready', 'a -5 vote holds the request');
+  assert.equal((await stateOf()).reason_code, 'not_ready', 'a known -5 veto is not an unresolved write');
   assert.equal(patches().length, 0);
   await run(CANCEL, { prId: PR, repository: 'KippiOwl', reason: 'reset for next case' }, ctx(OPERATOR_AGENT));
   // On an older head: the verdict was given on H0, the armed head is H1.
@@ -581,10 +581,10 @@ function beforeConfigRead(n: number, change: () => void | Promise<void>): () => 
   return () => { svc.cfg = realCfg; };
 }
 /** Runs `change` just before the n-th read of the pull request (the pre-claim observation is read 1, the pre-audit read 2, the send guard read 3). */
-function atPrRead(n: number, change: () => void): void {
+function atPrRead(n: number, change: () => void | Promise<void>): void {
   let gets = 0;
-  fake.extra = (method, path) => {
-    if (method === 'GET' && /pullrequests\/501$/.test(path) && ++gets === n) change();
+  fake.extra = async (method, path) => {
+    if (method === 'GET' && /pullrequests\/501$/.test(path) && ++gets === n) await change();
     return undefined;
   };
 }
@@ -973,7 +973,59 @@ test('last read: a new head that lands during the guard work, after its own obse
   assert.ok(await guardRefusal('head_changed'), 'the refusal is recorded as unsent');
 });
 
-test('last read: a passing last check has no database wait before the completion call: its connection bookkeeping is written after the call has left', async t => {
+test('armed auto-complete: review-first, unreadable review gate, and merge-first at final dispatch', async t => {
+  if (skip(t)) return;
+  const issue = await eligible();
+  assert.equal((await arm(issue)).error, undefined);
+  const key = [COMPANY, fake.org, fake.project.id, 'rk', PR, H0, 'synthetic-review'] as const;
+  await svc.store.markUnresolvedReview(...key);
+  await tick();
+  assert.equal(patches().length, 0);
+  assert.equal((await stateOf()).state, 'armed');
+  assert.equal((await stateOf()).reason_code, 'unresolved_review');
+
+  await svc.store.clearUnresolvedReviewMarker(...key);
+  const lateKey = [key[0], key[1], key[2], key[3], key[4], key[5], 'synthetic-review-late'] as const;
+  const claim = svc.store.claimReviewDispatch;
+  let injected = false;
+  svc.store.claimReviewDispatch = async (...args) => {
+    injected = await svc.store.markUnresolvedReview(...lateKey);
+    return claim.call(svc.store, ...args);
+  };
+  try { await tick(); } finally { svc.store.claimReviewDispatch = claim; }
+  assert.equal(injected, true);
+  assert.equal(patches().length, 0);
+  assert.equal((await stateOf()).state, 'armed');
+  assert.equal((await stateOf()).reason_code, 'unresolved_review');
+  assert.ok(await guardRefusal('unresolved_review'));
+  assert.equal(await new AutoCompleteStore(h!.host.db).claimedOn(COMPANY, day(h!.now.t)), 0);
+
+  await svc.store.clearUnresolvedReviewMarker(...lateKey);
+  svc.store.claimReviewDispatch = async () => { throw new Error('review dispatch gate unavailable'); };
+  try { await tick(); } finally { svc.store.claimReviewDispatch = claim; }
+  assert.equal(patches().length, 0);
+  assert.equal((await stateOf()).state, 'armed');
+  assert.equal((await stateOf()).reason_code, 'guard_unreadable');
+  assert.ok(await guardRefusal('guard_unreadable'));
+  assert.equal(await new AutoCompleteStore(h!.host.db).claimedOn(COMPANY, day(h!.now.t)), 0);
+
+  let vetoRefused = false;
+  fake.extra = async (method, path) => {
+    if (method !== 'PATCH' || !path.endsWith(`/pullrequests/${PR}`)) return;
+    const start = fake.calls.length;
+    assert.equal((await verdict(PR, SECURITY, -10)).error, 'review_busy');
+    assert.equal(fake.calls.slice(start).filter(call => call.method === 'PUT' || call.method === 'POST').length, 0);
+    assert.deepEqual((await svc.store.verdictsFor(COMPANY, fake.project.id, 'rk', PR, H0)).map(verdict => verdict.vote), [10]);
+    vetoRefused = true;
+    return undefined;
+  };
+  try { await tick(); } finally { fake.extra = null; }
+  assert.equal(vetoRefused, true);
+  assert.equal(patches().length, 1);
+  assert.equal((await stateOf()).state, 'applied');
+});
+
+test('last read: connection bookkeeping is written after the completion call has left', async t => {
   if (skip(t)) return;
   const issue = await eligible();
   assert.equal((await arm(issue)).error, undefined);
@@ -982,11 +1034,11 @@ test('last read: a passing last check has no database wait before the completion
   const original = store.setConnection;
   let armedWrite = false; const left: number[] = [];
   store.setConnection = async (...a: unknown[]) => { if (armedWrite) { armedWrite = false; left.push(patches().length); } return original.apply(svc.store, a as never); };
-  atPrRead(4, () => { armedWrite = true; });
+  atPrRead(5, () => { armedWrite = true; });
   try { await tick(); } finally { store.setConnection = original; fake.extra = null; }
   assert.equal(patches().length, 1, 'the eligible pull request is completed once');
   assert.equal(left.length, 1, 'fixture: the bookkeeping of the last check was written');
-  assert.equal(left[0], 1, 'the completion call had already left when the last check was booked: nothing waited between the check and the call');
+  assert.equal(left[0], 1, 'the completion call had already left when the last check was booked');
   assert.ok((await svc.store.connections(COMPANY)).some((c) => c.role === 'reviewer' && c.last_ok_at), 'the reviewer identity is still booked as reachable');
 });
 

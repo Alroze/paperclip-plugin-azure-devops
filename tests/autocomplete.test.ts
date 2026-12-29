@@ -52,7 +52,7 @@ const good = (over: Partial<ReadyFacts> = {}): ReadyFacts => ({
   approval: cfgWith({}).approval,
   requiredFunctions: ['security'], armedBy: AUTHOR, threads: 0, labels: [], issue: { status: 'in_progress', assigneeAgentId: AUTHOR },
   authorized: true, linked: true, policiesReadable: true,
-  dailyUsed: 0, dailyMax: 10, capCheck: true, ...over,
+  dailyUsed: 0, dailyMax: 10, capCheck: true, unresolved: false, ...over,
 });
 const codes = (f: ReadyFacts) => readiness(f).code;
 
@@ -124,7 +124,7 @@ const cfgWith = (ac: Record<string, unknown>, roles: Record<string, string[]> = 
 }));
 
 for (const phase of ['readiness', 'send guard'] as const) {
-  for (const { label, recorded, votes, refusal, authorFault, aggregateUnavailable, lateAuthor } of [
+  for (const { label, recorded, votes, refusal, authorFault, aggregateUnavailable, lateAuthor, freshUnresolved } of [
     { label: 'author approval alone does not count', recorded: true, votes: [[AUTHOR, 10]], refusal: 'verdict_missing', lateAuthor: phase === 'send guard' },
     { label: 'author rejection does not block independent approval', recorded: false, votes: [[SECURITY, 10], [AUTHOR, -5]] },
     { label: 'independent rejection still blocks approval', recorded: true, votes: [[SECURITY, 10], [REVIEWER, -5]], refusal: 'verdict_missing' },
@@ -133,7 +133,8 @@ for (const phase of ['readiness', 'send guard'] as const) {
     { label: 'author verification: unavailable author lookup refuses even with a linked author', recorded: false, votes: [[SECURITY, 10]], authorFault: 'unavailable', refusal: 'author_unverified' },
     { label: 'author verification: unavailable aggregate author lookup is recorded', recorded: true, votes: [[SECURITY, 10]], aggregateUnavailable: true, refusal: 'author_unverified' },
     { label: 'author verification: verified author with independent exact-head approval qualifies', recorded: true, votes: [[SECURITY, 10]] },
-  ] satisfies Array<{ label: string; recorded: boolean; votes: Array<[string, number]>; refusal?: string; authorFault?: 'missing' | 'unavailable'; aggregateUnavailable?: boolean; lateAuthor?: boolean }>) {
+    { label: 'fresh unresolved marker blocks after the applying audit', recorded: true, votes: [[SECURITY, 10]], freshUnresolved: true },
+  ] satisfies Array<{ label: string; recorded: boolean; votes: Array<[string, number]>; refusal?: string; authorFault?: 'missing' | 'unavailable'; aggregateUnavailable?: boolean; lateAuthor?: boolean; freshUnresolved?: boolean }>) {
     test(`legacy ${phase}: ${label}`, async (t) => {
       const cfg = cfgWith({ enabled: true });
       cfg.approval.verdictFunctions.security = [AUTHOR, SECURITY, REVIEWER];
@@ -160,6 +161,8 @@ for (const phase of ['readiness', 'send guard'] as const) {
         agentId, fn: 'security', vote, at: new Date(NOW - 1000 + index).toISOString(),
       }));
       let recordedAuthor = recorded && !lateAuthor ? AUTHOR : null;
+      let unresolved = false;
+      const expectedRefusal = freshUnresolved && phase === 'send guard' ? 'unresolved_review' : refusal;
       const linkAuthor = lateAuthor ? REVIEWER : recorded ? null : AUTHOR;
       const exactPrLinkAuthors = async () => [linkAuthor];
       const authorId = () => {
@@ -171,7 +174,7 @@ for (const phase of ['readiness', 'send guard'] as const) {
         if (aggregateUnavailable && (phase === 'readiness' || startGuard.mock.callCount() > 0)) throw new Error('test aggregate author lookup unavailable');
         return currentAuthors();
       };
-      const verdictsFor = t.mock.fn(async (_company: string, _project: string, _repo: string, _pr: number, head: string) => head === H0 ? asVerdicts() : []);
+      const reviewEvidence = t.mock.fn(async (_company: string, _org: string, _project: string, _repo: string, _pr: number, head: string) => ({ verdicts: head === H0 ? asVerdicts() : [], unresolved }));
       const host = {
         now: () => NOW, uuid: () => 'test-audit',
         issues: { get: async () => ({ status: 'in_progress', assigneeAgentId: OPERATOR }) },
@@ -194,6 +197,7 @@ for (const phase of ['readiness', 'send guard'] as const) {
         if (action === 'autocomplete:applying') {
           fault = authorFault;
           if (lateAuthor) recordedAuthor = AUTHOR;
+          if (freshUnresolved) unresolved = true;
         }
       });
       const svc = {
@@ -209,9 +213,11 @@ for (const phase of ['readiness', 'send guard'] as const) {
             return agentId ? { agentId } : null;
           },
           authorityAndVerdicts: async () => ({
-            prAuthorId: authorId(), exactLinkAuthors: await exactPrLinkAuthors(), authors: currentAuthors(), verdicts: asVerdicts(),
+            prAuthorId: authorId(), exactLinkAuthors: await exactPrLinkAuthors(), authors: currentAuthors(), verdicts: asVerdicts(), unresolved,
           }),
-          verdictsFor, audit,
+          reviewEvidence,
+          claimReviewDispatch: async () => async () => {},
+          audit,
         },
       } as unknown as Service;
       const store = AutoCompleteStore.prototype;
@@ -229,7 +235,7 @@ for (const phase of ['readiness', 'send guard'] as const) {
 
       if (phase === 'readiness') {
         assert.deepEqual({ claims: claim.mock.callCount(), refusal: setEvaluation.mock.calls[0]?.arguments[3] },
-          { claims: refusal ? 0 : 1, refusal });
+          { claims: expectedRefusal ? 0 : 1, refusal: expectedRefusal });
         if (aggregateUnavailable) {
           const evaluation = setEvaluation.mock.calls[0]?.arguments;
           assert.equal(evaluation?.[4].ready, false);
@@ -247,14 +253,14 @@ for (const phase of ['readiness', 'send guard'] as const) {
           writes: completionWrite.mock.callCount(), dispatches: dispatch.mock.callCount(),
           state: release.mock.calls[0]?.arguments[3], refusal: release.mock.calls[0]?.arguments[4], audit: notSent?.arguments[0].outcome,
         }, {
-          writes: refusal ? 0 : 1, dispatches: refusal ? 0 : 1,
-          state: refusal ? 'armed' : undefined, refusal, audit: refusal ? `not_sent:${refusal}` : undefined,
+          writes: expectedRefusal ? 0 : 1, dispatches: expectedRefusal ? 0 : 1,
+          state: expectedRefusal ? 'armed' : undefined, refusal: expectedRefusal, audit: expectedRefusal ? `not_sent:${expectedRefusal}` : undefined,
         });
-        if (!refusal) assert.deepEqual(completionWrite.mock.calls[0]?.arguments, [H0]);
+        if (!expectedRefusal) assert.deepEqual(completionWrite.mock.calls[0]?.arguments, [H0]);
       }
-      if (!refusal) {
-        assert.ok(verdictsFor.mock.callCount() > 0);
-        for (const call of verdictsFor.mock.calls) assert.deepEqual(call.arguments, ['test-company', snap.projectId, snap.repoId, snap.prId, H0]);
+      if (!expectedRefusal) {
+        assert.ok(reviewEvidence.mock.callCount() > 0);
+        for (const call of reviewEvidence.mock.calls) assert.deepEqual(call.arguments, ['test-company', snap.org, snap.projectId, snap.repoId, snap.prId, H0]);
       }
     });
   }

@@ -5,7 +5,7 @@ import { neutralize, matchesInjection, untrusted, safeResult, assertNoSecretShap
 import { issueKeyFromBranch, issueKeyFromTitle, provenanceMarker, PROVENANCE_RE } from '../src/links.ts';
 import { parseConfig, validateConfig } from '../src/config.ts';
 import { TOOLS, inferHostRisk } from '../src/tools/catalog.ts';
-import { prChipStatus, toPrSnapshot, wiChipStatus, toWiSnapshot, isStuckReviewerEvaluation } from '../src/ado/model.ts';
+import { prChipStatus, toPrSnapshot, wiChipStatus, toWiSnapshot, isStuckReviewerEvaluation, currentStatusState } from '../src/ado/model.ts';
 import { RateGate } from '../src/ado/rate.ts';
 import { deriveNamespace } from '../src/namespace.ts';
 import { readFileSync } from 'node:fs';
@@ -192,7 +192,7 @@ test('review status: the newest status on the iteration wins, whatever order Azu
   assert.equal(currentStatusState([pending, done], 'paperclip', 'review', 1), 'succeeded');
   assert.equal(currentStatusState([done, pending], 'paperclip', 'review', 1), 'succeeded', 'order does not matter');
   assert.equal(currentStatusState([{ ...pending, id: 3 }, { ...done, creationDate: undefined, id: 2 }], 'paperclip', 'review', 1), 'pending', 'ids decide without dates');
-  assert.equal(currentStatusState([done], 'paperclip', 'review', 2), 'succeeded', 'a status from another iteration is the fallback');
+  assert.equal(currentStatusState([done], 'paperclip', 'review', 2), 'none', 'a status from another iteration is not current');
   assert.equal(currentStatusState([{ ...done, context: { genre: 'x', name: 'y' } }], 'paperclip', 'review', 1), 'none');
   assert.equal(currentStatusState([{ ...done, state: 'failed' }], 'paperclip', 'review', 1), 'failed');
 });

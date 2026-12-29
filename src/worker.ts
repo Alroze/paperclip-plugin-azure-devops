@@ -429,12 +429,7 @@ const plugin = definePlugin({
       const reviewerId = typeof p.reviewerId === 'string' ? p.reviewerId : '';
       const prId = Number(p.prId); const vote = Number(p.vote);
       if (!UUID.test(project) || !UUID.test(repo) || !reviewerId || !Number.isInteger(prId) || prId < 1 || ![-10, -5, 5, 10].includes(vote)) throw new BadRequest('projectId, repositoryId, reviewerId, prId and vote (-10, -5, 5 or 10) are required');
-      const name = cfg.projects.find((x) => x.projectId === project)?.name ?? project;
-      const api = svc.api(companyId, cfg, 'reviewer');
-      await api.putReviewer(name, repo, prId, reviewerId, 0);
-      await new Promise((r) => setTimeout(r, 2000));
-      const back = await api.putReviewer(name, repo, prId, reviewerId, vote);
-      return { vote: back?.vote ?? null };
+      throw new BadRequest('Uncoordinated reviewer vote refresh is disabled; use the approved reviewers-policy refresh action.');
     });
     // Board-only: what each bot may do on one repository (read, push, branch, pull requests), so a missing right is found without guessing.
     ctx.actions.register('check-repo-access', async (p, a) => {

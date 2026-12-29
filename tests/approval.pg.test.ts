@@ -37,6 +37,15 @@ async function readyPr(key: string, branch: string) {
 }
 const review = (prId: number, agent: string, vote = 10, iteration = 1) => run('ado_pr_review_post', { prId, repository: 'widgets', iteration, vote, summary: 'checked' }, ctx(agent));
 
+ok('unknown nonterminal thread status remains blocking review evidence', async () => {
+  setMode(approval());
+  const { prId, pr } = await readyPr('ENG-1051-THREAD', 'alice/eng-1051-thread');
+  pr.threads = [{ id: 1, status: 'future-status', comments: [{ id: 1, content: 'Please review' }] }];
+  const facts = data(await run('ado_pr_approval_get', { prId, repository: 'widgets' }, ctx(CEO)));
+  assert.equal(facts.ready, false);
+  assert.ok(facts.missing.some((item: string) => /review thread\(s\) are still active/.test(item)), JSON.stringify(facts.missing));
+});
+
 ok('approvers mode: not ready without verdicts, then proposal, facts, approval and apply by the plugin; nobody from the board is asked', async () => {
   setMode(approval());
   const { issue, prId, pr } = await readyPr('ENG-300', 'alice/eng-300-merge');
@@ -605,7 +614,8 @@ ok("policy 'reviewers' refresh: an evaluation skipped before its turn is not rep
   finally { fake.extra = null; fake.reviewerPutFailures = 0; }
   assert.equal(res.error, 'refresh_failed', JSON.stringify(res));
   assert.equal(requeues() - patches0, 0, 'nothing was requeued');
-  assert.equal(reviewerWrites(prId).length - writes0, 2, 'two zeroing attempts for the second evaluation, no restore needed: the vote reads 10 after the failed zeroing');
+  assert.equal(reviewerWrites(prId).length - writes0, 1, 'one ambiguous zeroing attempt for the second evaluation; do not retry based on readback');
+  assert.equal(await svc.store.hasUnresolvedReviewMarker(COMPANY, fake.org, fake.project.id, 'r1', prId, pr.lastMergeSourceCommit!.commitId!), true, 'the ambiguous zeroing keeps the head blocked');
   assert.equal(pr.reviewers.find((r) => r.id === REVIEWER_BOT)!.vote, 10);
   assert.doesNotMatch(String(res.content), /Earlier evaluations in this action were refreshed and requeued/, 'a skipped entry is not a requeue');
   assert.match(String(res.content), /Nothing was requeued/);

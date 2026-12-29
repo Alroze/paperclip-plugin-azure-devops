@@ -115,16 +115,30 @@ ok('the vote is changed by someone else during the wait: the other value is left
   assert.equal(logged('was changed by someone else', 605), 1);
 });
 
-ok('a failed restore is read back and retried after a fresh read; when it keeps failing the warning says the vote needs a check by hand', async () => {
+ok('a failed restore with ambiguous readback is not retried and leaves the review marker unresolved', async () => {
   add(606, bot(10), [stuck()]);
   await look(606);
   hookSleep(() => { fake.reviewerPutFailures = 10; });
   try { h!.now.t += 9 * MIN; await look(606); } finally { resetSleep(); fake.reviewerPutFailures = 0; }
-  // No transport retry: each restore is one PUT. The zero landed; the restore failed twice, each time after a read back.
-  assert.deepEqual(votesWritten(606), [0, 10, 10], 'zero, then the restore and its one retry; both restores failed');
+  assert.deepEqual(votesWritten(606), [0, 10], 'zero, then one ambiguous restore; no retry');
   assert.equal(voteOf(606), 0, 'the restore did not land');
   assert.equal(h!.logs.some((l) => l.includes('reviewer vote was NOT restored after a refresh') && l.includes('check the reviewer vote by hand') && l.includes('"pr":606')), true);
+  assert.equal(await svc.store.hasUnresolvedReviewMarker(COMPANY, fake.org, fake.project.id, 'r1', 606, fake.prs.get(606)!.lastMergeSourceCommit!.commitId!), true);
   assert.equal(count('ado.policy.reviewer_recovered'), 0);
+});
+
+ok('a definitive 4xx on the canonical confirmation GET after an acknowledged PUT remains uncertain', async () => {
+  add(608, bot(10), [stuck()]);
+  await look(608);
+  let putAcknowledged = false;
+  fake.extra = async (method, path) => {
+    if (method === 'PUT' && path.includes('/pullrequests/608/reviewers/')) putAcknowledged = true;
+    if (putAcknowledged && method === 'GET' && path.endsWith('/pullrequests/608')) return { status: 400 };
+  };
+  try { h!.now.t += 9 * MIN; await look(608); } finally { fake.extra = null; }
+  assert.deepEqual(votesWritten(608), [0], 'the acknowledged zeroing is not retried or treated as refused after its confirmation read fails');
+  assert.equal(await svc.store.hasUnresolvedReviewMarker(COMPANY, fake.org, fake.project.id, 'r1', 608, fake.prs.get(608)!.lastMergeSourceCommit!.commitId!), true);
+  assert.equal(count('ado.policy.reviewer_refresh_sent'), 0);
 });
 
 ok('the zeroing itself fails: nothing is restored, the vote stays as it was and no refresh is counted as sent', async () => {
@@ -135,7 +149,8 @@ ok('the zeroing itself fails: nothing is restored, the vote stays as it was and 
   assert.ok(votesWritten(607).every((v) => v === 0), 'only the zeroing was attempted: no restore was sent');
   assert.equal(voteOf(607), 10, 'the bot vote never left 10');
   assert.equal(count('ado.policy.reviewer_refresh_sent'), 0);
-  assert.equal(logged('could not refresh the reviewer vote on a stuck reviewer policy', 607), 1);
+  assert.equal(await svc.store.hasUnresolvedReviewMarker(COMPANY, fake.org, fake.project.id, 'r1', 607, fake.prs.get(607)!.lastMergeSourceCommit!.commitId!), true);
+  assert.equal(warnsWith('the zeroing is not confirmed; the vote was NOT restored', 607), true);
 });
 
 ok('no positive vote of the bot, or the bot absent: nothing is written; another reviewer is never written, even with vote 10', async () => {
@@ -232,15 +247,16 @@ const setBotVote = (pr: number, vote: number) => { fake.prs.get(pr)!.reviewers.f
 const resetFakeHooks = () => { fake.reviewerPutFailures = 0; fake.reviewerPutLostAnswers = 0; fake.onReviewerPutFailed = null; };
 const warnsWith = (text: string, pr: number) => h!.logs.some((l) => l.includes(text) && l.includes(`"pr":${pr}`));
 
-ok('a transient failure of the zeroing is not retried inside the client: the write is read back and sent again only after a fresh read', async () => {
+ok('an ambiguous failed zeroing is never retried, even when readback still shows the old vote', async () => {
   resetSleep();
   add(660, bot(10), [stuck()]);
   const mark = await secondLookAfter(660, () => { fake.reviewerPutFailures = 1; });
   try {
-    assert.deepEqual(votesWritten(660), [0, 0, 10], 'zero (failed, not applied), zero again after a fresh read, then the restore');
-    assert.equal(trail(660, mark).includes('WW'), false, 'no two reviewer writes without a read of the pull request between them');
-    assert.ok(trail(660, mark).includes('WRW'), 'a read separates the failed write from its retry');
-    assert.equal(voteOf(660), 10, 'the bot vote ends at 10');
+    assert.deepEqual(votesWritten(660), [0], 'one ambiguous zero; neither retry nor restore');
+    assert.equal(trail(660, mark).includes('WW'), false, 'no repeated reviewer write after an ambiguous send');
+    assert.ok(trail(660, mark).includes('WR'), 'a readback follows the failed send');
+    assert.equal(voteOf(660), 10, 'readback still shows the old vote, which is not an acknowledgment');
+    assert.equal(await svc.store.hasUnresolvedReviewMarker(COMPANY, fake.org, fake.project.id, 'r1', 660, fake.prs.get(660)!.lastMergeSourceCommit!.commitId!), true);
   } finally { resetFakeHooks(); }
 });
 
@@ -279,10 +295,11 @@ ok('the restore lands but its answer is lost: the readback shows the original vo
   assert.deepEqual(votesWritten(662), [0, 10], 'the restore was sent once');
   assert.equal(voteOf(662), 10);
   assert.equal(count('ado.policy.reviewer_recovered'), 0, 'a sent refresh is not a recovery');
-  assert.equal(logged('reviewer vote was NOT restored', 662), 0, 'no warning: the restore is confirmed');
+  assert.equal(logged('reviewer vote was NOT restored', 662), 1, 'a matching vote readback does not acknowledge the ambiguous restore');
+  assert.equal(await svc.store.hasUnresolvedReviewMarker(COMPANY, fake.org, fake.project.id, 'r1', 662, fake.prs.get(662)!.lastMergeSourceCommit!.commitId!), true, 'the unknown restore keeps its durable marker');
 });
 
-ok('a concurrent rejection between a failed zeroing and its retry: the retry sees the rejection and writes nothing; the rejection survives', async () => {
+ok('a concurrent rejection after an ambiguous failed zeroing survives while the marker stays unresolved', async () => {
   resetSleep();
   add(663, bot(10), [stuck()]);
   await secondLookAfter(663, () => { fake.reviewerPutFailures = 1; fake.onReviewerPutFailed = () => setBotVote(663, -10); });
@@ -292,7 +309,7 @@ ok('a concurrent rejection between a failed zeroing and its retry: the retry see
   } finally { resetFakeHooks(); }
 });
 
-ok('a concurrent push between a failed zeroing and its retry: the retry sees the new head and writes nothing', async () => {
+ok('a concurrent push after an ambiguous failed zeroing writes nothing to the new head', async () => {
   resetSleep();
   add(664, bot(10), [stuck()]);
   await secondLookAfter(664, () => { fake.reviewerPutFailures = 1; fake.onReviewerPutFailed = () => { fake.prs.get(664)!.lastMergeSourceCommit = { commitId: 'd'.repeat(40) }; }; });
@@ -302,14 +319,14 @@ ok('a concurrent push between a failed zeroing and its retry: the retry sees the
   } finally { resetFakeHooks(); }
 });
 
-ok('a concurrent rejection between a failed restore and its retry: the retry sees the rejection and writes nothing', async () => {
+ok('a concurrent rejection after an ambiguous failed restore is left untouched and uncertainty persists', async () => {
   add(665, bot(10), [stuck()]);
   await look(665);
   hookSleep(() => { fake.reviewerPutFailures = 1; fake.onReviewerPutFailed = () => setBotVote(665, -10); });
   try { h!.now.t += 9 * MIN; await look(665); } finally { resetFakeHooks(); resetSleep(); }
   assert.deepEqual(votesWritten(665), [0, 10], 'zero, then one restore that failed; no retry after the rejection');
   assert.equal(voteOf(665), -10, 'the rejection survives');
-  assert.equal(warnsWith('was changed by someone else', 665), true);
+  assert.equal(await svc.store.hasUnresolvedReviewMarker(COMPANY, fake.org, fake.project.id, 'r1', 665, fake.prs.get(665)!.lastMergeSourceCommit!.commitId!), true, 'the changed reviewer vote does not clear uncertainty about the sent restore');
 });
 
 ok('the reviewer is removed during the wait: the restore does not add it back, and the warning says so', async () => {

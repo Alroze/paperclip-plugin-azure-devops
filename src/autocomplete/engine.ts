@@ -8,7 +8,7 @@
 //     request leaves: the provider and issue are observed, the authority, claim, clock and reservation are decided on (decideAt), and that evaluation is
 //     written as the applying audit. The mutable authority is decided on again after that audit, and the dispatch is marked only if the claim, its expiry and
 //     its UTC day still hold in the same statement. After that database write the pull request is read once more from Azure DevOps (the last provider check:
-//     repository, target, source and the armed head, ALRAA-3176), then the clock is read; a failed check or a stale clock clears the mark (nothing is sent).
+//     repository, target, source and the armed head, ALRAA-3176), then the review marker and clock are checked; a refusal clears the mark (nothing is sent).
 //     Then completePr with lastMergeSourceCommit = H0 and bypassPolicy false. A 4xx (429 too) is final; 5xx,
 //     408 or no answer is uncertain and never retried. The definite answer to the call is recorded on the request before any readback decides: an immediate
 //     answer (completed at H0) makes the request applied; a queued answer is acknowledged only, since no provider evidence ties a queued operation to the
@@ -67,8 +67,7 @@ function routeOn(cfg: Config, control: TargetControl): boolean {
  * The last provider check before the completion call (ALRAA-3176). One read of the pull request, read only, and nothing else is read after it: the repository,
  * the target and the source are checked with the scope rule every other read uses, the pull request must still be active, and its head must still be the armed
  * head. A returned refusal names the condition that no longer holds. A failed read throws; the caller refuses it as unreadable (fail closed).
- * The connection bookkeeping of the read is returned as `book`, not written: the caller writes it after the completion call, so no database wait sits between this
- * answer and the request.
+ * The connection bookkeeping of the read is returned as `book`, not written: the caller writes it after the completion call.
  */
 async function lastProviderCheck(svc: Service, companyId: string, cfg: Config, project: ProjectConfig, row: RequestRow): Promise<{ refusal: Refusal | null; book: () => Promise<void> }> {
   const { value: { data: pr }, book } = await svc.readBookingLater(companyId, cfg, (api) => api.getPr(project.projectId, REPO, row.pr_id));
@@ -98,7 +97,7 @@ function blockingThreads(list: ThreadFact[]): number {
 }
 
 /** Everything the rules read, from live state, read only: no provider write and no automatic heal. Read failures become null or false (fail closed). */
-interface Observed { snap: PrSnap; evidence?: ChangedFilesEvidence; exactLinkAuthors: Array<string | null>; prAuthorId: string | null | undefined; authors: string[] | null; problems: string[]; verdicts: VerdictFact[]; threads: number | null; labels: string[] | null; policiesReadable: boolean; issue: { status: string; assigneeAgentId: string | null } | null }
+interface Observed { snap: PrSnap; evidence?: ChangedFilesEvidence; exactLinkAuthors: Array<string | null>; prAuthorId: string | null | undefined; authors: string[] | null; problems: string[]; verdicts: VerdictFact[]; threads: number | null; labels: string[] | null; policiesReadable: boolean; issue: { status: string; assigneeAgentId: string | null } | null; unresolved: boolean }
 async function observe(svc: Service, host: Host, companyId: string, cfg: Config, project: ProjectConfig, row: RequestRow): Promise<Observed | null> {
   const snap = await svc.snapshotReadOnly(companyId, cfg, project, REPO, row.pr_id).catch((e: unknown) => {
     if ((e as { code?: string })?.code === 'repo_not_in_scope') return null;
@@ -117,14 +116,17 @@ async function observe(svc: Service, host: Host, companyId: string, cfg: Config,
   const evals = await svc.read(companyId, cfg, (api) => api.policyEvaluationsChecked(snap.projectId, snap.projectId, row.pr_id)).catch(() => null);
   if (evals) snap.policies = policyBriefs(evals, snap.lastMergeSourceCommit);
   // Verdicts are keyed by commit: the ledger is read for the armed head H0, never for another head.
-  const verdicts = latestVerdicts(await svc.store.verdictsFor(companyId, snap.projectId, snap.repoId, row.pr_id, row.head_commit));
+  // Keep the durable verdict set and unresolved-write state from the same database snapshot.
+  const review = await svc.store.reviewEvidence(companyId, snap.org, snap.projectId, snap.repoId, row.pr_id, row.head_commit);
+  const verdicts = latestVerdicts(review.verdicts);
+  const unresolved = review.unresolved;
   const issueRef = row.issue_id ? await host.issues.get(companyId, row.issue_id).catch(() => null) : null;
   const issue = issueRef ? { status: issueRef.status, assigneeAgentId: issueRef.assigneeAgentId } : null;
   const problems = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
   const evidence = stagingLightGateOf(cfg).enabled && !scopeOf(cfg, snap, row.repo_id)
     ? await observeChangedFiles(svc, companyId, cfg, snap)
     : undefined;
-  return { snap, evidence, exactLinkAuthors, prAuthorId, authors, problems, verdicts, threads, labels, policiesReadable: evals !== null, issue };
+  return { snap, evidence, exactLinkAuthors, prAuthorId, authors, problems, verdicts, threads, labels, policiesReadable: evals !== null, issue, unresolved };
 }
 
 /** Who may still have this completion sent: an operator, or the proposer that is the recorded author (the binding link, or pr_author). */
@@ -155,6 +157,7 @@ function readyOf(cfg: Config, row: RequestRow, o: Observed, nowMs: number, cap: 
     threads: o.threads, labels: o.labels, issue: o.issue, authorized: auth.authorized, linked: auth.linked, policiesReadable: o.policiesReadable,
     authorUnverified: o.authors === null || (!light && auth.linked && (o.prAuthorId === undefined || (!o.prAuthorId && o.authors.length === 0))),
     dailyUsed: cap.used, dailyMax: cap.max, capCheck: cap.check,
+    unresolved: o.unresolved,
   };
 }
 
@@ -302,7 +305,7 @@ export async function settleAutoComplete(svc: Service, host: Host, companyId: st
  * Returns the refusal or the evaluation that authorizes the call.
  */
 async function decideAt(svc: Service, host: Host, companyId: string, row: RequestRow, day: string, claimedAt: string, store: AutoCompleteStore,
-  o: Observed): Promise<{ refusal: Refusal | null; evaluation: Record<string, unknown> | null }> {
+  o: Observed, allowDispatched = false): Promise<{ refusal: Refusal | null; evaluation: Record<string, unknown> | null }> {
   const refuse = (code: string, terminal: boolean, reason: string): { refusal: Refusal; evaluation: null } => ({ refusal: { code, terminal, release: true, reasons: [reason] }, evaluation: null });
   // 1. The bound issue. Its link, scoped authorship and verdicts are read in step 3, in one statement.
   const issueRef = row.issue_id ? await host.issues.get(companyId, row.issue_id).catch(() => null) : null;
@@ -312,7 +315,7 @@ async function decideAt(svc: Service, host: Host, companyId: string, row: Reques
   if (after.reconcile.paused) return refuse('paused', false, 'the company reconcile is paused');
   if (!fixedProject(after)) return refuse('out_of_scope', true, `the ${AUTOCOMPLETE_FIXED.project} project is no longer configured`);
   const cur = await store.byId(companyId, row.id);
-  if (!cur || cur.state !== 'applying' || cur.dispatched_at || cur.claimed_at === null || iso(ms(cur.claimed_at)) !== claimedAt) {
+  if (!cur || cur.state !== 'applying' || (!allowDispatched && cur.dispatched_at) || cur.claimed_at === null || iso(ms(cur.claimed_at)) !== claimedAt) {
     return { refusal: { code: 'not_applying', terminal: false, release: false, reasons: ['the request changed before the call'] }, evaluation: null };
   }
   const scope = scopeOf(after, o.snap, cur.repo_id);
@@ -334,7 +337,7 @@ async function decideAt(svc: Service, host: Host, companyId: string, row: Reques
     return null;
   });
   if (!authority) return refuse('author_unverified', false, 'the PR author could not be verified (scoped authority lookup unavailable)');
-  const verdicts = policy.state === 'legacy' ? o.verdicts : latestVerdicts(authority.verdicts);
+  const verdicts = latestVerdicts(authority.verdicts);
   const final: Observed = { ...o, ...authority, authors: o.authors === null ? null : authority.authors, verdicts, issue: issueRef ? { status: issueRef.status, assigneeAgentId: issueRef.assigneeAgentId } : null };
   const facts = readyOf(after, cur, final, nowMs, { ...cap, check: false }, policy);
   const r = readiness(facts);
@@ -420,7 +423,7 @@ async function settleArmed(svc: Service, host: Host, companyId: string, cfg: Con
   }
   // The send guard. It runs inside the call, after the credential is prepared and right before the request leaves: it observes, reads authority, the claim and
   // the clock again, and only then writes the applying audit and marks the dispatch, both with the evaluation it decided on. A refusal is recorded as unsent.
-  const state = { dispatchedMs: null as number | null, refusal: null as Refusal | null, book: null as (() => Promise<void>) | null };
+  const state = { dispatchedMs: null as number | null, refusal: null as Refusal | null, book: null as (() => Promise<void>) | null, releaseReviewDispatch: null as (() => Promise<void>) | null };
   // A refusal is recorded (it becomes the unsent outcome) and thrown: the call is not made.
   const refuse = (r: Refusal): SendRefused => { state.refusal = r; return new SendRefused(r.code); };
   const unreadable = (e: unknown): Refusal => ({ code: 'guard_unreadable', terminal: false, release: true, reasons: [String((e as Error)?.message ?? e).slice(0, 200)] });
@@ -449,16 +452,25 @@ async function settleArmed(svc: Service, host: Host, companyId: string, cfg: Con
     if (!(await store.markDispatched(companyId, row.id, iso(at), { claimedAt: nowIso, day: bounds.day }))) {
       throw refuse({ code: 'dispatch_lost', terminal: false, release: true, reasons: ['the claim, its expiry or its UTC day changed before the call'] });
     }
-    // 5. The last provider check. The guard's own reads and the audit and mark writes above wait on the database, and a PR editor can move the target or the head
-    //    during that time; nothing above re-reads the pull request after read 3. So the repository, target and armed head are read from Azure DevOps here, after
-    //    the mark, and a failed read is refused too. Expiry and the UTC day are read last, after that read's wait, and nothing awaits between that clock read and
-    //    the request leaving. A failed check or a stale clock clears the mark (nothing was sent) and is recorded as unsent. The check's connection bookkeeping is
-    //    not written here: it is recorded after the call (see the finally below), so no database wait sits between the check and the request.
+    // 5. Hold the PR-wide review fence while the final provider and ledger evidence is read. Otherwise a review could finish
+    //    between the evidence read and dispatch, leaving a stale verdict/thread snapshot despite having no pending marker.
     let stale: Refusal | null;
     try {
-      const check = await lastProviderCheck(svc, companyId, fresh, project2, row);
-      state.book = check.book;
-      stale = check.refusal;
+      state.releaseReviewDispatch = await svc.store.claimReviewDispatch(companyId, live.snap.org, live.snap.projectId, live.snap.repoId, row.pr_id, o.snap.lastMergeSourceCommit);
+      if (!state.releaseReviewDispatch) stale = { code: 'unresolved_review', terminal: false, release: true, reasons: ['there is an unresolved review write or merge dispatch pending on this pull request'] };
+      else {
+        const latest = await observe(svc, host, companyId, fresh, project2, row);
+        if (!latest) stale = { code: 'out_of_scope', terminal: true, release: true, reasons: ['the pull request is outside the configured scope'] };
+        else {
+          const final = await decideAt(svc, host, companyId, row, bounds.day, nowIso, store, latest, true);
+          stale = final.refusal;
+        }
+        if (!stale) {
+          const check = await lastProviderCheck(svc, companyId, fresh, project2, row);
+          state.book = check.book;
+          stale = check.refusal;
+        }
+      }
     } catch (e) { stale = unreadable(e); }
     const sendMs = host.now();
     stale = stale ?? (ms(row.expires_at) <= sendMs
@@ -514,6 +526,7 @@ async function settleArmed(svc: Service, host: Host, companyId: string, cfg: Con
     }
     return true;
   } finally {
+    await state.releaseReviewDispatch?.().catch(() => host.log.error('could not release merge dispatch fence', { request: row.id }));
     // The connection bookkeeping of the last provider check, written once the call has left or was refused (ALRAA-3176). It never delays the request.
     await state.book?.().catch(() => {});
   }

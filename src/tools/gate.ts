@@ -15,7 +15,8 @@ import type { Service } from '../service.ts';
 import type { IssueRef } from '../host.ts';
 import { audit, CARD_PROBLEMS, identityId, readCard, requireReadableTask, requireRepo, roleAllowed, toRef, ToolError, workProductStep, type RunCtx, type ToolOut } from './common.ts';
 import { markUnsure } from '../write-outcome.ts';
-import { evaluateApproval, type ApprovalFacts } from './approval.ts';
+import { evaluateApproval, latestVerdicts, type ApprovalFacts } from './approval.ts';
+import { RESOLVED_THREAD_STATUSES } from '../autocomplete/model.ts';
 import { prView } from './read.ts';
 import { armAutoComplete } from '../autocomplete/engine.ts';
 import { argsMatchFixedScope, scopeOf } from '../autocomplete/scope.ts';
@@ -192,7 +193,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
 
   /** An agent approval that now needs a person, on a task the plugin cannot read: end it and say how to go on. The host still accepts the comment. */
   async function endUnreadable(run: RunCtx, tool: string, actionId: string, issueId: string): Promise<void> {
-    const r = await host.db.execute(`UPDATE ${NS}.action SET status='expired' WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`, [run.companyId, actionId]);
+    const r = await host.db.execute(`UPDATE ${NS}.action SET status='expired' WHERE company_id=$1 AND id=$2 AND status IN ('awaiting_approval','awaiting_confirmation')`, [run.companyId, actionId]);
     if (!r.rowCount) return;
     await audit(svc, host, run, tool, { actionId }, 'expired:task_unreadable', issueId);
     await host.issues.comment(run.companyId, issueId, `Action \`${actionId}\` needs a decision by a person, but the plugin cannot read this task and would not see the answer. The action was ended and nothing was applied. Propose it again from an open task.`)
@@ -242,6 +243,10 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       const live = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
       if (live.length) facts.missing.push(...live);
       if (str(stored.commit) && stored.commit !== commitNow) throw new ToolError('commit_changed', 'The pull request has a new commit since it was proposed. The proposer must propose it again.');
+      const acceptedFields = { prId: snap.prId, repository: snap.repoName, project: snap.projectName, strategy: row.args_redacted.strategy,
+        deleteSourceBranch: row.args_redacted.deleteSourceBranch !== false, transitionWorkItems: row.args_redacted.transitionWorkItems === true,
+        target: snap.targetRef, commit: snap.lastMergeSourceCommit, protectedTarget: project.protectedBranches.includes(snap.targetRef) };
+      if (hashArgs(acceptedFields) !== row.args_hash) throw new ToolError('state_changed', 'The approved pull request fields no longer match the live pull request. Propose it again.');
     }
     if (commitNow) {
       if (!sameCommit(str(a.headCommit) ?? '', commitNow)) throw new ToolError('commit_mismatch', `headCommit does not match the pull request's current head (${commitNow.slice(0, 7)}). Read ado_pr_approval_get again.`);
@@ -249,18 +254,50 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (facts && facts.missing.length) { await audit(svc, host, run, row.tool, row.args_redacted, 'refused:not_ready', issueId, { missing: facts.missing }); throw new ToolError('not_ready', `Not ready to approve: ${[...new Set(facts.missing)].join('; ')}.`); }
     const both = row.gate_mode === 'both';
     let interactionId: string | null = null;
+    let r: { rowCount: number };
+    if (row.tool === 'ado_pr_complete_apply') {
+      const stored = row.args_redacted; const prId = num(stored.prId)!;
+      const { project, repo } = await requireRepo(svc, run.companyId, cfg, { repository: str(stored.repository), project: str(stored.project) });
+      const { snap: beforeFence } = await svc.syncPr(run.companyId, cfg, project, repo, prId, 'gate:ado_pr_approval_fence');
+      const release = await svc.store.claimReviewDispatch(run.companyId, beforeFence.org, beforeFence.projectId, beforeFence.repoId, prId, beforeFence.lastMergeSourceCommit);
+      if (!release) throw new ToolError('not_ready', 'An unresolved review write or merge dispatch is pending; approval was not recorded.');
+      try {
+        const { snap, links } = await svc.syncPr(run.companyId, cfg, project, repo, prId, 'gate:ado_pr_approval_fresh');
+        if (snap.lastMergeSourceCommit !== commitNow) throw new ToolError('commit_changed', 'The pull request changed while approval was being recorded. Read it again.');
+        const acceptedFields = { prId: snap.prId, repository: snap.repoName, project: snap.projectName, strategy: row.args_redacted.strategy,
+          deleteSourceBranch: row.args_redacted.deleteSourceBranch !== false, transitionWorkItems: row.args_redacted.transitionWorkItems === true,
+          target: snap.targetRef, commit: snap.lastMergeSourceCommit, protectedTarget: project.protectedBranches.includes(snap.targetRef) };
+        if (hashArgs(acceptedFields) !== row.args_hash) throw new ToolError('state_changed', 'The approved pull request fields changed while approval was being recorded.');
+        facts = await evaluateApproval(svc, run.companyId, cfg, project, snap, links, { approverId: run.agentId, proposerId: row.agent_id });
+        const live = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
+        if (live.length) facts.missing.push(...live);
+        if (facts.missing.length) throw new ToolError('not_ready', `Not ready to approve: ${[...new Set(facts.missing)].join('; ')}.`);
+        r = await host.db.execute(`UPDATE ${NS}.action SET status=$3, approved_by_agent_id=$4, approved_commit=$5, approved_at=$6::timestamptz, interaction_id=COALESCE($7::uuid,interaction_id), precondition_snapshot=$8::jsonb WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`,
+          [run.companyId, actionId, both ? 'awaiting_confirmation' : 'approved', run.agentId, commitNow, nowIso(), interactionId, JSON.stringify(facts)]);
+      } finally { await release(); }
+    } else {
+      r = await host.db.execute(`UPDATE ${NS}.action SET status=$3, approved_by_agent_id=$4, approved_commit=$5, approved_at=$6::timestamptz, interaction_id=COALESCE($7::uuid,interaction_id), precondition_snapshot=$8::jsonb WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`,
+        [run.companyId, actionId, both ? 'awaiting_confirmation' : 'approved', run.agentId, commitNow || null, nowIso(), interactionId, JSON.stringify(facts ?? {})]);
+    }
+    if (!r.rowCount) throw new ToolError('wrong_state', 'The action changed while you were deciding');
     if (both) {
       if (!issueId) throw new ToolError('no_issue_for_confirmation', 'No issue to ask the person on');
-      // A queued policy names the operation it performs (build queue or reviewer refresh), never a merge.
+      // Publish the second-control card only after the agent approval is durably recorded.
       const queue = row.tool === 'ado_pr_policy_queue_apply' ? policyQueueAction(row.args_redacted) : null;
       const prompt = (row.tool === 'ado_pipeline_run_create' ? `Confirm: run pipeline ${String(row.args_redacted.pipelineId ?? '')} on ${String(row.args_redacted.branch ?? '')}` : queue ? `Confirm: ${queue}` : `Confirm: ${String(row.args_redacted.repository ?? '')} !${String(row.args_redacted.prId ?? '')}`) + interruptedWarning(row.args_redacted);
       const details = row.tool === 'ado_pipeline_run_create' ? 'An approver agent already approved. Confirm to run it.' : queue ? `An approver agent already approved the facts. Confirm to ${queue}.` : 'An approver agent already approved the facts. Confirm to merge.';
-      try { interactionId = await humanCard(run.companyId, issueId, actionId, prompt, details, `Approved by ${await agentName(run.companyId, run.agentId)}.`); }
-      catch (e) { if (e instanceof ToolError && e.code === 'task_unreadable') await endUnreadable(run, row.tool, actionId, issueId); throw e; }
+      try {
+        interactionId = await humanCard(run.companyId, issueId, actionId, prompt, details, `Approved by ${await agentName(run.companyId, run.agentId)}.`);
+        await host.db.execute(`UPDATE ${NS}.action SET interaction_id=$3::uuid WHERE company_id=$1 AND id=$2 AND status='awaiting_confirmation' AND approved_by_agent_id=$4`, [run.companyId, actionId, interactionId, run.agentId]);
+      } catch (e) {
+        if (e instanceof ToolError && e.code === 'task_unreadable') {
+          await endUnreadable(run, row.tool, actionId, issueId);
+        } else {
+          await host.db.execute(`UPDATE ${NS}.action SET status='failed', result=$3::jsonb WHERE company_id=$1 AND id=$2 AND status='awaiting_confirmation'`, [run.companyId, actionId, JSON.stringify({ error: 'confirmation_failed' })]);
+        }
+        throw e;
+      }
     }
-    const r = await host.db.execute(`UPDATE ${NS}.action SET status=$3, approved_by_agent_id=$4, approved_commit=$5, approved_at=$6::timestamptz, interaction_id=COALESCE($7::uuid,interaction_id), precondition_snapshot=$8::jsonb WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`,
-      [run.companyId, actionId, both ? 'awaiting_confirmation' : 'approved', run.agentId, commitNow || null, nowIso(), interactionId, JSON.stringify(facts ?? {})]);
-    if (!r.rowCount) throw new ToolError('wrong_state', 'The action changed while you were deciding');
     const who = await agentName(run.companyId, run.agentId);
     await audit(svc, host, run, row.tool, row.args_redacted, 'approved', issueId, { by: who, commit: commitNow.slice(0, 7), verdicts: facts?.verdicts.map((v) => `${v.fn}:${v.vote}`) });
     if (issueId) await host.issues.comment(run.companyId, issueId, `Approved by ${who}${commitNow ? ` at ${commitNow.slice(0, 7)}` : ''}${facts ? `; verdicts: ${facts.verdicts.map((v) => `${v.fn} ${v.vote}`).join(', ') || 'none required'}; staging gate ${facts.stagingGate}` : ''}.${both ? ' A person still has to confirm.' : ' The plugin applies it within a minute.'}`).catch(() => {});
@@ -322,7 +359,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
   async function twoPhase(run: RunCtx, tool: string, actionId: string | undefined, plan: {
     describe: () => Promise<{ issueId: string; hash: string; args: Record<string, unknown>; prompt: string; details: string }>;
     /** Live state again after approval: the hash must equal the approved one, and any problem refuses execution. */
-    recheck: (row: ActionRow) => Promise<{ hash: string; problems?: string[] }>;
+    recheck: (row: ActionRow) => Promise<{ hash: string; problems?: string[]; release?: () => Promise<void> }>;
     /** `error`: the approved action was refused or only partly done. It is recorded as failed, never as applied. */
     execute: (row: ActionRow) => Promise<{ summary: string; data: Record<string, unknown>; error?: string }>;
     /** Merge approval facts (verdicts, gate, policies) when approvers decide; completion only. */
@@ -416,6 +453,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     const needsAgent = row.gate_mode !== 'board' && !row.approved_by_agent_id && !toPerson(row);
     if (needsAgent) return { content: 'Still waiting for an approver. They decide with ado_pr_approval_post; the plugin applies the action once approved.', data: { actionId: row.id, status: row.status } };
     const needsHuman = row.gate_mode === 'board' || row.gate_mode === 'both' || toPerson(row);
+    let humanApprover: string | null = null;
     if (needsHuman) {
       const read = await readCard(host, run.companyId, row.issue_id, row.interaction_id);
       if ('problem' in read) throw new ToolError(read.problem, CARD_PROBLEMS[read.problem]);
@@ -427,12 +465,23 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       }
       // A person approves these cards. The host would let any agent with a run resolve one, so an agent's acceptance counts for nothing.
       if (inter.resolvedByAgentId) { await setStatus(run, row.id, 'failed', { result: { error: 'action_resolved_by_agent' } }); await audit(svc, host, run, tool, row.args_redacted, 'refused:resolved_by_agent', row.issue_id); throw new ToolError('action_resolved_by_agent', 'An agent resolved the confirmation. Only a person may approve it here; propose the action again.'); }
-      // The card was read before this write: a replacement, a rejection or an expiry in between has ended the action, and it stays ended.
-      if (!(await setStatus(run, row.id, 'approved', { approvedBy: inter.resolvedByUserId }))) return overtaken(run, row.id);
-    } else if (row.status !== 'approved' && !(await setStatus(run, row.id, 'approved'))) return overtaken(run, row.id);
+    }
+    // Fresh review evidence is checked before the human/agent approval is recorded as durable.
     const re = await plan.recheck(row);
-    if (re.hash !== row.args_hash) { if (!(await setStatus(run, row.id, 'expired'))) return overtaken(run, row.id); await audit(svc, host, run, tool, row.args_redacted, 'refused:state_changed', row.issue_id); throw new ToolError('state_changed', 'The pull request or pipeline changed after approval; propose the action again'); }
-    if (re.problems?.length) { await audit(svc, host, run, tool, row.args_redacted, 'refused:not_ready', row.issue_id, { problems: re.problems }); throw new ToolError('not_ready', `Not ready any more: ${re.problems.join('; ')}.`); }
+    try {
+      if (re.hash !== row.args_hash) { if (!(await setStatus(run, row.id, 'expired'))) return overtaken(run, row.id); await audit(svc, host, run, tool, row.args_redacted, 'refused:state_changed', row.issue_id); throw new ToolError('state_changed', 'The pull request or pipeline changed after approval; propose the action again'); }
+      if (re.problems?.length) { await audit(svc, host, run, tool, row.args_redacted, 'refused:not_ready', row.issue_id, { problems: re.problems }); throw new ToolError('not_ready', `Not ready any more: ${re.problems.join('; ')}.`); }
+      if (needsHuman) {
+        const read = await readCard(host, run.companyId, row.issue_id, row.interaction_id);
+        if ('problem' in read || read.card.outcome !== 'accepted' || read.card.resolvedByAgentId) {
+          const latest = await load(run, row.id);
+          if (!latest || latest.status !== 'awaiting_confirmation') return overtaken(run, row.id);
+          throw new ToolError('action_changed', 'The confirmation is no longer an accepted human decision.');
+        }
+        humanApprover = read.card.resolvedByUserId ?? null;
+        if (!(await setStatus(run, row.id, 'approved', { approvedBy: humanApprover }))) return overtaken(run, row.id);
+      } else if (row.status !== 'approved' && !(await setStatus(run, row.id, 'approved'))) return overtaken(run, row.id);
+    } finally { await re.release?.(); }
     // Earlier versions marked an apply with this key and left the row approved. Such an apply may have run, so it is not run again.
     const old = (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0];
     if (old) {
@@ -529,6 +578,20 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (!STRATEGIES.includes(strategy)) throw new ToolError('bad_request', `mergeStrategy must be one of ${STRATEGIES.join(', ')}`);
     const opts = { mergeStrategy: strategy, deleteSourceBranch: stored ? stored.deleteSourceBranch !== false : a.deleteSourceBranch !== false, transitionWorkItems: stored ? stored.transitionWorkItems === true : a.transitionWorkItems === true };
     const current = (id: number) => svc.syncPr(run.companyId, cfg, project, repo, id, 'gate:ado_pr_complete_apply');
+    const reviewVetoProblems = async (snap: PrSnapshot): Promise<string[]> => {
+      const evidence = await svc.store.reviewEvidence(run.companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit);
+      return [
+        ...(evidence.unresolved ? [`an unresolved review write is pending on commit ${snap.lastMergeSourceCommit.slice(0, 7)}`] : []),
+        ...(latestVerdicts(evidence.verdicts).some((v) => v.vote <= -5) ? ['a durable reviewer veto exists on this commit'] : []),
+      ];
+    };
+    const boardThreadProblems = async (snap: PrSnapshot): Promise<string[]> => {
+      try {
+        const threads = await svc.read(run.companyId, cfg, (api) => api.threadsChecked(snap.projectId, snap.repoId, snap.prId));
+        const active = threads.filter((t) => t.comments.some((c) => c.commentType !== 'system') && (!t.status || !RESOLVED_THREAD_STATUSES.has(t.status.toLowerCase()))).length;
+        return active ? [`${active} review thread(s) are still active`] : [];
+      } catch { return ['review thread evidence could not be read']; }
+    };
     const approvedFields = (snap: Awaited<ReturnType<typeof current>>['snap']) => ({ prId: snap.prId, repository: snap.repoName, project: snap.projectName, strategy, deleteSourceBranch: opts.deleteSourceBranch, transitionWorkItems: opts.transitionWorkItems, target: snap.targetRef, commit: snap.lastMergeSourceCommit, protectedTarget: project.protectedBranches.includes(snap.targetRef) });
     return twoPhase(run, 'ado_pr_complete_apply', str(a.actionId), {
       facts: async () => { const { snap, links } = await current(prId); return evaluateApproval(svc, run.companyId, cfg, project, snap, links, { proposerId: run.agentId }); },
@@ -545,6 +608,8 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         if (!isOperator && !linkAuthors.some((id) => id.toLowerCase() === run.agentId.toLowerCase())) throw new ToolError('role_denied', 'Only an operator, or the agent that authored this pull request, may propose completing it');
         const problems = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
         if (problems.length) throw new ToolError('not_ready', `Not ready to complete: ${problems.join('; ')}.`);
+        const reviewProblems = [...await reviewVetoProblems(snap), ...await boardThreadProblems(snap)];
+        if (reviewProblems.length) throw new ToolError('not_ready', reviewProblems.join('; '));
         const hashed = approvedFields(snap);
         const issueId = await issueFor(run, links);
         const reason = neutralize(String(a.reason ?? '').slice(0, 500));
@@ -553,18 +618,24 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       },
       // Phase 2 rebuilds every approved attribute from the LIVE snapshot (target branch included) and re-runs the readiness checks.
       recheck: async (row) => {
-        const { snap, links } = await current(prId);
-        const problems = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
-        // Verdicts and the gate are keyed by commit: a push after approval empties them, so approved code is exactly what gets merged.
-        if (row.gate_mode !== 'board') problems.push(...(await evaluateApproval(svc, run.companyId, cfg, project, snap, links, { proposerId: row.agent_id })).missing);
-        return { hash: hashArgs(approvedFields(snap)), problems };
+        const { snap: observed } = await current(prId);
+        const release = await svc.store.claimReviewApproval(run.companyId, observed.org, observed.projectId, observed.repoId, observed.prId, observed.lastMergeSourceCommit);
+        if (!release) return { hash: row.args_hash, problems: ['an unresolved review write or merge dispatch is pending'] };
+        try {
+          const { snap, links } = await current(prId);
+          const problems = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
+          // Board mode has no positive agent-verdict requirements, but vetoes and uncertainty still block.
+          if (row.gate_mode !== 'board') problems.push(...(await evaluateApproval(svc, run.companyId, cfg, project, snap, links, { proposerId: row.agent_id })).missing);
+          else problems.push(...(await reviewVetoProblems(snap)), ...(await boardThreadProblems(snap)));
+          return { hash: hashArgs(approvedFields(snap)), problems, release };
+        } catch (e) { await release(); throw e; }
       },
       execute: async (row) => {
         const { snap } = await current(prId);
         // The merge is of the commit that was approved. Azure DevOps refuses it if the branch moved; so do we, before asking.
         const approved = str(row.args_redacted.commit);
         if (!approved || approved !== snap.lastMergeSourceCommit) throw new ToolError('state_changed', 'The pull request has a new commit since it was approved; propose it again');
-        const beforeSend = argsMatchFixedScope(cfg, snap.projectName, snap.repoName) ? async () => {
+        const checkScope = argsMatchFixedScope(cfg, snap.projectName, snap.repoName) ? async () => {
           // A pre-existing legacy action can race activation or a retarget in this repository.
           const liveCfg = await svc.cfg(run.companyId);
           if (!stagingLightGateOf(liveCfg).enabled) return;
@@ -579,7 +650,23 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
             throw new ToolError('state_changed', 'The pull request repository or target changed after approval.');
           }
         } : undefined;
-        const done = await svc.api(run.companyId, cfg, 'author').completePr(snap.projectId, snap.repoId, prId, approved, opts, beforeSend);
+        const dispatch: { release?: () => Promise<void> } = {};
+        const beforeSend = async () => {
+          if (checkScope) await checkScope();
+          const release = await svc.store.claimReviewDispatch(run.companyId, snap.org, snap.projectId, snap.repoId, snap.prId, approved);
+          if (!release) throw new ToolError('not_ready', `An unresolved review write or merge dispatch is pending on commit ${approved.slice(0, 7)}.`);
+          dispatch.release = release;
+          const fresh = await current(prId);
+          if (fresh.snap.lastMergeSourceCommit !== approved || !/^[0-9a-f]{40}$/i.test(approved)
+            || hashArgs(approvedFields(fresh.snap)) !== row.args_hash) throw new ToolError('state_changed', 'The pull request tuple, target or head changed before completion.');
+          const problems = completionProblems(fresh.snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
+          // Reviewer vetoes and unresolved markers are part of the final coordinated evidence in every mode.
+          if (row.gate_mode !== 'board') problems.push(...(await evaluateApproval(svc, run.companyId, cfg, project, fresh.snap, fresh.links, { proposerId: row.agent_id })).missing);
+          else problems.push(...(await reviewVetoProblems(fresh.snap)), ...(await boardThreadProblems(fresh.snap)));
+          if (problems.length) throw new ToolError('not_ready', `Not ready to complete: ${[...new Set(problems)].join('; ')}.`);
+        };
+        const done = await svc.api(run.companyId, cfg, 'author').completePr(snap.projectId, snap.repoId, prId, approved, opts, beforeSend)
+          .finally(async () => { await dispatch.release?.().catch(() => host.log.error('could not release merge dispatch fence', { prId })); });
         const after = await current(prId);
         return { summary: `Pull request !${prId} ${done.status === 'completed' ? 'was completed' : 'completion was queued (' + done.status + ')'}.`, data: { prStatus: done.status, ...prView(after.snap, false) } };
       },

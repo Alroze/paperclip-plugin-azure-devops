@@ -394,9 +394,17 @@ export class Service {
       return { result: 'skipped', reason };
     }
     const original = expectedVote;
+    const operationId = this.host.uuid();
+    if (!(await this.store.markUnresolvedReview(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId))) {
+      return { result: 'failed', error: 'a review or merge dispatch is in progress', uncertain: false };
+    }
     const zeroed = await this.writeOwnVote(api, project.projectId, snap, botId, 0, [original], false);
-    if (zeroed.result === 'skipped') { this.host.log.info('skipped the reviewer refresh: the pull request or the reviewer vote changed', { ...pr, reason: zeroed.reason }); return { result: 'skipped', reason: zeroed.reason }; }
+    if (zeroed.result === 'skipped') {
+      await this.store.settleUnresolvedReviewMarker(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId, 'refused');
+      this.host.log.info('skipped the reviewer refresh: the pull request or the reviewer vote changed', { ...pr, reason: zeroed.reason }); return { result: 'skipped', reason: zeroed.reason };
+    }
     if (zeroed.result === 'failed') {
+      if (!zeroed.uncertain) await this.store.settleUnresolvedReviewMarker(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId, 'refused');
       // Uncertain: the zeroing failed but the vote reads 0, which may be our write or a withdrawal. Nothing is restored over it.
       if (zeroed.uncertain) this.host.log.warn('the reviewer vote reads 0 after a failed refresh: the zeroing is not confirmed; the vote was NOT restored, check the reviewer vote by hand', { ...pr, vote: original, error: zeroed.error });
       else this.host.log.warn('could not refresh the reviewer vote on a stuck reviewer policy', { ...pr, error: zeroed.error });
@@ -408,8 +416,11 @@ export class Service {
     catch (e) { this.host.log.warn('could not record a reviewer refresh; recovery will not be counted for it', { ...pr, error: String((e as Error)?.message ?? e).slice(0, 160) }); }
     this.host.metric('ado.policy.reviewer_refresh_sent', 1, { company: companyId });
     await (this.host.clientDeps?.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(2000);
-    const restored = await this.writeOwnVote(api, project.projectId, snap, botId, original, [0], true);
-    if (restored.result === 'written') { this.host.log.info('refreshed the reviewer vote on a stuck reviewer policy', { ...pr }); return { result: 'refreshed' }; }
+    const restored = await this.writeOwnVote(api, project.projectId, snap, botId, original, [0], false);
+    if (restored.result === 'written') {
+      await this.store.settleUnresolvedReviewMarker(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId, 'known');
+      this.host.log.info('refreshed the reviewer vote on a stuck reviewer policy', { ...pr }); return { result: 'refreshed' };
+    }
     const why = restored.result === 'skipped'
       ? ({
         head_changed: 'the head changed; the vote stays 0 on the old head and needs a fresh review',
@@ -424,7 +435,14 @@ export class Service {
   /** The pull request as Azure DevOps holds it now. `current`: active, not a draft and the same head. `vote`: the identity's own entry, null when it is not on the pull request. */
   private async readOwnVote(api: AdoApi, projectId: string, snap: PrSnapshot, botId: string): Promise<OwnVote> {
     const { data: pr } = await api.getPr(projectId, snap.repoId, snap.prId);
-    const current = pr.status === 'active' && pr.isDraft !== true && (pr.lastMergeSourceCommit?.commitId ?? '') === snap.lastMergeSourceCommit;
+    const current = pr.pullRequestId === snap.prId
+      && (pr.repository?.project?.id ?? '').toLowerCase() === snap.projectId.toLowerCase()
+      && (pr.repository?.project?.name ?? '').toLowerCase() === snap.projectName.toLowerCase()
+      && (pr.repository?.id ?? '').toLowerCase() === snap.repoId.toLowerCase()
+      && (pr.repository?.name ?? '').toLowerCase() === snap.repoName.toLowerCase()
+      && /^[0-9a-f]{40}$/i.test(snap.lastMergeSourceCommit)
+      && (pr.lastMergeSourceCommit?.commitId ?? '').toLowerCase() === snap.lastMergeSourceCommit.toLowerCase()
+      && pr.status === 'active' && pr.isDraft !== true;
     const entry = (pr.reviewers ?? []).find((r) => (r.id ?? '').toLowerCase() === botId.toLowerCase());
     return { current, vote: typeof entry?.vote === 'number' ? entry.vote : null };
   }
@@ -447,18 +465,26 @@ export class Service {
       if (!state.current) return { result: 'skipped', reason: 'head_changed' };
       if (state.vote === null) return { result: 'skipped', reason: 'removed' };
       if (!from.includes(state.vote)) return { result: 'skipped', reason: 'vote_changed' };
-      try { await api.putReviewer(projectId, snap.repoId, snap.prId, botId, vote, { noRetry: true }); return { result: 'written' }; }
-      catch (e) {
+      try {
+        await api.putReviewer(projectId, snap.repoId, snap.prId, botId, vote, { noRetry: true });
+      } catch (e) {
+        if (!(e instanceof AdoError)) return { result: 'failed', error: String((e as Error)?.message ?? e).slice(0, 160), uncertain: true };
         lastError = String((e as Error)?.message ?? e).slice(0, 160);
+        if (e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429) return { result: 'failed', error: lastError, uncertain: false };
         let after: OwnVote;
         try { after = await this.readOwnVote(api, projectId, snap, botId); }
         catch { return { result: 'failed', error: lastError, uncertain: true }; }
-        if (!after.current) return { result: 'skipped', reason: 'head_changed' };
-        if (after.vote === null) return { result: 'skipped', reason: 'removed' };
+        if (!after.current) return { result: 'failed', error: `${lastError}; target changed after send`, uncertain: true };
+        if (after.vote === null) return { result: 'failed', error: `${lastError}; reviewer changed after send`, uncertain: true };
         if (after.vote === vote) return readbackProves ? { result: 'written' } : { result: 'failed', error: lastError, uncertain: true };
-        if (!from.includes(after.vote)) return { result: 'skipped', reason: 'vote_changed' };
-        if (!(e instanceof AdoError) || (e.code !== 'ado_unavailable' && e.code !== 'ado_rate_limited')) return { result: 'failed', error: lastError, uncertain: false };
+        if (!from.includes(after.vote)) return { result: 'failed', error: `${lastError}; vote changed after send`, uncertain: true };
+        return { result: 'failed', error: lastError, uncertain: true };
       }
+      let confirmed: OwnVote;
+      try { confirmed = await this.readOwnVote(api, projectId, snap, botId); }
+      catch (e) { return { result: 'failed', error: String((e as Error)?.message ?? e).slice(0, 160), uncertain: true }; }
+      if (!confirmed.current || confirmed.vote !== vote) return { result: 'failed', error: 'reviewer write confirmation did not match the canonical pull request head', uncertain: true };
+      return { result: 'written' };
     }
     return { result: 'failed', error: lastError, uncertain: false };
   }
@@ -496,6 +522,18 @@ export class Service {
     await this.countRecoveredReviewerPolicies(companyId, snap, prev);
     await untracked(() => this.healStuckReviewerPolicies(companyId, cfg, project, snap));
     await this.store.upsertPr(companyId, snap, { nowIso, changed: snapshotChanged(prev, snap), nextReconcileAt: this.nextReconcile(cfg, snap, prId) });
+    if (cfg.review.publishStatus && snap.status === 'active' && !snap.isDraft) {
+      for (const reset of await this.store.pendingReviewStatusResets(companyId, snap.org, snap.projectId, snap.repoId, snap.prId)) {
+        if (reset.iteration !== snap.iterationCount || reset.commit.toLowerCase() !== snap.lastMergeSourceCommit.toLowerCase()) continue;
+        const release = await this.store.claimReviewDispatch(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit);
+        if (!release) continue;
+        try {
+          await this.api(companyId, cfg, 'reviewer').postStatus(snap.projectId, snap.repoId, snap.prId, { state: 'pending', description: 'Awaiting Paperclip review', genre: cfg.review.statusGenre, name: cfg.review.statusName, iterationId: reset.iteration });
+          await this.store.finishReviewStatusReset(companyId, reset.key);
+        } catch { /* keep the reset queued for a later safe reconciliation */ }
+        finally { await release(); }
+      }
+    }
     await this.discoverLinks(companyId, cfg, snap);
     const links = await this.store.linksForObject(companyId, 'pull_request', snap.org, snap.projectId, snap.repoId, String(prId));
     const events = deltaEvents(prev, snap);
@@ -535,9 +573,26 @@ export class Service {
       if (ev.type === 'iteration') {
         // A pull request seen for the first time keeps a review status that already exists; a new push resets it.
         // Only pull requests tied to a Paperclip issue get a review status: unrelated pull requests in the same repositories are left alone.
-        if (cfg.review.publishStatus && links.length > 0 && !snap.isDraft && !(ev.first && snap.reviewStatus !== 'none') && await this.store.once(companyId, `pr:${pk}:status-pending:${ev.iteration}:${snap.lastMergeSourceCommit}`, nowIso)) {
-          try { await untracked(() => this.api(companyId, cfg, 'reviewer').postStatus(snap.projectId, snap.repoId, snap.prId, { state: 'pending', description: 'Awaiting Paperclip review', genre: cfg.review.statusGenre, name: cfg.review.statusName, iterationId: ev.iteration })); }
-          catch (e) { await this.store.forget(companyId, `pr:${pk}:status-pending:${ev.iteration}:${snap.lastMergeSourceCommit}`); this.host.log.warn('could not publish pending review status', { code: (e as AdoError).code }); }
+        if (cfg.review.publishStatus && links.length > 0 && !snap.isDraft && !(ev.first && snap.reviewStatus !== 'none')) {
+          const operationId = `iteration-status:${ev.iteration}:${this.host.uuid()}`;
+          if (await this.store.markUnresolvedReview(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId)) {
+            const statusKey = `pr:${pk}:status-pending:${ev.iteration}:${snap.lastMergeSourceCommit}`;
+            if (await this.store.once(companyId, statusKey, nowIso)) {
+              try {
+                await untracked(() => this.api(companyId, cfg, 'reviewer').postStatus(snap.projectId, snap.repoId, snap.prId, { state: 'pending', description: 'Awaiting Paperclip review', genre: cfg.review.statusGenre, name: cfg.review.statusName, iterationId: ev.iteration }));
+                await this.store.settleUnresolvedReviewMarker(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId, 'known');
+              } catch (e) {
+                if (e instanceof AdoError && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429) {
+                  await this.store.forget(companyId, statusKey);
+                  await this.store.settleUnresolvedReviewMarker(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId, 'refused');
+                }
+                this.host.log.warn('could not publish pending review status', { code: (e as AdoError).code });
+              }
+            } else await this.store.settleUnresolvedReviewMarker(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId, 'known');
+          } else {
+            await this.store.queueReviewStatusReset(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, ev.iteration, snap.lastMergeSourceCommit);
+            this.host.log.warn('pending review status skipped while review state is coordinated; reset will retry', { pr: snap.prId });
+          }
         }
         if (ev.iteration > 1) await this.tell(companyId, links, `pr:${pk}:iter:${ev.iteration}`, `Azure DevOps pull request ${label} has a new iteration (${ev.iteration}) and is ready for review: ${snap.url}`, null, nowIso);
         continue;

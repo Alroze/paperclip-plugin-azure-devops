@@ -5,6 +5,7 @@ import type { PrSnapshot } from '../ado/model.ts';
 import { stagingLightGateOf, type ApprovalConfig, type Config, type ProjectConfig } from '../config.ts';
 import type { LinkRow } from '../store.ts';
 import type { Service } from '../service.ts';
+import { RESOLVED_THREAD_STATUSES } from '../autocomplete/model.ts';
 import { independentVerdicts, inStagingLightScope, observeChangedFiles, stagingPolicyDetails } from '../gate/staging-observation.ts';
 import { requiredFunctions } from '../gate/staging-policy.ts';
 
@@ -37,7 +38,14 @@ export function functionSatisfied(fn: string, verdicts: VerdictFact[], ap: Appro
 export async function evaluateApproval(svc: Service, companyId: string, cfg: Config, project: ProjectConfig, snap: PrSnapshot, links: LinkRow[], who?: { approverId?: string; proposerId?: string }): Promise<ApprovalFacts> {
   const ap = cfg.approval; const missing: string[] = [];
   const commit = snap.lastMergeSourceCommit;
-  const verdicts = latestVerdicts(await svc.store.verdictsFor(companyId, snap.projectId, snap.repoId, snap.prId, commit));
+  // Read provisional/durable verdicts and the uncertainty marker in one database statement. Two
+  // independent reads could observe a verdict whose failed provider write was rolled back afterward.
+  const review = await svc.store.reviewEvidence(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, commit);
+  const verdicts = latestVerdicts(review.verdicts);
+  if (review.unresolved) {
+    missing.push(`an unresolved review write is pending on commit ${commit.slice(0, 7)}`);
+  }
+  if (verdicts.some((v) => v.vote <= -5)) missing.push('a durable reviewer veto exists on this commit');
   const scoped = await inStagingLightScope(svc, companyId, cfg, project, snap);
   const evidence = scoped ? await observeChangedFiles(svc, companyId, cfg, snap) : undefined;
   const policy = requiredFunctions(scoped, evidence, stagingLightGateOf(cfg), ap.requiredVerdictFunctions);
@@ -51,8 +59,8 @@ export async function evaluateApproval(svc: Service, companyId: string, cfg: Con
   let activeThreads: number | null = null;
   if (scoped || ap.requireNoActiveThreads) {
     try {
-      const th = await svc.read(companyId, cfg, (api) => api.threads(snap.projectId, snap.repoId, snap.prId));
-      activeThreads = th.filter((t) => (t.status === 'active' || t.status === 'pending') && (t.comments ?? []).some((c) => (c as { commentType?: string }).commentType !== 'system')).length;
+      const th = await svc.read(companyId, cfg, (api) => api.threadsChecked(snap.projectId, snap.repoId, snap.prId));
+      activeThreads = th.filter((t) => t.comments.some((c) => c.commentType !== 'system') && (!t.status || !RESOLVED_THREAD_STATUSES.has(t.status.toLowerCase()))).length;
       if (activeThreads > 0) missing.push(`${activeThreads} review thread(s) are still active`);
     } catch { missing.push('review threads could not be read'); }
   }

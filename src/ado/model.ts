@@ -49,7 +49,7 @@ export function currentStatusState(rows: StatusRow[], genre: string, name: strin
     if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb > ta ? b : a;
     return (b.id ?? 0) >= (a.id ?? 0) ? b : a;
   }, undefined);
-  const cur = newest(mine.filter((s) => s.iterationId === iteration)) ?? newest(mine.filter((s) => s.iterationId === undefined)) ?? newest(mine);
+  const cur = newest(mine.filter((s) => s.iterationId === iteration)) ?? newest(mine.filter((s) => s.iterationId === undefined));
   return cur?.state === 'succeeded' ? 'succeeded' : cur?.state === 'failed' || cur?.state === 'error' ? 'failed' : cur ? 'pending' : 'none';
 }
 
