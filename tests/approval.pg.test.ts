@@ -1832,3 +1832,35 @@ ok('outside the staging light scope: the proposer\'s verdict counts again', asyn
   assert.equal(data(facts).ready, true, JSON.stringify(facts));
   assert.doesNotMatch(String(facts.content), /no qa verdict/);
 });
+
+ok('Board requeue: exactly one PATCH on reviewer 401 during PATCH, no identity fallback', async () => {
+  const { prId } = await readyPr(nextKey(), 'alice/board-requeue-401');
+  const cfg = await svc.cfg(COMPANY);
+  const project = cfg.projects[0]!;
+  const statusBoard = { id: 'cbdc66da-9728-4af8-aada-9a5a32e4a226', displayName: 'Status' };
+  const writes = () => fake.calls.filter((c) => c.method === 'PATCH' && /policy\/evaluations\//.test(c.path)).length;
+  const before = writes();
+  fake.evaluations.set(prId, [{ evaluationId: 'E0', status: 'queued', configuration: { isBlocking: true, isEnabled: true, type: statusBoard } }] as never);
+  fake.fail(new RegExp(`^PATCH .*policy/evaluations/E0$`), 401, 1);
+  try {
+    const out = await requeueBoardPolicyEvaluation(svc, COMPANY, cfg, project.name, project.projectId, prId, 'E0');
+    assert.match(String(out[0]?.after), /error:/, 'the PATCH auth error surfaces');
+    assert.equal(writes(), before + 1, 'exactly one PATCH request, no second identity attempt');
+  } finally { fake.failures.length = 0; }
+});
+
+ok('Board requeue: exactly one PATCH on rate-limit 429 during PATCH, no retry', async () => {
+  const { prId } = await readyPr(nextKey(), 'alice/board-requeue-429');
+  const cfg = await svc.cfg(COMPANY);
+  const project = cfg.projects[0]!;
+  const statusBoard = { id: 'cbdc66da-9728-4af8-aada-9a5a32e4a226', displayName: 'Status' };
+  const writes = () => fake.calls.filter((c) => c.method === 'PATCH' && /policy\/evaluations\//.test(c.path)).length;
+  const before = writes();
+  fake.evaluations.set(prId, [{ evaluationId: 'E0', status: 'queued', configuration: { isBlocking: true, isEnabled: true, type: statusBoard } }] as never);
+  fake.fail(new RegExp(`^PATCH .*policy/evaluations/E0$`), 429, 1);
+  try {
+    const out = await requeueBoardPolicyEvaluation(svc, COMPANY, cfg, project.name, project.projectId, prId, 'E0');
+    assert.match(String(out[0]?.after), /error:/, 'the PATCH rate-limit error surfaces');
+    assert.equal(writes(), before + 1, 'exactly one PATCH request, no retry');
+  } finally { fake.failures.length = 0; }
+});

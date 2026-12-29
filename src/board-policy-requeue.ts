@@ -37,7 +37,7 @@ export async function requeueBoardPolicyEvaluation(
   const expectedName = typeId === POLICY_TYPES.reviewers ? 'minimum number of reviewers'
     : typeId === POLICY_TYPES.status ? 'status' : '';
   if (!expectedName || typeName !== expectedName) return [];
-  const result = await svc.read(companyId, cfg, (api) => api.requeuePolicyEvaluation(projectName, selected.evaluationId!))
+  const result = await svc.readPrimary(companyId, cfg, (api) => api.requeuePolicyEvaluation(projectName, selected.evaluationId!))
     .catch((err) => ({ status: `error: ${String((err as Error)?.message ?? err).slice(0, 160)}` }));
   return [{ evaluationId: selected.evaluationId!, before: selected.status ?? null, after: result?.status ?? null }];
 }
