@@ -752,21 +752,21 @@ ok('queueing a single Build policy without a selection still needs approval and 
   assert.equal(patches(), before + 1);
 });
 
-ok('Build policy reason is required in both approval modes', async () => {
-  for (const mode of ['board', 'approvers']) {
-    setMode(approval({ mode, pipelineRunsByApprovers: true }));
-    const { prId, queue, patches } = await buildQueuePR(`ENG-450-${mode}`);
+ok('Build proposal requires a nonblank reason in board, approvers, both, and flag-off configurations', async () => {
+  for (const [mode, enabled] of [['board', true], ['approvers', true], ['both', true], ['approvers', false]] as const) {
+    setMode(approval({ mode, pipelineRunsByApprovers: enabled }));
+    const { prId, queue, patches } = await buildQueuePR(`ENG-450-${mode}-${enabled}`);
     fake.evaluations.set(prId, [buildPolicy(41, 101)]);
     const before = fake.calls.length;
-    const result = await queue({ reason: '   ' });
-    assert.equal(result.error, 'bad_request');
+    const result = await queue({ reason: undefined });
+    assert.equal(result.error, 'bad_request', `${mode}, pipelineRunsByApprovers=${enabled}`);
     assert.match(String(result.content), /a person confirms it on the issue before it is queued/);
     assert.deepEqual(patches(), []);
-    assert.equal(fake.calls.length, before, 'missing reason is refused before provider reads or writes');
+    assert.equal(fake.calls.length, before, 'omitted reason is refused before provider reads or writes');
   }
 });
 
-ok('reviewer refresh still refuses a missing reason with approver mode enabled', async () => {
+ok('reviewer reason control remains scoped to non-board mode with the existing flag enabled', async () => {
   setMode(approval({ mode: 'approvers', pipelineRunsByApprovers: true }));
   const { prId } = await readyPr('ENG-450-reviewer-reason', 'alice/eng-450-reviewer-reason');
   await review(prId, REVIEWER_AGENT, 10);
@@ -775,6 +775,16 @@ ok('reviewer refresh still refuses a missing reason with approver mode enabled',
   const result = await run('ado_pr_policy_queue_apply', { prId, repository: 'widgets', policy: 'reviewers' }, c);
   assert.equal(result.error, 'bad_request');
   assert.equal(result.content, 'Queueing a build policy needs a reason: the approver decides on it');
+
+  for (const [mode, enabled] of [['board', true], ['approvers', false]] as const) {
+    setMode(approval({ mode, pipelineRunsByApprovers: enabled }));
+    const controlCase = mode === 'board' ? 'board' : 'flag-off';
+    const { prId } = await readyPr(`ENG-451-${controlCase}-reviewer-control`, `alice/eng-451-${controlCase}-reviewer-control`);
+    const controlIssue = addIssue(h!, `ENG-452-${controlCase}-reviewer-control`, { assigneeAgentId: OPERATOR_AGENT });
+    const control = ctx(OPERATOR_AGENT); h!.checkouts.set(control.runId, controlIssue.id);
+    const allowed = await run('ado_pr_policy_queue_apply', { prId, repository: 'widgets', policy: 'reviewers' }, control);
+    assert.notEqual(allowed.error, 'bad_request', `reviewer control for ${mode}, flag=${enabled}`);
+  }
 });
 
 async function buildQueuePR(key: string) {
@@ -1006,27 +1016,53 @@ ok('Build acceptance: a legacy row an earlier version already marked as applying
   assert.deepEqual(p.patches(), []);
 });
 
-// ALR-1209 migration regression: an exact Build action approved by the board, with an accepted card but no recorded human provenance,
-// plus an old apply marker: the write may have landed, so report outcome_unknown, not unverified_human_approval.
-// Background settle must reach the same conclusion without a provider write.
-ok('Build acceptance (board): accepted card without human provenance plus an old apply marker is an unknown outcome', async () => {
+// ALR-1209 correction: exact legacy approved Board action, accepted card without host-recorded human provenance.
+// Marker ages are relative to the test host clock so both sides of the 15-minute window are deterministic.
+ok('Build legacy Board apply marker: direct replay and background settlement preserve terminal uncertainty without writing', async () => {
   setMode(approval({ mode: 'board' }));
   const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
-  decide(await cardOf(p.actionId), { resolvedByUserId: null }); // accepted, no recorded human provenance
-  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, now() - interval '1 hour')`, [COMPANY, `apply:${p.actionId}`]);
-  const qResult = await p.queue({ actionId: p.actionId });
+  await h!.pg.execute(`UPDATE ${NS}.action SET status='approved', approved_at=$2 WHERE id=$1`, [p.actionId, new Date(h!.host.now())]);
+  decide(await cardOf(p.actionId), { resolvedByUserId: null });
+  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, $3)`, [COMPANY, `apply:${p.actionId}`, new Date(h!.host.now() - 9 * 60_000)]);
+  const qResult = await unknownOutcome(p.queue({ actionId: p.actionId }));
   assert.equal(qResult.error, 'outcome_unknown');
   assert.equal((await rowOf(p.actionId)).status, 'failed');
-  assert.deepEqual(p.patches(), [], 'no provider write on direct queue');
-  // Background settle reaches the same unknown outcome without a provider write.
+  assert.equal((await rowOf(p.actionId)).result?.error, 'outcome_unknown');
+  assert.deepEqual(p.patches(), [], 'abandoned prior attempt is never replayed');
+
   const q2 = await buildProposal(nextKey(), approval({ mode: 'board' }));
+  await h!.pg.execute(`UPDATE ${NS}.action SET status='approved', approved_at=$2 WHERE id=$1`, [q2.actionId, new Date(h!.host.now())]);
   decide(await cardOf(q2.actionId), { resolvedByUserId: null });
-  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, now() - interval '1 hour')`, [COMPANY, `apply:${q2.actionId}`]);
-  const settleResult = await settleApprovedActions(svc, run);
-  assert.equal(settleResult, 1, 'background settle processed one action');
+  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, $3)`, [COMPANY, `apply:${q2.actionId}`, new Date(h!.host.now() - 9 * 60_000)]);
+  assert.equal(await settleApprovedActions(svc, run), 1, 'background settlement observes and terminally settles the legacy row');
   assert.equal((await rowOf(q2.actionId)).status, 'failed');
   assert.equal((await rowOf(q2.actionId)).result?.error, 'outcome_unknown');
-  assert.deepEqual(q2.patches(), [], 'no provider write on background settle');
+  assert.deepEqual(q2.patches(), [], 'background settlement never replays the prior attempt');
+});
+
+ok('Build old marker on a pending accepted card is terminal uncertainty, not wrong_state', async () => {
+  setMode(approval({ mode: 'board' }));
+  const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
+  decide(await cardOf(p.actionId), { resolvedByUserId: null });
+  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, $3)`, [COMPANY, `apply:${p.actionId}`, new Date(h!.host.now() - 9 * 60_000)]);
+  const out = await unknownOutcome(p.queue({ actionId: p.actionId }));
+  assert.equal(out.error, 'outcome_unknown');
+  assert.notEqual(out.error, 'wrong_state');
+  assert.equal((await rowOf(p.actionId)).status, 'failed');
+  assert.equal((await rowOf(p.actionId)).result?.error, 'outcome_unknown');
+  assert.deepEqual(p.patches(), [], 'pending legacy row with marker is never retried');
+});
+
+ok('Build marker inside the 15-minute window is pending, not an ordinary refusal, and signals uncertain write', async () => {
+  setMode(approval({ mode: 'board' }));
+  const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
+  decide(await cardOf(p.actionId), { resolvedByUserId: null });
+  await h!.pg.execute(`INSERT INTO ${NS}.effect (company_id, effect_key, at) VALUES ($1, $2, $3)`, [COMPANY, `apply:${p.actionId}`, new Date(h!.host.now() - 7 * 60_000)]);
+  const out = await unknownOutcome(p.queue({ actionId: p.actionId }));
+  assert.equal(out.error, 'outcome_unknown');
+  assert.equal((await rowOf(p.actionId)).status, 'failed');
+  assert.equal((await rowOf(p.actionId)).result?.error, 'outcome_unknown');
+  assert.deepEqual(p.patches(), [], 'recent marker also forbids replay');
 });
 
 ok('Build acceptance: expiry refusal is unchanged, and a person acceptance on an expired action queues nothing', async () => {

@@ -115,10 +115,11 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (r.rowCount) unsent.delete(claim);
   }
   /** Ends an apply nobody owns any more. It may have reached Azure DevOps, so it is never run again and the issue says to look first. */
-  async function endUnknown(run: RunCtx, row: Pick<ActionRow, 'id' | 'issue_id' | 'tool'>, from: { from: ['approved'] } | { from: ['applying']; claim: string }): Promise<void> {
-    if (!(await setStatus(run, row.id, 'failed', { ...from, result: { error: 'outcome_unknown' } }))) return;
+  async function endUnknown(run: RunCtx, row: Pick<ActionRow, 'id' | 'issue_id' | 'tool'>, from: { from: string[]; claim?: string }): Promise<boolean> {
+    if (!(await setStatus(run, row.id, 'failed', { ...from, result: { error: 'outcome_unknown' } }))) return false;
     await audit(svc, host, run, row.tool, { actionId: row.id }, 'failed:outcome_unknown', row.issue_id);
     if (row.issue_id) await host.issues.comment(run.companyId, row.issue_id, `Action \`${row.id}\`: ${UNKNOWN_OUTCOME}`).catch(() => host.log.warn('the notice for an interrupted apply could not be posted', { action: row.id }));
+    return true;
   }
   /** Settles a claim without an owner. Standing runs and environment approvals carry no claim here: their own engines own their `applying` rows. */
   async function recoverClaim(run: RunCtx, row: Pick<ActionRow, 'id' | 'issue_id' | 'tool' | 'status' | 'result'>): Promise<boolean> {
@@ -461,8 +462,11 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       if (build && !inter.resolvedByUserId?.trim()) {
         const old = (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0];
         if (old) {
-          if (host.now() - new Date(old.at).getTime() < ABANDONED_MS) { await setStatus(run, row.id, 'failed', { result: { error: 'outcome_unknown' } }); await audit(svc, host, run, tool, row.args_redacted, 'refused:outcome_unknown', row.issue_id); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME); }
-          await endUnknown(run, row, { from: ['approved'] }); return overtaken(run, row.id);
+          if (host.now() - new Date(old.at).getTime() < ABANDONED_MS) {
+            if (!(await endUnknown(run, row, { from: ['approved', 'awaiting_confirmation', 'escalated'] }))) return overtaken(run, row.id);
+            markUnsure(); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME);
+          }
+          await endUnknown(run, row, { from: ['approved', 'awaiting_confirmation', 'escalated'] }); return overtaken(run, row.id);
         }
         if (!(await setStatus(run, row.id, 'failed', { result: { error: 'unverified_human_approval' } }))) return overtaken(run, row.id);
         await audit(svc, host, run, tool, row.args_redacted, 'refused:unverified_human_approval', row.issue_id);

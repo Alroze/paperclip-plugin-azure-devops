@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FakeAdo } from './fake-ado.ts';
 import { baseConfig, COMPANY, makeHarness, type Harness } from './test-host.ts';
+import { NS } from '../src/namespace.ts';
 import { Service } from '../src/service.ts';
 import { parseConfig } from '../src/config.ts';
 
@@ -394,13 +395,21 @@ ok('an interrupted save does not leave a first-seen record: a policy missing fro
   await interruptedSaveThen(682, []);
 });
 
-ok('a Build policy with no build is detected but not requeued automatically, 8 minutes after the first look that saw it, however often it is read', async () => {
+ok('a stuck Build is positively detected at eight minutes once per hour and never automatically requeued', async () => {
   hourAligned();
-  add(653, bot(10), [{ status: 'queued', configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' } } }]);
-  const seen: number[] = [];
-  for (let i = 0; i < 6; i++) { if (i > 0) h!.now.t += 2 * MIN; await look(653); seen.push(policyWrites(653)); }
-  assert.deepEqual(seen, [0, 0, 0, 0, 0, 0], 'no automatic requeue: detection only, a person must approve the exact target');
-  assert.deepEqual(votesWritten(653), [], 'a Build policy never changes a vote');
+  add(653, bot(10), [{ evaluationId: 'ev-653-build', status: 'queued', configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' } } }]);
+  await look(653);
+  h!.now.t += 7 * MIN; await look(653);
+  assert.equal(logged('detected a stuck Build policy', 653), 0, 'detection is not early');
+  h!.now.t += MIN; await look(653);
+  assert.equal(logged('detected a stuck Build policy'), 1, `eight-minute transition positively logs detection: ${JSON.stringify(h!.logs)}`);
+  const keys = await h!.pg.query<{ effect_key: string }>(`SELECT effect_key FROM ${NS}.effect WHERE effect_key LIKE 'policyheal:ev-653-build:%'`);
+  assert.equal(keys.length, 1, 'detection once-key is written');
+  await look(653);
+  assert.equal(logged('detected a stuck Build policy'), 1, 'same policy/head/hour is deduplicated after observed detection');
+  assert.equal((await h!.pg.query(`SELECT effect_key FROM ${NS}.effect WHERE effect_key LIKE 'policyheal:ev-653-build:%'`)).length, 1);
+  assert.equal(policyWrites(653), 0, 'detection-only path never sends a Build queue/retry');
+  assert.deepEqual(votesWritten(653), [], 'Build detection never changes a vote');
   assert.equal(count('ado.policy.requeued'), 0, 'no automatic build requeue metric');
 });
 
