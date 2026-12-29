@@ -182,6 +182,8 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
       ? `The approved Azure DevOps action ran, but its result was not saved. Check Azure DevOps before trying again. ${String(out.content ?? '').slice(0, 300)}`
       : out.error === 'standing_interrupted'
       ? String(out.content ?? '').slice(0, 300)
+      : out.error === 'outcome_unknown'
+      ? `The approved Azure DevOps action has an unknown outcome: the prior write cannot be confirmed or excluded. Check Azure DevOps before trying again. ${String(out.content ?? '').slice(0, 300)}`
       : transient
       ? `The approved Azure DevOps action failed: ${out.error}. The change may have been made: check Azure DevOps before trying again. ${String(out.content ?? '').slice(0, 300)}`
       : out.error

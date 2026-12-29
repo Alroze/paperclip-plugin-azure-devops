@@ -191,7 +191,12 @@ export class AdoClient {
       let text: string | null = null;
       let data: unknown = undefined;
       if (opts.bytes) data = Buffer.from(await res.arrayBuffer());
-      else { text = await res.text(); if (opts.raw) data = text; else if (text) { try { data = JSON.parse(text); } catch { data = undefined; } } }
+      else {
+        try { text = await res.text(); }
+        catch { text = null; }
+        if (opts.raw) data = text;
+        else if (text) { try { data = JSON.parse(text); } catch { data = undefined; } }
+      }
       if (this.role === 'admin' && res.status >= 400) {
         const code = res.status === 403 || res.status === 404 ? 'not_found_or_forbidden' : res.status === 409 ? 'ado_conflict' : 'ado_bad_request';
         throw new AdoError(code, res.status, `admin: Azure DevOps returned HTTP ${res.status}`);

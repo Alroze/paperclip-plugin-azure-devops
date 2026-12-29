@@ -83,6 +83,8 @@ export class FakeAdo {
   /** Test hook: answer a request before the built-in routes (used by the release bundle adapter test). */
   extra: ((method: string, path: string, query: URLSearchParams, body: unknown, who: string) =>
     { status: number; body?: unknown; headers?: Record<string, string> } | undefined | Promise<{ status: number; body?: unknown; headers?: Record<string, string> } | undefined>) | null = null;
+  /** Test hook: the next N policy/evaluations PATCH responses drop the connection before the body, simulating a failed body read after 2xx headers. */
+  bodyReadFailures = 0;
   validPats = new Set<string>(['author-pat', 'reviewer-pat']);
   clients = new Map<string, string>(); // clientId:secret -> identity id
   tokens = new Map<string, string>(); // access token -> identity id
@@ -157,6 +159,7 @@ export class FakeAdo {
 
     const p = path.replace(new RegExp(`^/${this.org}`), '');
     if (this.extra) { const r = await this.extra(req.method ?? 'GET', p, url.searchParams, body, who); if (r !== undefined) return send(r.status, r.body, r.headers); }
+    if (this.bodyReadFailures > 0 && req.method === 'PATCH' && /policy\/evaluations\//.test(p)) { this.bodyReadFailures--; res.writeHead(200, { 'content-type': 'application/json' }); res.write('{"incomplete'); setImmediate(() => { try { res.socket?.destroy(); } catch {} }); return; }
     if (p === '/_apis/connectionData') return send(200, { authenticatedUser: { id: who, providerDisplayName: who === 'author-bot' ? 'Paperclip Author' : 'Paperclip Reviewer' } });
     if (p === '/_apis/projects') return send(200, { count: 1, value: [{ id: this.project.id, name: this.project.name, state: 'wellFormed' }] });
     let g: RegExpExecArray | null;

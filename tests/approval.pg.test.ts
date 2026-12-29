@@ -1158,6 +1158,18 @@ ok('Build acceptance: an unreadable 2xx PATCH reply is unknown and is never retr
   } finally { fake.extra = null; }
 });
 
+ok('Build acceptance: a 2xx PATCH whose body read drops the connection is unknown, one attempt, no fallback', async () => {
+  const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
+  decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user' });
+  fake.bodyReadFailures = 1;
+  try {
+    const result = await unknownOutcome(p.queue({ actionId: p.actionId }));
+    assert.equal(result.error, 'outcome_unknown', JSON.stringify(result));
+    assert.equal(data(result).outcome, 'unknown');
+    assert.deepEqual(p.patches(), ['build-41'], 'one attempt, no fallback on body read failure');
+  } finally { fake.bodyReadFailures = 0; }
+});
+
 ok('Build acceptance: a previously pending Build action that an agent already approved (exact target) is refused on auto-settle with zero provider writes', async () => {
   const p = await buildProposal(nextKey(), approval({ pipelineRunsByApprovers: true }));
   // The row as the earlier version left it: approver mode, approved by an agent, and the card then answered by a person.
