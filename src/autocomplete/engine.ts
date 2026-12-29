@@ -337,7 +337,7 @@ async function decideAt(svc: Service, host: Host, companyId: string, row: Reques
     return null;
   });
   if (!authority) return refuse('author_unverified', false, 'the PR author could not be verified (scoped authority lookup unavailable)');
-  const verdicts = policy.state === 'legacy' ? o.verdicts : latestVerdicts(authority.verdicts);
+  const verdicts = latestVerdicts(authority.verdicts);
   const final: Observed = { ...o, ...authority, authors: o.authors === null ? null : authority.authors, verdicts, issue: issueRef ? { status: issueRef.status, assigneeAgentId: issueRef.assigneeAgentId } : null };
   const facts = readyOf(after, cur, final, nowMs, { ...cap, check: false }, policy);
   const r = readiness(facts);

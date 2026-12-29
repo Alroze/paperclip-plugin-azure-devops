@@ -467,9 +467,6 @@ export class Service {
       if (!from.includes(state.vote)) return { result: 'skipped', reason: 'vote_changed' };
       try {
         await api.putReviewer(projectId, snap.repoId, snap.prId, botId, vote, { noRetry: true });
-        const confirmed = await this.readOwnVote(api, projectId, snap, botId);
-        if (!confirmed.current || confirmed.vote !== vote) return { result: 'failed', error: 'reviewer write confirmation did not match the canonical pull request head', uncertain: true };
-        return { result: 'written' };
       } catch (e) {
         if (!(e instanceof AdoError)) return { result: 'failed', error: String((e as Error)?.message ?? e).slice(0, 160), uncertain: true };
         lastError = String((e as Error)?.message ?? e).slice(0, 160);
@@ -483,6 +480,11 @@ export class Service {
         if (!from.includes(after.vote)) return { result: 'failed', error: `${lastError}; vote changed after send`, uncertain: true };
         return { result: 'failed', error: lastError, uncertain: true };
       }
+      let confirmed: OwnVote;
+      try { confirmed = await this.readOwnVote(api, projectId, snap, botId); }
+      catch (e) { return { result: 'failed', error: String((e as Error)?.message ?? e).slice(0, 160), uncertain: true }; }
+      if (!confirmed.current || confirmed.vote !== vote) return { result: 'failed', error: 'reviewer write confirmation did not match the canonical pull request head', uncertain: true };
+      return { result: 'written' };
     }
     return { result: 'failed', error: lastError, uncertain: false };
   }

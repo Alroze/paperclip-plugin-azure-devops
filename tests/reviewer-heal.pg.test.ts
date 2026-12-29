@@ -127,6 +127,20 @@ ok('a failed restore with ambiguous readback is not retried and leaves the revie
   assert.equal(count('ado.policy.reviewer_recovered'), 0);
 });
 
+ok('a definitive 4xx on the canonical confirmation GET after an acknowledged PUT remains uncertain', async () => {
+  add(608, bot(10), [stuck()]);
+  await look(608);
+  let putAcknowledged = false;
+  fake.extra = async (method, path) => {
+    if (method === 'PUT' && path.includes('/pullrequests/608/reviewers/')) putAcknowledged = true;
+    if (putAcknowledged && method === 'GET' && path.endsWith('/pullrequests/608')) return { status: 400 };
+  };
+  try { h!.now.t += 9 * MIN; await look(608); } finally { fake.extra = null; }
+  assert.deepEqual(votesWritten(608), [0], 'the acknowledged zeroing is not retried or treated as refused after its confirmation read fails');
+  assert.equal(await svc.store.hasUnresolvedReviewMarker(COMPANY, fake.org, fake.project.id, 'r1', 608, fake.prs.get(608)!.lastMergeSourceCommit!.commitId!), true);
+  assert.equal(count('ado.policy.reviewer_refresh_sent'), 0);
+});
+
 ok('the zeroing itself fails: nothing is restored, the vote stays as it was and no refresh is counted as sent', async () => {
   add(607, bot(10), [stuck()]);
   await look(607);

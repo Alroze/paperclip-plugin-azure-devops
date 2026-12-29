@@ -309,9 +309,10 @@ export class Store {
       if (await this.hasUnresolvedReviewMarker(companyId, org, projectId, repoId, prId, commit)) return false;
       const key = `${fence}${commit.toLowerCase()}:${operationId}`;
       return (await this.db.execute(`INSERT INTO ${NS}.effect (company_id,effect_key,at,owner,outcome)
-        SELECT $1,$2,$3,'reviewer-write','pending' WHERE EXISTS
-          (SELECT 1 FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$4 AND owner='review-local' AND outcome=$5)
-        ON CONFLICT DO NOTHING`, [companyId, key, new Date().toISOString(), fence, claimed.token])).rowCount > 0;
+        SELECT $1,$2,$3,'reviewer-write','pending' WHERE EXISTS (
+          SELECT 1 FROM ${NS}.effect AS admission WHERE admission.company_id=$1 AND admission.effect_key=$4
+            AND admission.owner='review-local' AND admission.outcome=$5 FOR UPDATE
+        ) ON CONFLICT DO NOTHING`, [companyId, key, new Date().toISOString(), fence, claimed.token])).rowCount > 0;
     } finally { await claimed.release(); }
   }
 
@@ -333,6 +334,13 @@ export class Store {
   }
 
   async claimReviewDispatch(companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string): Promise<(() => Promise<void>) | null> {
+    return this.claimReviewEvidenceFence(companyId, org, projectId, repoId, prId, commit);
+  }
+  /** Approval serialization uses the same PR-wide fence, but remains distinct from the final provider dispatch hook. */
+  async claimReviewApproval(companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string): Promise<(() => Promise<void>) | null> {
+    return this.claimReviewEvidenceFence(companyId, org, projectId, repoId, prId, commit);
+  }
+  private async claimReviewEvidenceFence(companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string): Promise<(() => Promise<void>) | null> {
     const release = await this.claimReviewFence(companyId, reviewMarkerPrefix(companyId, org, projectId, repoId, prId));
     if (!release) return null;
     let allowed = false;

@@ -5,6 +5,7 @@ import type { PrSnapshot } from '../ado/model.ts';
 import { stagingLightGateOf, type ApprovalConfig, type Config, type ProjectConfig } from '../config.ts';
 import type { LinkRow } from '../store.ts';
 import type { Service } from '../service.ts';
+import { RESOLVED_THREAD_STATUSES } from '../autocomplete/model.ts';
 import { independentVerdicts, inStagingLightScope, observeChangedFiles, stagingPolicyDetails } from '../gate/staging-observation.ts';
 import { requiredFunctions } from '../gate/staging-policy.ts';
 
@@ -59,7 +60,7 @@ export async function evaluateApproval(svc: Service, companyId: string, cfg: Con
   if (scoped || ap.requireNoActiveThreads) {
     try {
       const th = await svc.read(companyId, cfg, (api) => api.threadsChecked(snap.projectId, snap.repoId, snap.prId));
-      activeThreads = th.filter((t) => (t.status === 'active' || t.status === 'pending' || t.status === null) && t.comments.some((c) => c.commentType !== 'system')).length;
+      activeThreads = th.filter((t) => t.comments.some((c) => c.commentType !== 'system') && (!t.status || !RESOLVED_THREAD_STATUSES.has(t.status.toLowerCase()))).length;
       if (activeThreads > 0) missing.push(`${activeThreads} review thread(s) are still active`);
     } catch { missing.push('review threads could not be read'); }
   }
