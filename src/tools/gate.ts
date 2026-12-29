@@ -797,6 +797,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         if (given && ((issue as IssueRef).assigneeAgentId !== run.agentId || (issue as IssueRef).status !== 'in_progress')) throw new ToolError('issue_not_yours', 'issueId must be an in-progress issue assigned to you');
         const reason = neutralize(String(a.reason ?? '').slice(0, 500));
         if (kind === 'build' && !reason.trim()) throw new ToolError('bad_request', 'Queueing a build policy needs a reason: a person confirms it on the issue before it is queued');
+        if (kind === 'reviewers' && cfg.approval.mode !== 'board' && cfg.approval.pipelineRunsByApprovers && !reason.trim()) throw new ToolError('bad_request', 'Queueing a build policy needs a reason: the approver decides on it');
         if (kind === 'build') {
           const target = await buildNow();
           if (!target) throw new ToolError('not_ready', 'Cannot prove a unique, enabled and applicable Build target on this PR head. Use ado_pr_build_evaluations_list and select its configurationId.');

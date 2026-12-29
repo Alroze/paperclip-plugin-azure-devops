@@ -752,6 +752,31 @@ ok('queueing a single Build policy without a selection still needs approval and 
   assert.equal(patches(), before + 1);
 });
 
+ok('Build policy reason is required in both approval modes', async () => {
+  for (const mode of ['board', 'approvers']) {
+    setMode(approval({ mode, pipelineRunsByApprovers: true }));
+    const { prId, queue, patches } = await buildQueuePR(`ENG-450-${mode}`);
+    fake.evaluations.set(prId, [buildPolicy(41, 101)]);
+    const before = fake.calls.length;
+    const result = await queue({ reason: '   ' });
+    assert.equal(result.error, 'bad_request');
+    assert.match(String(result.content), /a person confirms it on the issue before it is queued/);
+    assert.deepEqual(patches(), []);
+    assert.equal(fake.calls.length, before, 'missing reason is refused before provider reads or writes');
+  }
+});
+
+ok('reviewer refresh still refuses a missing reason with approver mode enabled', async () => {
+  setMode(approval({ mode: 'approvers', pipelineRunsByApprovers: true }));
+  const { prId } = await readyPr('ENG-450-reviewer-reason', 'alice/eng-450-reviewer-reason');
+  await review(prId, REVIEWER_AGENT, 10);
+  const issue = addIssue(h!, 'ENG-451-reviewer-reason', { assigneeAgentId: OPERATOR_AGENT });
+  const c = ctx(OPERATOR_AGENT); h!.checkouts.set(c.runId, issue.id);
+  const result = await run('ado_pr_policy_queue_apply', { prId, repository: 'widgets', policy: 'reviewers' }, c);
+  assert.equal(result.error, 'bad_request');
+  assert.equal(result.content, 'Queueing a build policy needs a reason: the approver decides on it');
+});
+
 async function buildQueuePR(key: string) {
   const { pr, prId } = await readyPr(key, `alice/${key.toLowerCase()}-build`);
   const issue = addIssue(h!, `${key}0`, { assigneeAgentId: OPERATOR_AGENT });
@@ -982,7 +1007,7 @@ ok('Build acceptance: a legacy row an earlier version already marked as applying
 });
 
 // ALR-1209 migration regression: an exact Build action approved by the board, with an accepted card but no recorded human provenance,
-// plus an old apply marker: the write may have landed, so report outcome_unknown (definitively unsent), not unverified_human_approval.
+// plus an old apply marker: the write may have landed, so report outcome_unknown, not unverified_human_approval.
 // Background settle must reach the same conclusion without a provider write.
 ok('Build acceptance (board): accepted card without human provenance plus an old apply marker is an unknown outcome', async () => {
   setMode(approval({ mode: 'board' }));
