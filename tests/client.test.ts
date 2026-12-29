@@ -96,6 +96,21 @@ test('completion always sends bypassPolicy=false and the fake enforces blocking 
   } finally { await fake.stop(); }
 });
 
+test('empty or malformed thread and status acknowledgments are rejected', async () => {
+  const fake = await new FakeAdo().start();
+  try {
+    const api = new AdoApi(new AdoClient('reviewer', cfgFor(fake), deps(fake)));
+    fake.addPr({ pullRequestId: 71 });
+    fake.extra = (method, path) => {
+      if (method === 'POST' && path.includes('/pullrequests/71/threads')) return { status: 200, body: {} };
+      if (method === 'POST' && path.includes('/pullrequests/71/statuses')) return { status: 200, body: { state: 'succeeded' } };
+      return undefined;
+    };
+    await assert.rejects(() => api.createThread(fake.project.id, 'r1', 71, { content: 'synthetic review' }), (e: unknown) => e instanceof AdoError);
+    await assert.rejects(() => api.postStatus(fake.project.id, 'r1', 71, { state: 'succeeded', description: 'synthetic', genre: 'paperclip', name: 'review' }), (e: unknown) => e instanceof AdoError);
+  } finally { await fake.stop(); }
+});
+
 test('Entra client id may come from a secret, and is read once per token lifetime', async () => {
   const fake = await new FakeAdo().start();
   fake.clients.set('cid-from-secret:author-pat', 'author-bot');

@@ -171,7 +171,7 @@ for (const phase of ['readiness', 'send guard'] as const) {
         if (aggregateUnavailable && (phase === 'readiness' || startGuard.mock.callCount() > 0)) throw new Error('test aggregate author lookup unavailable');
         return currentAuthors();
       };
-      const verdictsFor = t.mock.fn(async (_company: string, _project: string, _repo: string, _pr: number, head: string) => head === H0 ? asVerdicts() : []);
+      const reviewEvidence = t.mock.fn(async (_company: string, _org: string, _project: string, _repo: string, _pr: number, head: string) => ({ verdicts: head === H0 ? asVerdicts() : [], unresolved: false }));
       const host = {
         now: () => NOW, uuid: () => 'test-audit',
         issues: { get: async () => ({ status: 'in_progress', assigneeAgentId: OPERATOR }) },
@@ -211,9 +211,9 @@ for (const phase of ['readiness', 'send guard'] as const) {
           authorityAndVerdicts: async () => ({
             prAuthorId: authorId(), exactLinkAuthors: await exactPrLinkAuthors(), authors: currentAuthors(), verdicts: asVerdicts(),
           }),
-          hasUnresolvedReviewMarker: async () => false,
+          reviewEvidence,
           claimReviewDispatch: async () => async () => {},
-          verdictsFor, audit,
+          audit,
         },
       } as unknown as Service;
       const store = AutoCompleteStore.prototype;
@@ -255,8 +255,8 @@ for (const phase of ['readiness', 'send guard'] as const) {
         if (!refusal) assert.deepEqual(completionWrite.mock.calls[0]?.arguments, [H0]);
       }
       if (!refusal) {
-        assert.ok(verdictsFor.mock.callCount() > 0);
-        for (const call of verdictsFor.mock.calls) assert.deepEqual(call.arguments, ['test-company', snap.projectId, snap.repoId, snap.prId, H0]);
+        assert.ok(reviewEvidence.mock.callCount() > 0);
+        for (const call of reviewEvidence.mock.calls) assert.deepEqual(call.arguments, ['test-company', snap.org, snap.projectId, snap.repoId, snap.prId, H0]);
       }
     });
   }

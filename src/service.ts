@@ -461,14 +461,21 @@ export class Service {
       try { await api.putReviewer(projectId, snap.repoId, snap.prId, botId, vote, { noRetry: true }); return { result: 'written' }; }
       catch (e) {
         lastError = String((e as Error)?.message ?? e).slice(0, 160);
+        if (e instanceof AdoError && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429) {
+          return { result: 'failed', error: lastError, uncertain: false };
+        }
         let after: OwnVote;
         try { after = await this.readOwnVote(api, projectId, snap, botId); }
         catch { return { result: 'failed', error: lastError, uncertain: true }; }
-        if (!after.current) return { result: 'skipped', reason: 'head_changed' };
-        if (after.vote === null) return { result: 'skipped', reason: 'removed' };
+        // A readback is not an acknowledgment of this send when the head, reviewer entry, or vote changed.
+        // Keep the hold: the prior request may have landed before that later state was observed.
+        if (!after.current) return { result: 'failed', error: `${lastError}; head changed after send`, uncertain: true };
+        if (after.vote === null) return { result: 'failed', error: `${lastError}; reviewer changed after send`, uncertain: true };
         if (after.vote === vote) return readbackProves ? { result: 'written' } : { result: 'failed', error: lastError, uncertain: true };
-        if (!from.includes(after.vote)) return { result: 'skipped', reason: 'vote_changed' };
-        if (!(e instanceof AdoError) || (e.code !== 'ado_unavailable' && e.code !== 'ado_rate_limited')) return { result: 'failed', error: lastError, uncertain: false };
+        if (!from.includes(after.vote)) return { result: 'failed', error: `${lastError}; vote changed after send`, uncertain: true };
+        // Never retry an ambiguous send, even when readback still shows the old vote: the first request can
+        // complete after this read. Only a transport-level definitive refusal above is safe to retry.
+        return { result: 'failed', error: lastError, uncertain: true };
       }
     }
     return { result: 'failed', error: lastError, uncertain: false };
@@ -546,9 +553,23 @@ export class Service {
       if (ev.type === 'iteration') {
         // A pull request seen for the first time keeps a review status that already exists; a new push resets it.
         // Only pull requests tied to a Paperclip issue get a review status: unrelated pull requests in the same repositories are left alone.
-        if (cfg.review.publishStatus && links.length > 0 && !snap.isDraft && !(ev.first && snap.reviewStatus !== 'none') && await this.store.once(companyId, `pr:${pk}:status-pending:${ev.iteration}:${snap.lastMergeSourceCommit}`, nowIso)) {
-          try { await untracked(() => this.api(companyId, cfg, 'reviewer').postStatus(snap.projectId, snap.repoId, snap.prId, { state: 'pending', description: 'Awaiting Paperclip review', genre: cfg.review.statusGenre, name: cfg.review.statusName, iterationId: ev.iteration })); }
-          catch (e) { await this.store.forget(companyId, `pr:${pk}:status-pending:${ev.iteration}:${snap.lastMergeSourceCommit}`); this.host.log.warn('could not publish pending review status', { code: (e as AdoError).code }); }
+        if (cfg.review.publishStatus && links.length > 0 && !snap.isDraft && !(ev.first && snap.reviewStatus !== 'none')) {
+          const operationId = `iteration-status:${ev.iteration}:${this.host.uuid()}`;
+          if (await this.store.markUnresolvedReview(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId)) {
+            const statusKey = `pr:${pk}:status-pending:${ev.iteration}:${snap.lastMergeSourceCommit}`;
+            if (await this.store.once(companyId, statusKey, nowIso)) {
+              try {
+                await untracked(() => this.api(companyId, cfg, 'reviewer').postStatus(snap.projectId, snap.repoId, snap.prId, { state: 'pending', description: 'Awaiting Paperclip review', genre: cfg.review.statusGenre, name: cfg.review.statusName, iterationId: ev.iteration }));
+                await this.store.settleUnresolvedReviewMarker(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId, 'known');
+              } catch (e) {
+                if (e instanceof AdoError && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429) {
+                  await this.store.forget(companyId, statusKey);
+                  await this.store.settleUnresolvedReviewMarker(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId, 'refused');
+                }
+                this.host.log.warn('could not publish pending review status', { code: (e as AdoError).code });
+              }
+            } else await this.store.settleUnresolvedReviewMarker(companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId, 'known');
+          } else this.host.log.warn('pending review status skipped while review state is coordinated', { pr: snap.prId });
         }
         if (ev.iteration > 1) await this.tell(companyId, links, `pr:${pk}:iter:${ev.iteration}`, `Azure DevOps pull request ${label} has a new iteration (${ev.iteration}) and is ready for review: ${snap.url}`, null, nowIso);
         continue;

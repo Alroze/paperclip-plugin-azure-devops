@@ -116,8 +116,10 @@ async function observe(svc: Service, host: Host, companyId: string, cfg: Config,
   const evals = await svc.read(companyId, cfg, (api) => api.policyEvaluationsChecked(snap.projectId, snap.projectId, row.pr_id)).catch(() => null);
   if (evals) snap.policies = policyBriefs(evals, snap.lastMergeSourceCommit);
   // Verdicts are keyed by commit: the ledger is read for the armed head H0, never for another head.
-  const verdicts = latestVerdicts(await svc.store.verdictsFor(companyId, snap.projectId, snap.repoId, row.pr_id, row.head_commit));
-  const unresolved = await svc.store.hasUnresolvedReviewMarker(companyId, snap.org, snap.projectId, snap.repoId, row.pr_id, row.head_commit);
+  // Keep the durable verdict set and unresolved-write state from the same database snapshot.
+  const review = await svc.store.reviewEvidence(companyId, snap.org, snap.projectId, snap.repoId, row.pr_id, row.head_commit);
+  const verdicts = latestVerdicts(review.verdicts);
+  const unresolved = review.unresolved;
   const issueRef = row.issue_id ? await host.issues.get(companyId, row.issue_id).catch(() => null) : null;
   const issue = issueRef ? { status: issueRef.status, assigneeAgentId: issueRef.assigneeAgentId } : null;
   const problems = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);

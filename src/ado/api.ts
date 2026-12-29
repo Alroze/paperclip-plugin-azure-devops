@@ -272,17 +272,24 @@ export class AdoApi {
     const payload: Record<string, unknown> = { comments: [{ parentCommentId: 0, content: body.content, commentType: 'text' }], status: body.status ?? 'active' };
     if (ctx) payload.threadContext = ctx;
     if (ctx && body.iteration) payload.pullRequestThreadContext = { iterationContext: { firstComparingIteration: body.iteration, secondComparingIteration: body.iteration } };
-    return (await this.c.request<{ id: number; comments?: Array<{ id: number }> }>('POST', `${git(repo)}/pullrequests/${prId}/threads`, { project, body: payload })).data;
+    const data = (await this.c.request<{ id?: number; comments?: Array<{ id?: number }> }>('POST', `${git(repo)}/pullrequests/${prId}/threads`, { project, body: payload })).data;
+    if (!data || !Number.isSafeInteger(data.id) || (data.id ?? 0) <= 0 || !Array.isArray(data.comments)
+      || !Number.isSafeInteger(data.comments[0]?.id) || (data.comments[0]?.id ?? 0) <= 0) shape();
+    return data as { id: number; comments: Array<{ id: number }> };
   }
   async replyThread(project: string, repo: string, prId: number, threadId: number, content: string) {
-    return (await this.c.request<{ id: number }>('POST', `${git(repo)}/pullrequests/${prId}/threads/${threadId}/comments`, { project, body: { content, parentCommentId: 1, commentType: 'text' } })).data;
+    const data = (await this.c.request<{ id?: number }>('POST', `${git(repo)}/pullrequests/${prId}/threads/${threadId}/comments`, { project, body: { content, parentCommentId: 1, commentType: 'text' } })).data;
+    if (!data || !Number.isSafeInteger(data.id) || (data.id ?? 0) <= 0) shape();
+    return data as { id: number };
   }
   async setThreadStatus(project: string, repo: string, prId: number, threadId: number, status: string) {
-    await this.c.request('PATCH', `${git(repo)}/pullrequests/${prId}/threads/${threadId}`, { project, body: { status } });
+    const data = (await this.c.request<{ status?: string }>('PATCH', `${git(repo)}/pullrequests/${prId}/threads/${threadId}`, { project, body: { status } })).data;
+    if (!data || data.status !== status) shape();
+    return data;
   }
   /** `noRetry`: the automatic heal sends one attempt per call and reconciles by a read; the board's manual action keeps the client's retries. */
-  async putReviewer(project: string, repo: string, prId: number, reviewerId: string, vote: number, opts: { noRetry?: boolean } = {}) {
-    const data = (await this.c.request<{ vote?: number }>('PUT', `${git(repo)}/pullrequests/${prId}/reviewers/${enc(reviewerId)}`, { project, body: { vote }, noRetry: opts.noRetry })).data;
+  async putReviewer(project: string, repo: string, prId: number, reviewerId: string, vote: number, opts: { noRetry?: boolean; beforeSend?: () => Promise<void> } = {}) {
+    const data = (await this.c.request<{ vote?: number }>('PUT', `${git(repo)}/pullrequests/${prId}/reviewers/${enc(reviewerId)}`, { project, body: { vote }, noRetry: opts.noRetry, beforeSend: opts.beforeSend })).data;
     if (!data || data.vote !== vote) throw new AdoError('ado_unavailable', 200, 'Azure DevOps did not confirm the reviewer vote');
     return data;
   }
@@ -290,7 +297,9 @@ export class AdoApi {
     const body: Record<string, unknown> = { state: s.state, description: s.description.slice(0, 400), context: { name: s.name, genre: s.genre } };
     if (s.targetUrl) body.targetUrl = s.targetUrl;
     if (s.iterationId) body.iterationId = s.iterationId;
-    return (await this.c.request('POST', `${git(repo)}/pullrequests/${prId}/statuses`, { project, body })).data;
+    const data = (await this.c.request<{ state?: string; context?: { name?: string; genre?: string } }>('POST', `${git(repo)}/pullrequests/${prId}/statuses`, { project, body })).data;
+    if (!data || data.state !== s.state || data.context?.name !== s.name || data.context?.genre !== s.genre) shape();
+    return data;
   }
   async createPr(project: string, repo: string, b: { sourceRef: string; targetRef: string; title: string; description: string; isDraft: boolean; workItemIds?: number[] }) {
     const body: Record<string, unknown> = { sourceRefName: b.sourceRef, targetRefName: b.targetRef, title: b.title, description: b.description, isDraft: b.isDraft };

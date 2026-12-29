@@ -170,7 +170,17 @@ for (const mode of ['approvers', 'board', 'both']) {
     if (mode !== 'board') {
       refused(await approve(actionId, pr.lastMergeSourceCommit.commitId));
       await svc.store.clearUnresolvedReviewMarker(...markerArgs(prId), 'after-proposal');
-      assert.equal((await approve(actionId, pr.lastMergeSourceCommit.commitId)).error, undefined);
+      if (mode === 'both') {
+        const originalRequest = h!.host.issues.requestConfirmation;
+        h!.host.issues.requestConfirmation = async (...args: Parameters<typeof originalRequest>) => {
+          const durable = (await h!.pg.query<{ status: string; approved_by_agent_id: string | null }>(`SELECT status,approved_by_agent_id FROM ${NS}.action WHERE id=$1`, [actionId]))[0];
+          assert.equal(durable?.status, 'awaiting_confirmation');
+          assert.equal(durable?.approved_by_agent_id, APPROVER);
+          return originalRequest(...args);
+        };
+        try { assert.equal((await approve(actionId, pr.lastMergeSourceCommit.commitId)).error, undefined); }
+        finally { h!.host.issues.requestConfirmation = originalRequest; }
+      } else assert.equal((await approve(actionId, pr.lastMergeSourceCommit.commitId)).error, undefined);
       interactionId = (await h!.pg.query<{ interaction_id: string }>(`SELECT interaction_id FROM ${NS}.action WHERE id=$1`, [actionId]))[0]!.interaction_id;
       await mark(prId, 'after-approval');
     }
@@ -278,4 +288,50 @@ ok('a held dispatch fence refuses a late veto without a verdict or provider writ
   } finally { await release(); }
   assert.equal(await mark(prId, 'after-release'), true);
   assert.equal(await otherStore.claimReviewDispatch(...markerArgs(prId)), null);
+});
+
+ok('review writes are held unresolved when dispatch-time head or canonical tuple cannot be verified', async () => {
+  setMode();
+  const first = await readyPr();
+  fake.extra = (method, path) => {
+    if (method === 'PUT' && path.includes(`/pullrequests/${first.prId}/reviewers/`)) first.pr.lastMergeSourceCommit = { commitId: 'c'.repeat(40) };
+    return undefined;
+  };
+  try { await assert.rejects(review(first.prId), (error: unknown) => error instanceof UnknownWriteOutcome); } finally { fake.extra = null; }
+  assert.equal(await has(first.prId, 'a'.repeat(40)), true, 'the previous head marker is not cleared by the changed-head readback');
+
+  const second = await readyPr();
+  const canonicalProjectId = fake.project.id;
+  fake.extra = (method, path) => {
+    if (method === 'PUT' && path.includes(`/pullrequests/${second.prId}/reviewers/`)) {
+      second.pr.repository.project.id = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+      return { status: 200, body: { vote: 10 } };
+    }
+    return undefined;
+  };
+  try { await assert.rejects(review(second.prId), (error: unknown) => error instanceof UnknownWriteOutcome); }
+  finally { fake.extra = null; fake.project.id = canonicalProjectId; }
+  assert.equal(await has(second.prId), true, 'a canonical tuple mismatch cannot settle the provider write marker');
+});
+
+ok('an elapsed but still-live provider dispatch fence is never recovered by age', async () => {
+  const { prId } = await readyPr();
+  const [company, org, project, repo] = markerArgs(prId);
+  const fence = `unresolved-review:${company}:${org}:${project}:${repo}:${prId}:`.toLowerCase();
+  const staleAt = new Date(Date.now() - 10 * 60_000).toISOString();
+  assert.equal(await svc.store.once(company, fence, staleAt, 'review-dispatch', 'live-provider-owner'), true);
+  assert.equal(await svc.store.claimReviewDispatch(...markerArgs(prId)), null, 'elapsed time alone cannot take a live dispatch fence');
+  await h!.pg.execute(`DELETE FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 AND owner='review-dispatch' AND outcome='live-provider-owner'`, [company, fence]);
+});
+
+ok('an abandoned local coordination fence is recovered without clearing an unresolved provider write', async () => {
+  const { prId } = await readyPr();
+  assert.equal(await mark(prId, 'provider-effect-unknown'), true);
+  const [company, org, project, repo] = markerArgs(prId);
+  const fence = `unresolved-review:${company}:${org}:${project}:${repo}:${prId}:`.toLowerCase();
+  const staleAt = new Date(Date.now() - 10 * 60_000).toISOString();
+  assert.equal(await svc.store.once(company, fence, staleAt, 'review-local', 'orphaned-local-claim'), true);
+  assert.equal(await svc.store.claimReviewDispatch(...markerArgs(prId)), null, 'the provider marker still blocks a new dispatch');
+  assert.equal(await svc.store.seen(company, fence), false, 'the abandoned local mutex was recovered and released');
+  assert.equal(await has(prId), true, 'unknown provider effect remains durable');
 });

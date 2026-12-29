@@ -225,6 +225,16 @@ export class Store {
     const rows = await this.db.query<{ agent_id: string; verdict_function: string; vote: number; at: Date | string }>(`SELECT agent_id,verdict_function,vote,at FROM ${NS}.verdict WHERE company_id=$1 AND project_id=$2 AND repo_id=$3 AND pr_id=$4 AND commit_id=$5 ORDER BY at, id`, [companyId, projectId, repoId, prId, commit]);
     return rows.map((r) => ({ agentId: r.agent_id, fn: r.verdict_function, vote: Number(r.vote), at: iso(r.at) ?? '' }));
   }
+  /** One database snapshot for approval readiness: verdicts and the unresolved provider-write marker cannot disagree across two reads. */
+  async reviewEvidence(companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string): Promise<{ verdicts: Array<{ agentId: string; fn: string; vote: number; at: string }>; unresolved: boolean }> {
+    const rows = await this.db.query<{ verdicts: Array<{ agent_id: string; verdict_function: string; vote: number; at: Date | string }>; unresolved: boolean }>(
+      `SELECT COALESCE((SELECT json_agg(json_build_object('agent_id',v.agent_id,'verdict_function',v.verdict_function,'vote',v.vote,'at',v.at) ORDER BY v.at,v.id) FROM ${NS}.verdict v WHERE v.company_id=$1 AND v.project_id=$2 AND v.repo_id=$3 AND v.pr_id=$4 AND v.commit_id=$5),'[]'::json) AS verdicts,
+       EXISTS (SELECT 1 FROM ${NS}.effect e WHERE e.company_id=$1 AND e.owner='reviewer-write' AND e.outcome='pending' AND starts_with(e.effect_key,$6)) AS unresolved`,
+      [companyId, projectId, repoId, prId, commit, reviewMarkerPrefix(companyId, org, projectId, repoId, prId)]);
+    const row = rows[0];
+    if (!row || !Array.isArray(row.verdicts) || typeof row.unresolved !== 'boolean') throw new Error('review state could not be read');
+    return { verdicts: row.verdicts.map((v) => ({ agentId: String(v.agent_id), fn: String(v.verdict_function), vote: Number(v.vote), at: iso(v.at) ?? '' })), unresolved: row.unresolved };
+  }
   async addGate(g: { id: string; companyId: string; org: string; projectId: string; repoId: string; prId: number; commit: string; iteration: number; state: 'succeeded' | 'failed'; agentId: string; runId: string | null; evidenceUrl: string; at: string }): Promise<void> {
     await this.db.execute(`INSERT INTO ${NS}.gate (id,company_id,org,project_id,repo_id,pr_id,commit_id,iteration,kind,state,agent_id,run_id,evidence_url,at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'staging',$9,$10,$11,$12,$13)`,
       [g.id, g.companyId, g.org, g.projectId, g.repoId, g.prId, g.commit, g.iteration, g.state, g.agentId, g.runId, g.evidenceUrl, g.at]);
@@ -279,7 +289,7 @@ export class Store {
   /** Record an unresolved-review marker before provider write. Survives restart. Includes run identity for per-operation isolation. */
   async markUnresolvedReview(companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string, operationId: string): Promise<boolean> {
     const fence = reviewMarkerPrefix(companyId, org, projectId, repoId, prId);
-    const release = await this.claimReviewFence(companyId, fence);
+    const release = await this.claimReviewFence(companyId, fence, 'review-local');
     if (!release) return false;
     try {
       if (await this.hasUnresolvedReviewMarker(companyId, org, projectId, repoId, prId, commit)) return false;
@@ -287,11 +297,20 @@ export class Store {
     } finally { await release(); }
   }
 
-  private async claimReviewFence(companyId: string, fence: string): Promise<(() => Promise<void>) | null> {
+  private async claimReviewFence(companyId: string, fence: string, owner: 'review-local' | 'review-dispatch' = 'review-dispatch'): Promise<(() => Promise<void>) | null> {
     const token = randomUUID();
-    if (!(await this.once(companyId, fence, new Date().toISOString(), 'review-dispatch', token))) return null;
+    const at = new Date().toISOString();
+    // Only the short database-only marker transaction is recoverable by age. A provider dispatch can
+    // remain live for longer than this window, so its fence is never stolen based on elapsed time.
+    const staleBefore = new Date(Date.now() - 2 * 60_000).toISOString();
+    const claimed = await this.db.execute(
+      `INSERT INTO ${NS}.effect AS current (company_id,effect_key,at,owner,outcome) VALUES ($1,$2,$3,$4,$5)
+       ON CONFLICT (company_id,effect_key) DO UPDATE SET at=EXCLUDED.at,owner=EXCLUDED.owner,outcome=EXCLUDED.outcome
+       WHERE current.owner='review-local' AND current.at<$6::timestamptz RETURNING effect_key`,
+      [companyId, fence, at, owner, token, staleBefore]);
+    if (!claimed.rowCount) return null;
     return async () => {
-      await this.db.execute(`DELETE FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 AND owner='review-dispatch' AND outcome=$3`, [companyId, fence, token]);
+      await this.db.execute(`DELETE FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 AND owner=$3 AND outcome=$4`, [companyId, fence, owner, token]);
     };
   }
 

@@ -605,7 +605,8 @@ ok("policy 'reviewers' refresh: an evaluation skipped before its turn is not rep
   finally { fake.extra = null; fake.reviewerPutFailures = 0; }
   assert.equal(res.error, 'refresh_failed', JSON.stringify(res));
   assert.equal(requeues() - patches0, 0, 'nothing was requeued');
-  assert.equal(reviewerWrites(prId).length - writes0, 2, 'two zeroing attempts for the second evaluation, no restore needed: the vote reads 10 after the failed zeroing');
+  assert.equal(reviewerWrites(prId).length - writes0, 1, 'one ambiguous zeroing attempt for the second evaluation; do not retry based on readback');
+  assert.equal(await svc.store.hasUnresolvedReviewMarker(COMPANY, fake.org, fake.project.id, 'r1', prId, pr.lastMergeSourceCommit!.commitId!), true, 'the ambiguous zeroing keeps the head blocked');
   assert.equal(pr.reviewers.find((r) => r.id === REVIEWER_BOT)!.vote, 10);
   assert.doesNotMatch(String(res.content), /Earlier evaluations in this action were refreshed and requeued/, 'a skipped entry is not a requeue');
   assert.match(String(res.content), /Nothing was requeued/);
