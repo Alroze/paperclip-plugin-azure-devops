@@ -927,6 +927,7 @@ ok('Board requeue refuses a selected Build evaluation before any provider write 
   await refused([{ evaluationId: 'e0', status: 'queued', configuration: { type: { displayName: 'Mystery policy' } } }], 'unknown nonblank policy type');
   await refused([{ evaluationId: 'e0', status: 'queued', configuration: { type: { id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', displayName: 'Status' } } }], 'unknown type ID');
   await refused([{ evaluationId: 'e0', status: 'queued', configuration: { type: {} } }], 'unknown policy type');
+  await refused([{ evaluationId: 'e0', status: 'queued', configuration: { type: { id: status.id, displayName: 'Status', name: 'Build' } } }], 'contradictory optional provider type name');
   await refused([{ evaluationId: 'e0', status: 'queued', configuration: {} }], 'missing policy type');
   await refused([{ evaluationId: 'e0', status: 'queued', configuration: { isEnabled: false, type: status } }, { evaluationId: 'e0', status: 'queued', configuration: { isEnabled: true, type: status } }], 'disabled conflicting evaluation ID');
   fake.evaluations.set(prId, [{ evaluationId: 'e0', status: 'queued', configuration: { type: { id: status.id, displayName: 'Build' } } }] as never);
@@ -941,10 +942,23 @@ ok('Board requeue refuses a selected Build evaluation before any provider write 
     { evaluationId: 'e0', status: 'queued', configuration: { type: status } },
   ], 'ambiguous matching evaluation');
 
-  fake.evaluations.set(prId, [{ evaluationId: 'e0', status: 'queued', configuration: { isBlocking: true, isEnabled: true, type: status } }] as never);
+  fake.evaluations.set(prId, [{ evaluationId: 'E0', status: 'queued', configuration: { isBlocking: true, isEnabled: true, type: status } }] as never);
   const out = await requeueBoardPolicyEvaluation(svc, COMPANY, cfg, project.name, project.projectId, prId, 'e0');
-  assert.deepEqual(out, [{ evaluationId: 'e0', before: 'queued', after: 'queued' }]);
+  assert.deepEqual(out, [{ evaluationId: 'E0', before: 'queued', after: 'queued' }]);
   assert.equal(writes(), before + 1, 'a uniquely identified non-Build evaluation retains the Board action behavior');
+
+  fake.extra = (method, path, query) => {
+    if (method !== 'GET' || !path.endsWith('/policy/evaluations') || !query.get('artifactId')?.endsWith(`/${prId}`)) return;
+    assert.equal(query.get('includeNotApplicable'), 'true');
+    assert.equal(query.get('$top'), '100');
+    return query.get('$skip') === '100'
+      ? { status: 200, body: { value: [{ evaluationId: 'E0', status: 'queued', configuration: { type: status } }] } }
+      : { status: 200, body: { value: [{ evaluationId: 'e0', status: 'queued', configuration: { type: status } }, ...Array.from({ length: 99 }, (_, i) => ({ evaluationId: `other-${i}`, status: 'queued', configuration: { type: status } }))] } };
+  };
+  try {
+    assert.deepEqual(await requeueBoardPolicyEvaluation(svc, COMPANY, cfg, project.name, project.projectId, prId, 'e0'), [], 'same-ID duplicate on later evaluation page');
+    assert.equal(writes(), before + 1, 'same-ID duplicate on later evaluation page: no provider write');
+  } finally { fake.extra = null; }
 });
 
 // ALR-1192: a Build policy queue is accepted by a verified person on its exact target, in every approval mode (ALR-1213).
