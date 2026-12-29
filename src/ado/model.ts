@@ -16,7 +16,7 @@ export interface AdoPolicyEvaluation {
   evaluationId?: string; status?: string; context?: { buildId?: number; [key: string]: unknown };
   configuration?: { isBlocking?: boolean; isEnabled?: boolean; type?: { displayName?: string; id?: string }; settings?: Record<string, unknown> };
 }
-export interface AdoBuild { id: number; status?: string; result?: string; sourceBranch?: string; sourceVersion?: string; reason?: string; finishTime?: string; definition?: { id?: number; name?: string }; _links?: { web?: { href?: string } }; project?: { id?: string; name?: string } }
+export interface AdoBuild { id: number; status?: string; result?: string; sourceBranch?: string; sourceVersion?: string; reason?: string; finishTime?: string; queueTime?: string; startTime?: string; buildNumber?: string; definition?: { id?: number; name?: string }; _links?: { web?: { href?: string } }; project?: { id?: string; name?: string } }
 export interface AdoWorkItem { id: number; rev?: number; fields?: Record<string, unknown>; relations?: Array<{ rel?: string; url?: string; attributes?: Record<string, unknown> }>; url?: string }
 
 export interface PolicyBrief { name: string; status: string; blocking: boolean; evaluationId?: string; /** A Build policy that is queued but has no build on this head. */ noBuild?: boolean;

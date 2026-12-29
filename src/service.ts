@@ -611,7 +611,7 @@ export class Service {
   async syncBuild(companyId: string, cfg: Config, project: ProjectConfig, buildId: number, why: string): Promise<void> {
     const b = await this.read(companyId, cfg, (api) => api.getBuild(project.projectId, buildId));
     const nowIso = new Date(this.host.now()).toISOString();
-    await this.store.upsertBuild(companyId, { org: cfg.organization.name, projectId: project.projectId, buildId, pipelineId: b.definition?.id, webUrl: b._links?.web?.href, status: b.status, result: b.result, sourceBranch: b.sourceBranch, sourceVersion: b.sourceVersion, reason: b.reason, finishedAt: b.finishTime ?? null }, nowIso);
+    await this.store.upsertBuild(companyId, { org: cfg.organization.name, projectId: project.projectId, buildId, pipelineId: b.definition?.id, webUrl: b._links?.web?.href, status: b.status, result: b.result, sourceBranch: b.sourceBranch, sourceVersion: b.sourceVersion, reason: b.reason, finishedAt: b.finishTime ?? null, ...(b.buildNumber ? { buildNumber: b.buildNumber } : {}), ...(b.definition?.name ? { definitionName: b.definition.name } : {}), queueTime: b.queueTime ?? null, startTime: b.startTime ?? null }, nowIso);
     // The notifier runs only on the authenticated webhook path (ALRAA-3167 review): a tool linking a historical build, or a reconciler
     // refetch, must never file issues. `why` is `webhook:<event>` exactly on the webhook inbox path. A delivery failure propagates so
     // `drainInbox` retries the whole event (a swallowed failure would mark the event done and lose the QA assignment or the alert).

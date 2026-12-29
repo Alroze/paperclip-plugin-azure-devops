@@ -90,11 +90,12 @@ export class Store {
     const r = await this.db.query<{ state: string; state_category: string; rev: number }>(`SELECT state,state_category,rev FROM ${NS}.work_item WHERE company_id=$1 AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND wi_id=$4`, [companyId, org, project, id]);
     return r[0] ? { state: r[0].state, stateCategory: r[0].state_category, rev: r[0].rev } : null;
   }
-  async upsertBuild(companyId: string, b: { org: string; projectId: string; buildId: number; pipelineId?: number; webUrl?: string; status?: string; result?: string; sourceBranch?: string; sourceVersion?: string; reason?: string; finishedAt?: string | null }, nowIso: string): Promise<void> {
+  async upsertBuild(companyId: string, b: { org: string; projectId: string; buildId: number; pipelineId?: number; webUrl?: string; status?: string; result?: string; sourceBranch?: string; sourceVersion?: string; reason?: string; finishedAt?: string | null; buildNumber?: string; definitionName?: string; queueTime?: string | null; startTime?: string | null }, nowIso: string): Promise<void> {
     await this.db.execute(
-      `INSERT INTO ${NS}.build (company_id,org,project_id,build_id,pipeline_id,web_url,status,result,source_branch,source_version,reason,finished_at,fetched_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-       ON CONFLICT (company_id,org,project_id,build_id) DO UPDATE SET status=EXCLUDED.status,result=EXCLUDED.result,web_url=EXCLUDED.web_url,finished_at=EXCLUDED.finished_at,fetched_at=EXCLUDED.fetched_at`,
-      [companyId, b.org, b.projectId, b.buildId, b.pipelineId ?? null, b.webUrl ?? null, b.status ?? null, b.result ?? null, b.sourceBranch ?? null, b.sourceVersion ?? null, b.reason ?? null, b.finishedAt ?? null, nowIso]);
+      `INSERT INTO ${NS}.build (company_id,org,project_id,build_id,pipeline_id,web_url,status,result,source_branch,source_version,reason,finished_at,fetched_at,build_number,definition_name,queue_time,start_time) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+       ON CONFLICT (company_id,org,project_id,build_id) DO UPDATE SET status=EXCLUDED.status,result=EXCLUDED.result,web_url=EXCLUDED.web_url,finished_at=EXCLUDED.finished_at,fetched_at=EXCLUDED.fetched_at,
+         build_number=COALESCE(EXCLUDED.build_number,${NS}.build.build_number),definition_name=COALESCE(EXCLUDED.definition_name,${NS}.build.definition_name),queue_time=COALESCE(EXCLUDED.queue_time,${NS}.build.queue_time),start_time=COALESCE(EXCLUDED.start_time,${NS}.build.start_time)`,
+      [companyId, b.org, b.projectId, b.buildId, b.pipelineId ?? null, b.webUrl ?? null, b.status ?? null, b.result ?? null, b.sourceBranch ?? null, b.sourceVersion ?? null, b.reason ?? null, b.finishedAt ?? null, nowIso, b.buildNumber ?? null, b.definitionName ?? null, b.queueTime ?? null, b.startTime ?? null]);
   }
 
   async addLink(l: { id: string; companyId: string; issueId: string; kind: LinkRow['kind']; org: string; projectId: string; repoId: string; externalId: string; source: string; confidence: 'exact' | 'likely'; authorAgentId?: string | null; runId?: string | null }, nowIso: string): Promise<boolean> {

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.19.0
+
+- Task side panel tab: the existing "Azure DevOps" issue tab now opens in the task side panel (`taskSidePanel`, with the board route `GET /issues/:entityId/ado-available`, offered for every task the plugin can read). It shows the task's linked pull requests (status, branches, reviewers and votes, checks, merge status, last update, link to Azure DevOps) and the pipeline runs for them and for builds linked to the task (pipeline, build number, result, queued, started, finished, duration, link), newest first, with an empty state and plain-language errors. It refreshes every 25 s only while the browser tab is visible. Read only; the existing "Link" box stays.
+- Left menu link "Azure DevOps" and a page (`azure-devops-work`, separate from the settings page): counts (open pull requests, waiting on review, failing checks, builds running, queued and failed in the last 24 h), open pull requests with their task key, checks, reviewers and age, pipeline runs of the last 24 h with their pull request and task, and repository, pull request and run filters. New capabilities: `ui.sidebar.register`, `ui.page.register`. No other capability.
+- Data handlers `issue-ado` and `ado-overview`: company scoped and bounded. Pull requests, links and checks come from stored rows; builds are stored rows plus a few live Azure DevOps build reads (cached 25 s) with the plugin's own identities. A failed live read keeps the stored data and says so. Anything token-like in displayed text is removed, and only https Azure DevOps links are shown.
+- Migration 011 (additive): `build` gains `build_number`, `definition_name`, `queue_time`, `start_time` and an index on `(company_id, fetched_at)`; builds recorded from webhooks fill them from now on.
+- Removed the `ado-issue-view` task header strip: it rendered the same component as the tab.
+- Build: the manifest is validated against the host schema that knows `taskSidePanel` (`PC_SHARED_ENTRY`, then the 2026-12-29 deploy worktree, then the older host worktree, then the installed package), and the worker bundles the plugin SDK of the deploy worktree when the older one is absent.
+
 ## Unreleased
 
 - Unconfirmed pull request comments and reviews now provide consistent no-retry and escalation guidance, with a correlation reference, on the initial failure and on a blocked replay.

@@ -419,13 +419,14 @@ export class AdoApi {
   getBuildDefinition(project: string, id: number) {
     return this.c.get<{ id?: number; name?: string; path?: string; queueStatus?: string; revision?: number; queue?: { id?: number; name?: string }; process?: { yamlFilename?: string; type?: number }; repository?: { id?: string; name?: string; defaultBranch?: string }; triggers?: Array<{ triggerType?: string; settingsSourceType?: number; branchFilters?: string[]; batchChanges?: boolean }>; variableGroups?: Array<{ name?: string }> }>(`build/definitions/${id}`, undefined, project);
   }
-  async builds(project: string, q: { definitions?: number[]; branchName?: string; repositoryId?: string; result?: string; top: number }) {
+  async builds(project: string, q: { definitions?: number[]; branchName?: string; repositoryId?: string; result?: string; top: number; minTime?: string }) {
     const query: Record<string, string | number | boolean | undefined> = { statusFilter: 'all', queryOrder: 'queueTimeDescending', $top: q.top };
+    if (q.minTime) query.minTime = q.minTime;
     if (q.definitions?.length) query.definitions = q.definitions.join(',');
     if (q.branchName) query.branchName = q.branchName;
     if (q.repositoryId) { query.repositoryId = q.repositoryId; query.repositoryType = 'TfsGit'; }
     if (q.result) query.resultFilter = q.result;
-    const r = await this.c.get<{ value?: Array<{ id?: number; status?: string; result?: string; sourceBranch?: string; sourceVersion?: string; reason?: string; queueTime?: string; finishTime?: string; definition?: { id?: number; name?: string }; _links?: { web?: { href?: string } } }> }>('build/builds', query, project);
+    const r = await this.c.get<{ value?: Array<{ id?: number; status?: string; result?: string; sourceBranch?: string; sourceVersion?: string; reason?: string; queueTime?: string; startTime?: string; finishTime?: string; buildNumber?: string; definition?: { id?: number; name?: string }; _links?: { web?: { href?: string } } }> }>('build/builds', query, project);
     return r.value ?? [];
   }
   async createBuildDefinition(project: string, d: { name: string; folder: string; yamlPath: string; repositoryId: string; repositoryName: string; branch: string; queueId: number }) {

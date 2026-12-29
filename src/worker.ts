@@ -33,6 +33,7 @@ import { failureExcerpt, failureWeight, prChipStatus } from './ado/model.ts';
 import { BundleStore } from './bundle/store.ts';
 import { revokeBundle } from './bundle/engine.ts';
 import { bundleDeps, releaseBundleJob } from './bundle/adapter.ts';
+import { issueAvailable, loadIssueAdo, loadOverview, type ViewDeps } from './ado-data.ts';
 import manifest from '../manifest.json' with { type: 'json' };
 
 interface Actor { type?: string; userId?: string | null; companyId?: string | null }
@@ -126,6 +127,9 @@ export function createHost(ctx: PluginContext, db: Db): Host {
 interface Runtime { broker: GitBroker; ingress: WebhookIngress; svc: Service; host: Host; log: PluginContext['logger']; health: () => Promise<{ status: 'ok' | 'degraded' | 'error'; message?: string; details?: Record<string, unknown> }> }
 // Set in setup(); the definePlugin hooks below are declared outside it.
 let rt: Runtime | null = null;
+// The read-only view dependencies of the task tab and company page, set in setup().
+let viewDepsRef: ViewDeps | null = null;
+export const ISSUE_AVAILABLE_ROUTE_KEY = 'issue-ado-available';
 // Companies with a saved ADO config, kept current by onConfigChanged. Module-level so a config delivered before setup() is not lost.
 const configured = new ConfiguredCompanies();
 const need = (): Runtime => { if (!rt) throw new Error('plugin not ready'); return rt; };
@@ -252,6 +256,22 @@ const plugin = definePlugin({
       const prs = await svc.store.activePrs(companyId);
       return { prs: prs.filter((x) => !x.isDraft).slice(0, 25).map((x) => ({ prId: x.prId, repository: x.repoName, title: x.title.slice(0, 160), url: x.url, state: prChipStatus(x, cfg.review.publishStatus), reviewStatus: x.reviewStatus, changedAt: x.changedAt })) };
     });
+
+    // Task tab and company page (0.19.0): read only, bounded, company scoped. See ado-data.ts for where each part comes from.
+    const viewDeps: ViewDeps = {
+      db, now: () => host.now(), config: (c) => host.config(c),
+      issueReadable: (c, i) => host.issues.readable(c, i),
+      issueIdentifier: async (c, i) => (await host.issues.get(c, i))?.identifier || null,
+      liveBuilds: (c, cfg, project, q) => svc.read(c, cfg, (api) => api.builds(project.projectId, { top: q.top, ...(q.branchName ? { branchName: q.branchName } : {}), ...(q.minTime ? { minTime: q.minTime } : {}) })),
+    };
+    viewDepsRef = viewDeps;
+    ctx.data.register('issue-ado', async (p) => {
+      const companyId = requireCompany(p.companyId);
+      const issueId = typeof p.issueId === 'string' && UUID.test(p.issueId) ? p.issueId : null;
+      if (!issueId) throw new BadRequest('issueId is required');
+      return loadIssueAdo(viewDeps, companyId, issueId);
+    });
+    ctx.data.register('ado-overview', async (p) => loadOverview(viewDeps, requireCompany(p.companyId)));
 
     ctx.actions.register('test-connection', async (p, a) => {
       requireBoard(a.actor, 'test the Azure DevOps connection');
@@ -561,6 +581,11 @@ const plugin = definePlugin({
 
   async onApiRequest(input) {
     const r = need();
+    // Task side panel availability (0.19.0). The host has already checked the board user and the task's company; the tab is offered for any task the plugin can read.
+    if (input.routeKey === ISSUE_AVAILABLE_ROUTE_KEY && input.method === 'GET') {
+      if (!viewDepsRef) return { status: 503, body: { error: 'not_ready' } };
+      return { status: 200, headers: { 'cache-control': 'no-store' }, body: await issueAvailable(viewDepsRef, input.companyId, input.params.entityId ?? '') };
+    }
     if (input.routeKey === 'git-credentials') {
       const out = await r.broker.handle({ companyId: input.companyId, agentId: input.actor.agentId ?? null, runId: input.actor.runId ?? null, body: input.body });
       return { status: out.status, headers: { 'cache-control': 'no-store' }, body: out.body };
