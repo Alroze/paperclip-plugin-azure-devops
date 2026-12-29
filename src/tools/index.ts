@@ -134,9 +134,16 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
   }
   // 2. Decided actions: a person resolved the card, or an approver approved (nothing more is needed in approvers mode).
   const rows = await host.db.query<Row>(
-    `SELECT id,company_id,issue_id,agent_id,run_id,tool,interaction_id,status,gate_mode,approved_by_agent_id,args_redacted FROM ${NS}.action WHERE expires_at>$1 AND (status IN ('awaiting_confirmation','escalated') OR (status='approved' AND approved_at>$2)) ORDER BY created_at LIMIT 20`, [new Date(host.now()).toISOString(), new Date(host.now() - 24 * 3600_000).toISOString()]);
+    `SELECT id,company_id,issue_id,agent_id,run_id,tool,interaction_id,status,gate_mode,approved_by_agent_id,args_redacted FROM ${NS}.action WHERE (expires_at>$1 OR (tool='ado_pr_policy_queue_apply' AND args_redacted->>'policy' IS DISTINCT FROM 'reviewers' AND EXISTS (SELECT 1 FROM ${NS}.effect e WHERE e.company_id=action.company_id AND e.effect_key='apply:'||action.id))) AND (status IN ('awaiting_confirmation','escalated') OR (status='approved' AND approved_at>$2)) ORDER BY created_at LIMIT 20`, [new Date(host.now()).toISOString(), new Date(host.now() - 24 * 3600_000).toISOString()]);
   let settled = 0;
   for (const row of rows) {
+    const build = row.tool === 'ado_pr_policy_queue_apply' && row.args_redacted.policy !== 'reviewers';
+    const marked = build && (await host.db.query(`SELECT 1 AS x FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [row.company_id, `apply:${row.id}`])).length > 0;
+    if (marked) {
+      const out = await resultOf(run(row.tool, { actionId: row.id }, { agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id }));
+      if (out.error === 'outcome_unknown') settled++;
+      continue;
+    }
     if (!row.issue_id) continue;
     if (await gate.retireReported({ agentId: row.agent_id, runId: host.uuid(), companyId: row.company_id }, row)) continue;
     const agentOnly = row.gate_mode === 'approvers' && row.status === 'approved' && !!row.approved_by_agent_id;

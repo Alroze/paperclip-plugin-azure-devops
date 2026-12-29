@@ -410,9 +410,11 @@ const plugin = definePlugin({
       const evals = await svc.read(companyId, cfg, (api) => api.policyEvaluations(name, project, prId));
       const out = [];
       const only = typeof p.evaluationId === 'string' ? p.evaluationId : '';
+      if (!only) throw new BadRequest('evaluationId is required; Build retries must use the exact-target approval tool');
       for (const e of evals) {
         if (!e.evaluationId || e.configuration?.isEnabled === false) continue;
-        if (only ? e.evaluationId !== only : e.configuration?.type?.displayName !== 'Build') continue;
+        if (e.evaluationId !== only) continue;
+        if (e.configuration?.type?.displayName === 'Build') throw new BadRequest('Build retries must use the exact-target approval tool');
         const r = await svc.read(companyId, cfg, (api) => api.requeuePolicyEvaluation(name, e.evaluationId!)).catch((err) => ({ status: `error: ${String((err as Error)?.message ?? err).slice(0, 160)}` }));
         out.push({ evaluationId: e.evaluationId, before: e.status, after: r?.status ?? null });
       }

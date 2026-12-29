@@ -351,6 +351,13 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       let latest = await newest();
       // Ending an interrupted apply answers this call: the caller has to look at Azure DevOps before a new attempt is asked for.
       if (latest && await recoverClaim(run, latest)) { latest = await newest(); if (latest?.status === 'failed') closed(latest); }
+      if (latest && isBuildQueue(tool, latest.args_redacted)) {
+        const marker = await host.db.query(`SELECT 1 AS x FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${latest.id}`]);
+        if (marker.length && UNDECIDED.includes(latest.status)) {
+          if (!(await endUnknown(run, latest, { from: UNDECIDED }))) return overtaken(run, latest.id);
+          markUnsure(); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME);
+        }
+      }
       if (latest && await retireReported(run, latest)) latest = await newest();
       const live = latest && new Date(latest.expires_at).getTime() > host.now();
       // A card that can never be read must not block a new proposal: it is replaced below. A read that merely failed proves nothing, so the action stays.
@@ -421,9 +428,14 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (row && row.tool === tool && lc(row.agent_id) === lc(run.agentId) && await recoverClaim(run, row)) row = await load(run, actionId);
     if (!row || row.tool !== tool) throw new ToolError('action_not_found', 'Unknown action');
     if (row.agent_id.toLowerCase() !== run.agentId.toLowerCase()) throw new ToolError('action_not_yours', 'This action was proposed by another agent');
+    const build = isBuildQueue(tool, row.args_redacted);
+    const marker = build ? (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0] : undefined;
+    if (marker && !running.has(claimOf(row).claim ?? '')) {
+      if (!(await endUnknown(run, row, { from: [...UNDECIDED, 'rejected', 'expired', 'applying'] }))) return overtaken(run, row.id);
+      markUnsure(); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME);
+    }
     if (await retireReported(run, row)) throw new ToolError('action_expired', REPORTED);
     const over = closed(row); if (over) return over;
-    const build = isBuildQueue(tool, row.args_redacted);
     if (new Date(row.expires_at).getTime() < host.now()) {
       const old = build ? (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0] : undefined;
       if (old && host.now() - new Date(old.at).getTime() >= ABANDONED_MS) {
@@ -497,7 +509,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (re.hash !== row.args_hash) {
       // Head / repository / selected-target drift after approval: refuse the NEW write. But an abandoned apply marker means
       // a prior write may already have landed, so its uncertainty is preserved instead of calling it expired.
-      const old = (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0];
+      const old = build ? (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0] : undefined;
       if (build && old && host.now() - new Date(old.at).getTime() >= ABANDONED_MS) {
         if (!(await endUnknown(run, row, { from: ['approved', 'awaiting_confirmation', 'escalated'] }))) return overtaken(run, row.id);
         markUnsure(); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME);
