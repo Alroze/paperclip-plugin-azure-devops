@@ -108,6 +108,7 @@ test('empty or malformed thread and status acknowledgments are rejected', async 
     };
     await assert.rejects(() => api.createThread(fake.project.id, 'r1', 71, { content: 'synthetic review' }), (e: unknown) => e instanceof AdoError);
     await assert.rejects(() => api.postStatus(fake.project.id, 'r1', 71, { state: 'succeeded', description: 'synthetic', genre: 'paperclip', name: 'review' }), (e: unknown) => e instanceof AdoError);
+    await assert.rejects(() => api.postStatus(fake.project.id, 'r1', 71, { state: 'pending', description: 'synthetic reset', genre: 'paperclip', name: 'review', iterationId: 4 }), (e: unknown) => e instanceof AdoError, 'an ACK without the requested iteration cannot settle a reset');
   } finally { await fake.stop(); }
 });
 

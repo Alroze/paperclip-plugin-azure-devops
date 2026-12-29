@@ -297,8 +297,9 @@ export class AdoApi {
     const body: Record<string, unknown> = { state: s.state, description: s.description.slice(0, 400), context: { name: s.name, genre: s.genre } };
     if (s.targetUrl) body.targetUrl = s.targetUrl;
     if (s.iterationId) body.iterationId = s.iterationId;
-    const data = (await this.c.request<{ state?: string; context?: { name?: string; genre?: string } }>('POST', `${git(repo)}/pullrequests/${prId}/statuses`, { project, body })).data;
-    if (!data || data.state !== s.state || data.context?.name !== s.name || data.context?.genre !== s.genre) shape();
+    const data = (await this.c.request<{ state?: string; context?: { name?: string; genre?: string }; iterationId?: number }>('POST', `${git(repo)}/pullrequests/${prId}/statuses`, { project, body })).data;
+    if (!data || data.state !== s.state || data.context?.name !== s.name || data.context?.genre !== s.genre
+      || (s.iterationId !== undefined && data.iterationId !== s.iterationId)) shape();
     return data;
   }
   async createPr(project: string, repo: string, b: { sourceRef: string; targetRef: string; title: string; description: string; isDraft: boolean; workItemIds?: number[] }) {

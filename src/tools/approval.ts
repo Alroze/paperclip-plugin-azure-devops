@@ -44,6 +44,7 @@ export async function evaluateApproval(svc: Service, companyId: string, cfg: Con
   if (review.unresolved) {
     missing.push(`an unresolved review write is pending on commit ${commit.slice(0, 7)}`);
   }
+  if (verdicts.some((v) => v.vote <= -5)) missing.push('a durable reviewer veto exists on this commit');
   const scoped = await inStagingLightScope(svc, companyId, cfg, project, snap);
   const evidence = scoped ? await observeChangedFiles(svc, companyId, cfg, snap) : undefined;
   const policy = requiredFunctions(scoped, evidence, stagingLightGateOf(cfg), ap.requiredVerdictFunctions);
@@ -57,8 +58,8 @@ export async function evaluateApproval(svc: Service, companyId: string, cfg: Con
   let activeThreads: number | null = null;
   if (scoped || ap.requireNoActiveThreads) {
     try {
-      const th = await svc.read(companyId, cfg, (api) => api.threads(snap.projectId, snap.repoId, snap.prId));
-      activeThreads = th.filter((t) => (t.status === 'active' || t.status === 'pending') && (t.comments ?? []).some((c) => (c as { commentType?: string }).commentType !== 'system')).length;
+      const th = await svc.read(companyId, cfg, (api) => api.threadsChecked(snap.projectId, snap.repoId, snap.prId));
+      activeThreads = th.filter((t) => (t.status === 'active' || t.status === 'pending' || t.status === null) && t.comments.some((c) => c.commentType !== 'system')).length;
       if (activeThreads > 0) missing.push(`${activeThreads} review thread(s) are still active`);
     } catch { missing.push('review threads could not be read'); }
   }

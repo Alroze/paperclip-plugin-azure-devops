@@ -9,7 +9,7 @@ export interface PrRow extends PrSnapshot { companyId: string; reviewRequestedAt
 export interface LinkRow { id: string; companyId: string; issueId: string; kind: 'pull_request' | 'work_item' | 'build'; org: string; projectId: string; repoId: string; externalId: string; source: string; confidence: 'exact' | 'likely'; authorAgentId: string | null; createdByRunId: string | null; releasedAt: string | null }
 
 /** One read of a pull request's authors, bound issue link evidence and commit verdicts (Store.authorityAndVerdicts). */
-export interface AuthorityFacts { authors: string[]; prAuthorId: string | null; exactLinkAuthors: Array<string | null>; verdicts: Array<{ agentId: string; fn: string; vote: number; at: string }> }
+export interface AuthorityFacts { authors: string[]; prAuthorId: string | null; exactLinkAuthors: Array<string | null>; verdicts: Array<{ agentId: string; fn: string; vote: number; at: string }>; unresolved: boolean }
 
 const scopedActivePrLinks = `FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND external_id=$5 AND released_at IS NULL`;
 const exactIssuePrLinks = `${scopedActivePrLinks} AND issue_id=$6 AND confidence='exact'`;
@@ -146,7 +146,7 @@ export class Store {
    * Two statements would not do: a write between them could leave a reviewer counted as independent after becoming an author.
    */
   async authorityAndVerdicts(companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string, issueId: string | null): Promise<AuthorityFacts> {
-    const rows = await this.db.query<{ authors: string[] | null; first_author: string | null; exact_link_authors: Array<string | null>; verdicts: Array<{ agent_id: string; verdict_function: string; vote: number; at: string }> | null }>(
+    const rows = await this.db.query<{ authors: string[] | null; first_author: string | null; exact_link_authors: Array<string | null>; verdicts: Array<{ agent_id: string; verdict_function: string; vote: number; at: string }> | null; unresolved: boolean }>(
       `SELECT
          (SELECT COALESCE(json_agg(a ORDER BY a), '[]'::json) FROM (
             SELECT author_agent_id AS a ${scopedActivePrLinks} AND author_agent_id IS NOT NULL
@@ -155,14 +155,16 @@ export class Store {
          (SELECT author_agent_id FROM ${NS}.pr_author WHERE company_id=$1 AND lower(org)=lower($2) AND lower(project_id)=lower($3) AND repo_id=$4 AND pr_id=$7::integer ORDER BY recorded_at LIMIT 1) AS first_author,
          (SELECT COALESCE(json_agg(author_agent_id), '[]'::json) ${exactIssuePrLinks}) AS exact_link_authors,
          (SELECT COALESCE(json_agg(json_build_object('agent_id', agent_id, 'verdict_function', verdict_function, 'vote', vote, 'at', to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')) ORDER BY at, id), '[]'::json)
-            FROM ${NS}.verdict WHERE company_id=$1 AND project_id=$8 AND repo_id=$4 AND pr_id=$7::integer AND commit_id=$9) AS verdicts`,
-      [companyId, org, projectId, repoId, String(prId), issueId, prId, projectId, commit]);
+            FROM ${NS}.verdict WHERE company_id=$1 AND project_id=$8 AND repo_id=$4 AND pr_id=$7::integer AND commit_id=$9) AS verdicts,
+          EXISTS (SELECT 1 FROM ${NS}.effect e WHERE e.company_id=$1 AND e.owner='reviewer-write' AND e.outcome='pending' AND starts_with(e.effect_key,$10)) AS unresolved`,
+      [companyId, org, projectId, repoId, String(prId), issueId, prId, projectId, commit, reviewMarkerPrefix(companyId, org, projectId, repoId, prId)]);
     const r = rows[0];
     return {
       authors: (r?.authors ?? []).map(String),
       prAuthorId: r?.first_author == null ? null : String(r.first_author),
       exactLinkAuthors: r?.exact_link_authors ?? [],
       verdicts: (r?.verdicts ?? []).map((v) => ({ agentId: v.agent_id, fn: v.verdict_function, vote: Number(v.vote), at: v.at })),
+      unresolved: r?.unresolved === true,
     };
   }
   /** Record the author of a pull request. The first author stays; never overwrite. Returns whether this call recorded it. */
@@ -246,6 +248,18 @@ export class Store {
   }
 
   /** True the first time a key is seen for the company. All idempotent side effects go through this. `owner` names the subsystem that holds the claim. */
+  async queueReviewStatusReset(companyId: string, org: string, projectId: string, repoId: string, prId: number, iteration: number, commit: string): Promise<void> {
+    const key = `pending-status-reset:${companyId}:${org}:${projectId}:${repoId}:${prId}:${iteration}:${commit.toLowerCase()}`.toLowerCase();
+    await this.db.execute(`INSERT INTO ${NS}.effect (company_id,effect_key,at,owner,outcome) VALUES ($1,$2,$3,'review-status-reset','pending') ON CONFLICT DO NOTHING`, [companyId, key, new Date().toISOString()]);
+  }
+  async pendingReviewStatusResets(companyId: string, org: string, projectId: string, repoId: string, prId: number): Promise<Array<{ key: string; iteration: number; commit: string }>> {
+    const prefix = `pending-status-reset:${companyId}:${org}:${projectId}:${repoId}:${prId}:`.toLowerCase();
+    const rows = await this.db.query<{ effect_key: string }>(`SELECT effect_key FROM ${NS}.effect WHERE company_id=$1 AND owner='review-status-reset' AND outcome='pending' AND starts_with(effect_key,$2) ORDER BY at`, [companyId, prefix]);
+    return rows.flatMap((r) => { const m = r.effect_key.slice(prefix.length).match(/^(\d+):([0-9a-f]{40})$/i); return m ? [{ key: r.effect_key, iteration: Number(m[1]), commit: m[2] }] : []; });
+  }
+  async finishReviewStatusReset(companyId: string, key: string): Promise<void> {
+    await this.db.execute(`UPDATE ${NS}.effect SET outcome='known' WHERE company_id=$1 AND effect_key=$2 AND owner='review-status-reset' AND outcome='pending'`, [companyId, key]);
+  }
   async once(companyId: string, key: string, nowIso: string, owner = '', outcome = ''): Promise<boolean> {
     return (await this.db.execute(`INSERT INTO ${NS}.effect (company_id,effect_key,at,owner,outcome) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, [companyId, key, nowIso, owner, outcome])).rowCount > 0;
   }
@@ -289,15 +303,19 @@ export class Store {
   /** Record an unresolved-review marker before provider write. Survives restart. Includes run identity for per-operation isolation. */
   async markUnresolvedReview(companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string, operationId: string): Promise<boolean> {
     const fence = reviewMarkerPrefix(companyId, org, projectId, repoId, prId);
-    const release = await this.claimReviewFence(companyId, fence, 'review-local');
-    if (!release) return false;
+    const claimed = await this.claimReviewFence(companyId, fence, 'review-local');
+    if (!claimed) return false;
     try {
       if (await this.hasUnresolvedReviewMarker(companyId, org, projectId, repoId, prId, commit)) return false;
-      return await this.once(companyId, `${fence}${commit.toLowerCase()}:${operationId}`, new Date().toISOString(), 'reviewer-write', 'pending');
-    } finally { await release(); }
+      const key = `${fence}${commit.toLowerCase()}:${operationId}`;
+      return (await this.db.execute(`INSERT INTO ${NS}.effect (company_id,effect_key,at,owner,outcome)
+        SELECT $1,$2,$3,'reviewer-write','pending' WHERE EXISTS
+          (SELECT 1 FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$4 AND owner='review-local' AND outcome=$5)
+        ON CONFLICT DO NOTHING`, [companyId, key, new Date().toISOString(), fence, claimed.token])).rowCount > 0;
+    } finally { await claimed.release(); }
   }
 
-  private async claimReviewFence(companyId: string, fence: string, owner: 'review-local' | 'review-dispatch' = 'review-dispatch'): Promise<(() => Promise<void>) | null> {
+  private async claimReviewFence(companyId: string, fence: string, owner: 'review-local' | 'review-dispatch' = 'review-dispatch'): Promise<{ token: string; release: () => Promise<void> } | null> {
     const token = randomUUID();
     const at = new Date().toISOString();
     // Only the short database-only marker transaction is recoverable by age. A provider dispatch can
@@ -309,9 +327,9 @@ export class Store {
        WHERE current.owner='review-local' AND current.at<$6::timestamptz RETURNING effect_key`,
       [companyId, fence, at, owner, token, staleBefore]);
     if (!claimed.rowCount) return null;
-    return async () => {
+    return { token, release: async () => {
       await this.db.execute(`DELETE FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 AND owner=$3 AND outcome=$4`, [companyId, fence, owner, token]);
-    };
+    } };
   }
 
   async claimReviewDispatch(companyId: string, org: string, projectId: string, repoId: string, prId: number, commit: string): Promise<(() => Promise<void>) | null> {
@@ -320,9 +338,9 @@ export class Store {
     let allowed = false;
     try {
       allowed = !(await this.hasUnresolvedReviewMarker(companyId, org, projectId, repoId, prId, commit));
-      return allowed ? release : null;
+      return allowed ? release.release : null;
     } finally {
-      if (!allowed) await release();
+      if (!allowed) await release.release();
     }
   }
 

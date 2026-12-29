@@ -281,7 +281,8 @@ ok('the restore lands but its answer is lost: the readback shows the original vo
   assert.deepEqual(votesWritten(662), [0, 10], 'the restore was sent once');
   assert.equal(voteOf(662), 10);
   assert.equal(count('ado.policy.reviewer_recovered'), 0, 'a sent refresh is not a recovery');
-  assert.equal(logged('reviewer vote was NOT restored', 662), 0, 'no warning: the restore is confirmed');
+  assert.equal(logged('reviewer vote was NOT restored', 662), 1, 'a matching vote readback does not acknowledge the ambiguous restore');
+  assert.equal(await svc.store.hasUnresolvedReviewMarker(COMPANY, fake.org, fake.project.id, 'r1', 662, fake.prs.get(662)!.lastMergeSourceCommit!.commitId!), true, 'the unknown restore keeps its durable marker');
 });
 
 ok('a concurrent rejection after an ambiguous failed zeroing survives while the marker stays unresolved', async () => {

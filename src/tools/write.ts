@@ -258,9 +258,12 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
     const { data: verified } = await api.getPr(snap.projectId, snap.repoId, snap.prId);
     const reviewer = verified?.reviewers?.find((r) => (r.id ?? '').toLowerCase() === reviewerId.toLowerCase());
     if (verified?.pullRequestId !== snap.prId || verified.repository?.project?.id?.toLowerCase() !== snap.projectId.toLowerCase()
+      || verified.repository?.project?.name?.toLowerCase() !== snap.projectName.toLowerCase()
       || verified.repository?.id?.toLowerCase() !== snap.repoId.toLowerCase()
+      || verified.repository?.name?.toLowerCase() !== snap.repoName.toLowerCase()
+      || !/^[0-9a-f]{40}$/i.test(snap.lastMergeSourceCommit)
       || (verified.lastMergeSourceCommit?.commitId ?? '').toLowerCase() !== snap.lastMergeSourceCommit.toLowerCase()
-      || reviewer?.vote !== vote) throw new Error('review_outcome_unverified');
+      || verified.status !== 'active' || verified.isDraft === true || reviewer?.vote !== vote) throw new Error('review_outcome_unverified');
     // A confirmed veto is represented by the durable verdict too; it is not an unknown write.
     await svc.store.settleUnresolvedReviewMarker(run.companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit, operationId, vote <= -5 ? 'veto' : 'known');
     const { snap: next, links } = await svc.syncPr(run.companyId, cfg, project, snap.repoId, snap.prId, 'tool:ado_pr_review_post');

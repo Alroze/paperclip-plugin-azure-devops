@@ -15,7 +15,7 @@ import type { Service } from '../service.ts';
 import type { IssueRef } from '../host.ts';
 import { audit, CARD_PROBLEMS, identityId, readCard, requireReadableTask, requireRepo, roleAllowed, toRef, ToolError, workProductStep, type RunCtx, type ToolOut } from './common.ts';
 import { markUnsure } from '../write-outcome.ts';
-import { evaluateApproval, type ApprovalFacts } from './approval.ts';
+import { evaluateApproval, latestVerdicts, type ApprovalFacts } from './approval.ts';
 import { prView } from './read.ts';
 import { armAutoComplete } from '../autocomplete/engine.ts';
 import { argsMatchFixedScope, scopeOf } from '../autocomplete/scope.ts';
@@ -242,6 +242,10 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       const live = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
       if (live.length) facts.missing.push(...live);
       if (str(stored.commit) && stored.commit !== commitNow) throw new ToolError('commit_changed', 'The pull request has a new commit since it was proposed. The proposer must propose it again.');
+      const acceptedFields = { prId: snap.prId, repository: snap.repoName, project: snap.projectName, strategy: row.args_redacted.strategy,
+        deleteSourceBranch: row.args_redacted.deleteSourceBranch !== false, transitionWorkItems: row.args_redacted.transitionWorkItems === true,
+        target: snap.targetRef, commit: snap.lastMergeSourceCommit, protectedTarget: project.protectedBranches.includes(snap.targetRef) };
+      if (hashArgs(acceptedFields) !== row.args_hash) throw new ToolError('state_changed', 'The approved pull request fields no longer match the live pull request. Propose it again.');
     }
     if (commitNow) {
       if (!sameCommit(str(a.headCommit) ?? '', commitNow)) throw new ToolError('commit_mismatch', `headCommit does not match the pull request's current head (${commitNow.slice(0, 7)}). Read ado_pr_approval_get again.`);
@@ -259,6 +263,10 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       try {
         const { snap, links } = await svc.syncPr(run.companyId, cfg, project, repo, prId, 'gate:ado_pr_approval_fresh');
         if (snap.lastMergeSourceCommit !== commitNow) throw new ToolError('commit_changed', 'The pull request changed while approval was being recorded. Read it again.');
+        const acceptedFields = { prId: snap.prId, repository: snap.repoName, project: snap.projectName, strategy: row.args_redacted.strategy,
+          deleteSourceBranch: row.args_redacted.deleteSourceBranch !== false, transitionWorkItems: row.args_redacted.transitionWorkItems === true,
+          target: snap.targetRef, commit: snap.lastMergeSourceCommit, protectedTarget: project.protectedBranches.includes(snap.targetRef) };
+        if (hashArgs(acceptedFields) !== row.args_hash) throw new ToolError('state_changed', 'The approved pull request fields changed while approval was being recorded.');
         facts = await evaluateApproval(svc, run.companyId, cfg, project, snap, links, { approverId: run.agentId, proposerId: row.agent_id });
         const live = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
         if (live.length) facts.missing.push(...live);
@@ -571,8 +579,15 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       const evidence = await svc.store.reviewEvidence(run.companyId, snap.org, snap.projectId, snap.repoId, snap.prId, snap.lastMergeSourceCommit);
       return [
         ...(evidence.unresolved ? [`an unresolved review write is pending on commit ${snap.lastMergeSourceCommit.slice(0, 7)}`] : []),
-        ...(evidence.verdicts.some((v) => v.vote <= -5) ? ['a durable reviewer veto exists on this commit'] : []),
+        ...(latestVerdicts(evidence.verdicts).some((v) => v.vote <= -5) ? ['a durable reviewer veto exists on this commit'] : []),
       ];
+    };
+    const boardThreadProblems = async (snap: PrSnapshot): Promise<string[]> => {
+      try {
+        const threads = await svc.read(run.companyId, cfg, (api) => api.threadsChecked(snap.projectId, snap.repoId, snap.prId));
+        const active = threads.filter((t) => (t.status === null || t.status === 'active' || t.status === 'pending') && t.comments.some((c) => c.commentType !== 'system')).length;
+        return active ? [`${active} review thread(s) are still active`] : [];
+      } catch { return ['review thread evidence could not be read']; }
     };
     const approvedFields = (snap: Awaited<ReturnType<typeof current>>['snap']) => ({ prId: snap.prId, repository: snap.repoName, project: snap.projectName, strategy, deleteSourceBranch: opts.deleteSourceBranch, transitionWorkItems: opts.transitionWorkItems, target: snap.targetRef, commit: snap.lastMergeSourceCommit, protectedTarget: project.protectedBranches.includes(snap.targetRef) });
     return twoPhase(run, 'ado_pr_complete_apply', str(a.actionId), {
@@ -590,7 +605,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         if (!isOperator && !linkAuthors.some((id) => id.toLowerCase() === run.agentId.toLowerCase())) throw new ToolError('role_denied', 'Only an operator, or the agent that authored this pull request, may propose completing it');
         const problems = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
         if (problems.length) throw new ToolError('not_ready', `Not ready to complete: ${problems.join('; ')}.`);
-        const reviewProblems = await reviewVetoProblems(snap);
+        const reviewProblems = [...await reviewVetoProblems(snap), ...await boardThreadProblems(snap)];
         if (reviewProblems.length) throw new ToolError('not_ready', reviewProblems.join('; '));
         const hashed = approvedFields(snap);
         const issueId = await issueFor(run, links);
@@ -604,7 +619,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         const problems = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
         // Board mode has no positive agent-verdict requirements, but vetoes and uncertainty still block.
         if (row.gate_mode !== 'board') problems.push(...(await evaluateApproval(svc, run.companyId, cfg, project, snap, links, { proposerId: row.agent_id })).missing);
-        else problems.push(...(await reviewVetoProblems(snap)));
+        else problems.push(...(await reviewVetoProblems(snap)), ...(await boardThreadProblems(snap)));
         return { hash: hashArgs(approvedFields(snap)), problems };
       },
       execute: async (row) => {
@@ -639,7 +654,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
           const problems = completionProblems(fresh.snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
           // Reviewer vetoes and unresolved markers are part of the final coordinated evidence in every mode.
           if (row.gate_mode !== 'board') problems.push(...(await evaluateApproval(svc, run.companyId, cfg, project, fresh.snap, fresh.links, { proposerId: row.agent_id })).missing);
-          else problems.push(...(await reviewVetoProblems(fresh.snap)));
+          else problems.push(...(await reviewVetoProblems(fresh.snap)), ...(await boardThreadProblems(fresh.snap)));
           if (problems.length) throw new ToolError('not_ready', `Not ready to complete: ${[...new Set(problems)].join('; ')}.`);
         };
         const done = await svc.api(run.companyId, cfg, 'author').completePr(snap.projectId, snap.repoId, prId, approved, opts, beforeSend)
