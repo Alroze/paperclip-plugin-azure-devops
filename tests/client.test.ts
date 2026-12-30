@@ -174,6 +174,40 @@ test('opted-in Build PATCH treats HTTP 200 HTML as an unknown reply, without ret
   } finally { await fake.stop(); }
 });
 
+test('non-opted-in HTML policy PATCH, GET and reviewer PUT refuse after one request with normal header accounting', async () => {
+  const cases = [
+    { method: 'PATCH' as const, path: 'build/policy/evaluations/build-1', pattern: /^PATCH .*policy\/evaluations\/build-1/ },
+    { method: 'GET' as const, path: 'git/repositories/r1/pullRequests/1/policy/evaluations', pattern: /^GET .*policy\/evaluations/ },
+    { method: 'PUT' as const, role: 'reviewer' as const, path: 'git/repositories/r1/pullRequests/1/reviewers/reviewer-bot', pattern: /^PUT .*reviewers\/reviewer-bot/ },
+  ];
+  for (const { method, path, pattern, role = 'author' } of cases) {
+    const fake = await new FakeAdo().start();
+    try {
+      fake.fail(pattern, 200, 1, { 'content-type': 'text/html' }, '<html>proxy page</html>');
+      let authCalls = 0;
+      const client = new AdoClient(role, cfgFor(fake), { ...deps(fake), authHeader: async () => { authCalls++; return 'Bearer synthetic'; } });
+      await assert.rejects(() => client.request(method, path, { body: method === 'GET' ? undefined : {} }), (e: unknown) => e instanceof AdoError && e.code === 'ado_auth');
+      assert.equal(fake.calls.filter((c) => c.method === method).length, 1, `${method} sent once`);
+      assert.equal(authCalls, 1, `${method} resolved credentials once`);
+      assert.equal(client.gate.parkedSeconds(), 0, `${method} without rate headers does not park`);
+    } finally { await fake.stop(); }
+  }
+});
+
+test('non-opted-in HTML 429 preserves Retry-After parking and rate-limit handling without retry', async () => {
+  const fake = await new FakeAdo().start();
+  try {
+    fake.fail(/^PATCH .*policy\/evaluations\/build-1/, 429, 1, { 'content-type': 'text/html', 'retry-after': '90', 'x-ratelimit-remaining': '0' }, '<html>throttled</html>');
+    let authCalls = 0;
+    const client = new AdoClient('author', cfgFor(fake), { ...deps(fake), authHeader: async () => { authCalls++; return 'Bearer synthetic'; } });
+    await assert.rejects(() => client.request('PATCH', 'build/policy/evaluations/build-1', { body: {} }), (e: unknown) => e instanceof AdoError && e.code === 'ado_rate_limited' && e.retryAfterSeconds === 90);
+    assert.equal(fake.calls.filter((c) => c.method === 'PATCH').length, 1);
+    assert.equal(authCalls, 1);
+    assert.ok(client.gate.parkedSeconds() >= 89, 'historical Retry-After park is preserved');
+    assert.equal(client.gate.remainingHint, 0, 'remaining-budget header is recorded');
+  } finally { await fake.stop(); }
+});
+
 test('opted-in Build PATCH keeps explicit credential, rate-limit and redirect refusals definite', async () => {
   for (const [status, code] of [[401, 'ado_auth'], [429, 'ado_rate_limited'], [203, 'ado_auth'], [302, 'ado_auth']] as const) {
     const fake = await new FakeAdo().start();
