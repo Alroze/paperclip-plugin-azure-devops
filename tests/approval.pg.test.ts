@@ -753,6 +753,34 @@ ok('queueing a single Build policy without a selection still needs approval and 
   assert.equal(patches(), before + 1);
 });
 
+ok('approved Build PATCH with unreadable HTML success settles unknown once and requires a fresh check-first human card', async () => {
+  setMode({ mode: 'board' });
+  const { prId, args, queue, patches } = await buildQueuePR('ENG-451-html');
+  fake.evaluations.set(prId, [buildPolicy(41, 101)]);
+  const proposed = data(await queue({ configurationId: 41 }));
+  const card = h!.interactions.get(proposed.interactionId)!;
+  decide(card, { resolvedByUserId: 'board-user' });
+  fake.fail(/^PATCH .*policy\/evaluations\/build-41/, 200, 1, { 'content-type': 'text/html' }, '<html>proxy page</html>');
+
+  assert.equal(await settleApprovedActions(svc, run), 1);
+  assert.deepEqual(patches(), ['build-41']);
+  const saved = (await h!.pg.query<{ status: string; result: { error?: string } }>(`SELECT status,result FROM ${NS}.action WHERE id=$1`, [proposed.actionId]))[0]!;
+  assert.equal(saved.status, 'failed');
+  assert.equal(saved.result.error, 'outcome_unknown');
+  const notice = h!.issues.get(card.issueId)?.comments.at(-1) ?? '';
+  assert.match(notice, /unknown outcome.*cannot be confirmed or excluded/i);
+  assert.doesNotMatch(notice, /was applied|nothing was applied|was not applied/i);
+  assert.equal((await unknownOutcome(queue({ actionId: proposed.actionId }))).error, 'outcome_unknown');
+  assert.deepEqual(patches(), ['build-41'], 'replay does not send another PATCH');
+
+  const fresh = data(await queue({ configurationId: 41 }));
+  assert.notEqual(fresh.actionId, proposed.actionId);
+  assert.equal(fresh.status, 'awaiting_confirmation');
+  const freshCard = h!.interactions.get(fresh.interactionId)!;
+  assert.match(freshCard.prompt, /check Azure DevOps first/i);
+  assert.deepEqual(patches(), ['build-41'], 'fresh human card causes no write before approval');
+});
+
 ok('Build proposal requires a nonblank reason in board, approvers, both, and flag-off configurations', async () => {
   for (const [mode, enabled] of [['board', true], ['approvers', true], ['both', true], ['approvers', false]] as const) {
     setMode(approval({ mode, pipelineRunsByApprovers: enabled }));

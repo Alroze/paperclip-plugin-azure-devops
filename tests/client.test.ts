@@ -156,6 +156,36 @@ test('signed artifact downloads: default guard, no authorization header, no redi
   } finally { await fake.stop(); }
 });
 
+test('opted-in Build PATCH treats HTTP 200 HTML as an unknown reply, without retry or credential invalidation', async () => {
+  const fake = await new FakeAdo().start();
+  fake.clients.set('cid-a:author-pat', 'author-bot');
+  try {
+    fake.fail(/^PATCH .*policy\/evaluations\/build-1/, 200, 1, { 'content-type': 'text/html' }, '<html>proxy page</html>');
+    const client = new AdoClient('author', cfgFor(fake, 'entra'), { ...deps(fake), loginBase: fake.login });
+    const api = new AdoApi(client);
+    assert.equal(await api.requeuePolicyEvaluation(fake.project.id, 'build-1', undefined, true), undefined);
+    assert.equal(fake.calls.filter((c) => c.method === 'PATCH').length, 1);
+    assert.equal(fake.tokenIssued, 1);
+    await api.connectionData();
+    assert.equal(fake.tokenIssued, 1, 'HTML success inference did not invalidate the cached credential');
+
+    fake.fail(/^PATCH .*policy\/evaluations\/build-2/, 200, 1, { 'content-type': 'text/html' }, '<html>proxy page</html>');
+    await assert.rejects(() => api.requeuePolicyEvaluation(fake.project.id, 'build-2'), (e: unknown) => e instanceof AdoError && e.code === 'ado_auth', 'non-opted-in HTML behavior is unchanged');
+  } finally { await fake.stop(); }
+});
+
+test('opted-in Build PATCH keeps explicit credential, rate-limit and redirect refusals definite', async () => {
+  for (const [status, code] of [[401, 'ado_auth'], [429, 'ado_rate_limited'], [203, 'ado_auth'], [302, 'ado_auth']] as const) {
+    const fake = await new FakeAdo().start();
+    try {
+      fake.fail(/^PATCH .*policy\/evaluations\/build-1/, status, 1, status === 302 ? undefined : { 'content-type': 'text/html' }, status === 203 ? '<html>sign in</html>' : '<html>refused</html>');
+      const api = new AdoApi(new AdoClient('author', cfgFor(fake), deps(fake)));
+      await assert.rejects(() => api.requeuePolicyEvaluation(fake.project.id, 'build-1', undefined, true), (e: unknown) => e instanceof AdoError && e.code === code, `HTTP ${status} remains definite`);
+      assert.equal(fake.calls.filter((c) => c.method === 'PATCH').length, 1, `HTTP ${status} is not retried`);
+    } finally { await fake.stop(); }
+  }
+});
+
 test('unreadable reviewer PUT response retains prior error handling instead of Build-only unknown-reply opt-in', async () => {
   const fake = await new FakeAdo().start();
   try {
