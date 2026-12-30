@@ -13,7 +13,7 @@ const git = (repo: string) => `git/repositories/${enc(repo)}`;
 const list = <T>(r: unknown): T[] => (r && typeof r === 'object' && Array.isArray((r as { value?: unknown }).value) ? ((r as { value: T[] }).value) : []);
 
 export class AdoShapeError extends AdoError {
-  constructor() { super('ado_bad_request', 0, 'Unexpected Azure DevOps approval or build facts shape'); }
+  constructor(message = 'Unexpected Azure DevOps approval or build facts shape') { super('ado_bad_request', 0, message); }
 }
 const shape = (): never => { throw new AdoShapeError(); };
 const record = (v: unknown): Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : shape();
@@ -128,7 +128,8 @@ export class AdoApi {
     const seenIds = new Set<string>();
     const top = 100;
     for (let skip = 0; ; skip += top) {
-      const { data } = await this.c.request('GET', 'policy/evaluations', { project: projectId, apiVersion: '7.1-preview.1', query: { artifactId: `vstfs:///CodeReview/CodeReviewId/${projectId}/${prId}`, includeNotApplicable: true, '$top': top, '$skip': skip } });
+      const { data, headers } = await this.c.request('GET', 'policy/evaluations', { project: projectId, apiVersion: '7.1-preview.1', query: { artifactId: `vstfs:///CodeReview/CodeReviewId/${projectId}/${prId}`, includeNotApplicable: true, '$top': top, '$skip': skip } });
+      if (headers.get('x-ms-continuationtoken')) throw new AdoShapeError('Azure DevOps advertised continuation-token pagination, which this reader does not support');
       const page = strictValues(data);
       for (const row of page) {
         const evaluation = record(row);

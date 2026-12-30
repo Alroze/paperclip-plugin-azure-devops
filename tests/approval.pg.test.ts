@@ -959,6 +959,79 @@ ok('later policy pages require valid evaluation IDs before Board or human Build 
   }
 });
 
+ok('advertised continuation refuses Board and the final human-approved Build pre-send before PATCH', async () => {
+  setMode({ mode: 'board' });
+  const { prId } = await readyPr(nextKey(), 'alice/continuation-board');
+  const cfg = await svc.cfg(COMPANY);
+  const project = cfg.projects[0]!;
+  const statusType = { id: 'cbdc66da-9728-4af8-aada-9a5a32e4a226', displayName: 'Status' };
+  const writes = () => fake.calls.filter((c) => c.method === 'PATCH' && /policy\/evaluations\//.test(c.path)).length;
+  let boardReads = 0;
+  fake.extra = (method, path, query) => {
+    if (method !== 'GET' || !path.endsWith('/policy/evaluations') || !query.get('artifactId')?.endsWith(`/${prId}`)) return;
+    boardReads++;
+    return query.get('$skip') === '0'
+      ? { status: 200, body: { value: [{ evaluationId: 'E0', status: 'queued', configuration: { isEnabled: true, type: statusType } }] }, headers: { 'X-MS-ContinuationToken': 'unread-board-page' } }
+      : { status: 200, body: { value: [{ evaluationId: 'e0', status: 'queued', configuration: { isEnabled: true, type: statusType } }] } };
+  };
+  try {
+    await assert.rejects(svc.api(COMPANY, cfg, 'author').allPolicyEvaluations(project.projectId, prId), /advertised continuation-token pagination/);
+    assert.equal(boardReads, 1, 'the reader explicitly refuses continuation without reading the later page');
+    boardReads = 0;
+    const before = writes();
+    assert.deepEqual(await requeueBoardPolicyEvaluation(svc, COMPANY, cfg, project.name, project.projectId, prId, 'E0'), []);
+    assert.equal(boardReads, 1, 'Board explicitly refuses the advertised continuation without reading the dangerous later duplicate');
+    assert.equal(writes(), before, 'Board performs no PATCH');
+  } finally { fake.extra = null; }
+
+  const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
+  decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user' });
+  let buildReads = 0;
+  let finalPreSendReceivedIncompletePage = false;
+  fake.extra = (method, path, query) => {
+    if (method !== 'GET' || !path.endsWith('/policy/evaluations') || !query.get('artifactId')?.endsWith(`/${p.prId}`)) return;
+    buildReads++;
+    if (buildReads === 1) return { status: 200, body: { value: [buildPolicy(41, 101)] } };
+    if (buildReads === 2) {
+      finalPreSendReceivedIncompletePage = true;
+      return { status: 200, body: { value: [buildPolicy(41, 101)] }, headers: { 'X-MS-ContinuationToken': 'unread-build-page' } };
+    }
+    return { status: 200, body: { value: [{ ...buildPolicy(42, 102), evaluationId: 'build-41' }] } };
+  };
+  try {
+    const before = p.patches().length;
+    assert.equal((await p.queue({ actionId: p.actionId })).error, 'ado_bad_request');
+    assert.equal(buildReads, 2, 'proposal replay check is clean; final pre-send stops on its advertised continuation');
+    assert.equal(finalPreSendReceivedIncompletePage, true, 'the final pre-send received the short page with explicit continuation');
+    assert.equal(p.patches().length, before, 'the exact human-approved Build target is not PATCHed');
+  } finally { fake.extra = null; }
+});
+
+ok('Build final pre-send refuses malformed and case-insensitive duplicate later pages before PATCH', async () => {
+  for (const laterRow of [
+    { evaluationId: 'bad/id', status: 'queued', configuration: { isEnabled: true, type: { displayName: 'Build' } } },
+    { ...buildPolicy(42, 102), evaluationId: 'BUILD-41' },
+  ]) {
+    const p = await buildProposal(nextKey(), approval({ mode: 'board' }));
+    decide(await cardOf(p.actionId), { resolvedByUserId: 'board-user' });
+    const firstPage = [buildPolicy(41, 101), ...Array.from({ length: 99 }, (_, i) => buildPolicy(100 + i, 101))];
+    let listReads = 0;
+    fake.extra = (method, path, query) => {
+      if (method !== 'GET' || !path.endsWith('/policy/evaluations') || !query.get('artifactId')?.endsWith(`/${p.prId}`)) return;
+      listReads++;
+      if (listReads === 1 || listReads === 3) return { status: 200, body: { value: firstPage } };
+      if (listReads === 2) return { status: 200, body: { value: [{ evaluationId: 'later-valid', status: 'queued', configuration: { id: 900, isEnabled: true, settings: { buildDefinitionId: 900 }, type: { displayName: 'Build' } } }] } };
+      return { status: 200, body: { value: [laterRow] } };
+    };
+    try {
+      const before = p.patches().length;
+      assert.equal((await p.queue({ actionId: p.actionId })).error, 'ado_bad_request');
+      assert.equal(listReads, 4, 'one complete recheck followed by a complete final pre-send enumeration');
+      assert.equal(p.patches().length, before, 'malformed or case-insensitive duplicate later row prevents the approved write');
+    } finally { fake.extra = null; }
+  }
+});
+
 ok('exact Build repeats reuse the pending proposal and respect rejection across repository aliases and evaluation states', async () => {
   setMode({ mode: 'board' });
   const { pr, prId, queue, patches } = await buildQueuePR('ENG-456');
