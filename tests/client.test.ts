@@ -194,18 +194,46 @@ test('non-opted-in HTML policy PATCH, GET and reviewer PUT refuse after one requ
   }
 });
 
-test('non-opted-in HTML 429 preserves Retry-After parking and rate-limit handling without retry', async () => {
-  const fake = await new FakeAdo().start();
+test('non-opted-in HTML 429 uses credential handling before rate-limit handling and still records headers', async () => {
+  const cases = [
+    { method: 'PATCH' as const, role: 'author' as const, path: 'build/policy/evaluations/build-1', pattern: /^PATCH .*policy\/evaluations\/build-1/ },
+    { method: 'GET' as const, role: 'author' as const, path: 'git/repositories/r1/pullRequests/1/policy/evaluations', pattern: /^GET .*policy\/evaluations/ },
+    { method: 'PUT' as const, role: 'reviewer' as const, path: 'git/repositories/r1/pullRequests/1/reviewers/reviewer-bot', pattern: /^PUT .*reviewers\/reviewer-bot/ },
+  ];
+  for (const { method, role, path, pattern } of cases) {
+    const fake = await new FakeAdo().start();
+    try {
+      fake.fail(pattern, 429, 1, { 'content-type': 'text/html', 'retry-after': '2', 'x-ratelimit-remaining': '0' }, '<html>throttled</html>');
+      let authCalls = 0;
+      const client = new AdoClient(role, cfgFor(fake), { ...deps(fake), authHeader: async () => { authCalls++; return 'Bearer synthetic'; } });
+      await assert.rejects(() => client.request(method, path, { body: method === 'GET' ? undefined : {} }), (e: unknown) => e instanceof AdoError && e.code === 'ado_auth');
+      assert.equal(fake.calls.filter((c) => c.method === method).length, 1, `${method} sent once; GET did not retry`);
+      assert.equal(authCalls, 1);
+      assert.equal(client.gate.callsInWindow(), 1, 'response accounted before credential handling');
+      assert.equal(client.gate.remainingHint, 0, 'remaining-budget header is recorded');
+      assert.ok(client.gate.parkedSeconds() > 0, 'supplied Retry-After remains parked');
+    } finally { await fake.stop(); }
+  }
+
+  const noHeader = await new FakeAdo().start();
   try {
-    fake.fail(/^PATCH .*policy\/evaluations\/build-1/, 429, 1, { 'content-type': 'text/html', 'retry-after': '90', 'x-ratelimit-remaining': '0' }, '<html>throttled</html>');
-    let authCalls = 0;
-    const client = new AdoClient('author', cfgFor(fake), { ...deps(fake), authHeader: async () => { authCalls++; return 'Bearer synthetic'; } });
-    await assert.rejects(() => client.request('PATCH', 'build/policy/evaluations/build-1', { body: {} }), (e: unknown) => e instanceof AdoError && e.code === 'ado_rate_limited' && e.retryAfterSeconds === 90);
-    assert.equal(fake.calls.filter((c) => c.method === 'PATCH').length, 1);
-    assert.equal(authCalls, 1);
-    assert.ok(client.gate.parkedSeconds() >= 89, 'historical Retry-After park is preserved');
-    assert.equal(client.gate.remainingHint, 0, 'remaining-budget header is recorded');
-  } finally { await fake.stop(); }
+    noHeader.fail(/^PATCH .*policy\/evaluations\/build-1/, 429, 1, { 'content-type': 'text/html' }, '<html>throttled</html>');
+    const client = new AdoClient('author', cfgFor(noHeader), deps(noHeader));
+    await assert.rejects(() => client.request('PATCH', 'build/policy/evaluations/build-1', { body: {} }), (e: unknown) => e instanceof AdoError && e.code === 'ado_auth');
+    assert.equal(client.gate.parkedSeconds(), 0, 'credential handling does not add the rate-limit branch default park');
+    assert.equal(client.gate.callsInWindow(), 1);
+  } finally { await noHeader.stop(); }
+
+  const entra = await new FakeAdo().start();
+  entra.clients.set('cid-a:author-pat', 'author-bot');
+  try {
+    entra.fail(/^PATCH .*policy\/evaluations\/build-1/, 429, 1, { 'content-type': 'text/html' }, '<html>throttled</html>');
+    const api = new AdoApi(new AdoClient('author', cfgFor(entra, 'entra'), deps(entra)));
+    await assert.rejects(() => api.requeuePolicyEvaluation(entra.project.id, 'build-1'), (e: unknown) => e instanceof AdoError && e.code === 'ado_auth');
+    assert.equal(entra.tokenIssued, 1);
+    await api.connectionData();
+    assert.equal(entra.tokenIssued, 2, 'HTML 429 invalidates the cached Entra token');
+  } finally { await entra.stop(); }
 });
 
 test('opted-in Build PATCH keeps explicit credential, rate-limit and redirect refusals definite', async () => {
