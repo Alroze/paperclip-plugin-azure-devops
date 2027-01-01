@@ -183,6 +183,7 @@ export function AzureWorkPage({ context }: PluginPageProps) {
   const [repo, setRepo] = useState('');
   const [prF, setPrF] = useState('all');
   const [bF, setBF] = useState('all');
+  const [view, setView] = useState<'prs' | 'runs'>(() => (typeof window !== 'undefined' && window.location.hash === '#runs' ? 'runs' : 'prs'));
   const d = q.data;
   const prs = d ? d.prs.filter((p) => (!repo || p.repository === repo) && (PR_FILTERS.find((f) => f[0] === prF)?.[2](p) ?? true)) : [];
   const builds = d ? d.builds.filter((b) => (!repo || b.pr?.repository === repo) && (BUILD_FILTERS.find((f) => f[0] === bF)?.[2](b) ?? true)) : [];
@@ -207,10 +208,17 @@ export function AzureWorkPage({ context }: PluginPageProps) {
               {d.truncated ? <p className="hint">Showing the newest {d.prs.length} pull requests and {d.builds.length} runs.</p> : null}
               <div className="filters">
                 <label>Repository<select value={repo} onChange={(e) => setRepo(e.target.value)}><option value="">All repositories</option>{d.repositories.map((r) => <option key={r} value={r}>{r}</option>)}</select></label>
-                <label>Pull requests<select value={prF} onChange={(e) => setPrF(e.target.value)}>{PR_FILTERS.map((f) => <option key={f[0]} value={f[0]}>{f[1]}</option>)}</select></label>
-                <label>Pipeline runs<select value={bF} onChange={(e) => setBF(e.target.value)}>{BUILD_FILTERS.map((f) => <option key={f[0]} value={f[0]}>{f[1]}</option>)}</select></label>
+                {view === 'prs'
+                  ? <label>Pull requests<select value={prF} onChange={(e) => setPrF(e.target.value)}>{PR_FILTERS.map((f) => <option key={f[0]} value={f[0]}>{f[1]}</option>)}</select></label>
+                  : <label>Pipeline runs<select value={bF} onChange={(e) => setBF(e.target.value)}>{BUILD_FILTERS.map((f) => <option key={f[0]} value={f[0]}>{f[1]}</option>)}</select></label>}
               </div>
-              <section className="card" aria-labelledby="ado-open-h"><h3 id="ado-open-h">Open pull requests ({prs.length})</h3>
+              <div className="tabs" role="tablist" aria-label="Azure DevOps views"
+                onKeyDown={(e) => { if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return; e.preventDefault(); const n = view === 'prs' ? 'runs' : 'prs'; setView(n); document.getElementById(`ado-view-${n}`)?.focus(); }}>
+                <button type="button" role="tab" id="ado-view-prs" className="tab" aria-selected={view === 'prs'} aria-controls="ado-view-panel" tabIndex={view === 'prs' ? 0 : -1} onClick={() => setView('prs')}>Pull requests ({prs.length})</button>
+                <button type="button" role="tab" id="ado-view-runs" className="tab" aria-selected={view === 'runs'} aria-controls="ado-view-panel" tabIndex={view === 'runs' ? 0 : -1} onClick={() => setView('runs')}>Pipeline runs, 24 h ({builds.length})</button>
+              </div>
+              <div role="tabpanel" id="ado-view-panel" aria-labelledby={`ado-view-${view}`}>
+              {view === 'prs' && <section className="card" aria-labelledby="ado-open-h"><h3 id="ado-open-h">Open pull requests ({prs.length})</h3>
                 {prs.length === 0 ? <p className="muted">No open pull request matches.</p> : (
                   <div className="scroll" tabIndex={0} style={{ maxHeight: 520 }}><table>
                     <thead><tr><th scope="col">Pull request</th><th scope="col">Task</th><th scope="col">Status</th><th scope="col">Checks</th><th scope="col">Reviewers</th><th scope="col" className="num">Age</th></tr></thead>
@@ -224,10 +232,11 @@ export function AzureWorkPage({ context }: PluginPageProps) {
                         <td className="num">{age(p.updatedAt, d.generatedAt)}</td>
                       </tr>))}
                     </tbody></table></div>)}
-              </section>
-              <section className="card" aria-labelledby="ado-runs-h"><h3 id="ado-runs-h">Pipeline runs, last 24 hours ({builds.length})</h3>
+              </section>}
+              {view === 'runs' && <section className="card" aria-labelledby="ado-runs-h"><h3 id="ado-runs-h">Pipeline runs, last 24 hours ({builds.length})</h3>
                 {builds.length === 0 ? <p className="muted">No pipeline run matches.</p> : <BuildsTable builds={builds} withTask />}
-              </section>
+              </section>}
+              </div>
             </>)}
         </main>
       </div>

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.19.1
+
+- **The Azure DevOps page has tabs:** Pull requests and Pipeline runs (24 h), each with its count. The tiles and the repository filter stay above the tabs, and each tab shows only its own filter. A `#runs` link opens the pipeline runs.
+
 ## 0.19.0
 
 - Task side panel tab: the existing "Azure DevOps" issue tab now opens in the task side panel (`taskSidePanel`, with the board route `GET /issues/:entityId/ado-available`, offered for every task the plugin can read). It shows the task's linked pull requests (status, branches, reviewers and votes, checks, merge status, last update, link to Azure DevOps) and the pipeline runs for them and for builds linked to the task (pipeline, build number, result, queued, started, finished, duration, link), newest first, with an empty state and plain-language errors. It refreshes every 25 s only while the browser tab is visible. Read only; the existing "Link" box stays.

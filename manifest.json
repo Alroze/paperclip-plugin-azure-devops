@@ -1,7 +1,7 @@
 {
   "id": "mzaferyahsi.azure-devops",
   "apiVersion": 1,
-  "version": "0.19.0",
+  "version": "0.19.1",
   "displayName": "Azure DevOps",
   "description": "Azure DevOps pull requests, work items and builds as first-class citizens: live link chips, task tab and left-menu page of pull requests and pipelines, brokered agent tools, webhooks and a reconciler.",
   "author": "mzaferyahsi",
