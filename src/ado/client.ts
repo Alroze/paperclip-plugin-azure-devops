@@ -142,7 +142,7 @@ export class AdoClient {
    * One REST call. Retries only idempotent transient failures, at most twice, honouring Retry-After.
    * `noRetry` turns every transport retry off: a caller that writes state (the automatic reviewer vote) must re-read and reconcile itself.
    */
-  async request<T = unknown>(method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', path: string, opts: { query?: Record<string, string | number | boolean | undefined>; body?: unknown; contentType?: string; apiVersion?: string; project?: string; etag?: string; allowNotModified?: boolean; baseUrl?: string; raw?: boolean; accept?: string; noRetry?: boolean; beforeSend?: () => Promise<void>; bytes?: boolean; /** A POST that only reads (a query or a preview). */ readOnly?: boolean } = {}): Promise<{ status: number; data: T; etag: string | null; headers: Headers }> {
+  async request<T = unknown>(method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', path: string, opts: { query?: Record<string, string | number | boolean | undefined>; body?: unknown; contentType?: string; apiVersion?: string; project?: string; etag?: string; allowNotModified?: boolean; baseUrl?: string; raw?: boolean; accept?: string; noRetry?: boolean; beforeSend?: () => Promise<void>; bytes?: boolean; /** A response body read failure after an acknowledged Build evaluation PATCH means the write outcome is unknown. */ allowUnreadableWriteReply?: boolean; /** A POST that only reads (a query or a preview). */ readOnly?: boolean } = {}): Promise<{ status: number; data: T; etag: string | null; headers: Headers }> {
     const parked = this.gate.parkedSeconds();
     if (parked > 0) throw new AdoError('ado_rate_limited', 429, `identity ${this.role} is parked`, parked);
     const base = opts.baseUrl ?? this.orgBase;
@@ -174,7 +174,8 @@ export class AdoClient {
       this.gate.record(res.headers);
       if (res.status === 304 && opts.allowNotModified) return { status: 304, data: undefined as T, etag: opts.etag ?? null, headers: res.headers };
       // ADO answers a bad credential with 401, or with a 203/3xx sign-in page. Never follow it.
-      if (res.status === 401 || res.status === 203 || res.status >= 300 && res.status < 400 || (!opts.raw && (res.headers.get('content-type') ?? '').includes('text/html') && res.status < 500 && res.status !== 408)) {
+      const unreadableReplyOptIn = opts.allowUnreadableWriteReply && method === 'PATCH' && (res.status === 200 || res.status === 429);
+      if (res.status === 401 || res.status === 203 || res.status >= 300 && res.status < 400 || (!opts.raw && !unreadableReplyOptIn && (res.headers.get('content-type') ?? '').includes('text/html') && res.status < 500 && res.status !== 408)) {
         if (this.deps.authHeader || this.identity.kind === 'entra') this.invalidateToken();
         throw new AdoError('ado_auth', 401, `${this.role}: Azure DevOps rejected the credential`);
       }
@@ -191,7 +192,15 @@ export class AdoClient {
       let text: string | null = null;
       let data: unknown = undefined;
       if (opts.bytes) data = Buffer.from(await res.arrayBuffer());
-      else { text = await res.text(); if (opts.raw) data = text; else if (text) { try { data = JSON.parse(text); } catch { data = undefined; } } }
+      else {
+        try { text = await res.text(); }
+        catch (e) {
+          if (!opts.allowUnreadableWriteReply) throw e;
+          text = null;
+        }
+        if (opts.raw) data = text;
+        else if (text) { try { data = JSON.parse(text); } catch { data = undefined; } }
+      }
       if (this.role === 'admin' && res.status >= 400) {
         const code = res.status === 403 || res.status === 404 ? 'not_found_or_forbidden' : res.status === 409 ? 'ado_conflict' : 'ado_bad_request';
         throw new AdoError(code, res.status, `admin: Azure DevOps returned HTTP ${res.status}`);

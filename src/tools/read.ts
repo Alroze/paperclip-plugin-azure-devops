@@ -1,15 +1,37 @@
 // Read tools (class R). Free text is omitted unless asked for and always fenced as untrusted data.
 import { failureExcerpt, failureWeight, prChipStatus, wiChipStatus, type PrSnapshot } from '../ado/model.ts';
+import type { AdoApi } from '../ado/api.ts';
 import { neutralize, untrusted } from '../sanitize.ts';
 import { NS } from '../namespace.ts';
 import type { Service } from '../service.ts';
-import { resolvePrTarget, ToolError, workProductStep, type RunCtx, type ToolOut } from './common.ts';
+import { requireRepo, resolvePrTarget, ToolError, workProductStep, type RunCtx, type ToolOut } from './common.ts';
 
 type A = Record<string, unknown>;
 const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? Math.trunc(v) : undefined);
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
 const bool = (v: unknown): boolean => v === true;
 const short = (s: string, n = 120): string => neutralize(s.replace(/\s+/g, ' ').slice(0, n));
+export const positiveId = (v: unknown): number | null => typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : null;
+export const buildEvaluationState = (v: unknown): string | undefined => typeof v === 'string' ? ['queued', 'running', 'approved', 'rejected', 'broken', 'notApplicable'].find((state) => state.toLowerCase() === v.toLowerCase()) : undefined;
+
+export async function readBuildEvaluations(api: AdoApi, projectId: string, repo: string, prId: number) {
+  const rows = await api.allPolicyEvaluations(projectId, prId);
+  const { data: pr } = await api.getPr(projectId, repo, prId);
+  const repoId = str(pr.repository?.id);
+  if (pr.pullRequestId !== prId || str(pr.repository?.project?.id)?.toLowerCase() !== projectId.toLowerCase() || !repoId
+    || ![repoId, str(pr.repository?.name)].some((value) => value?.toLowerCase() === repo.toLowerCase())) {
+    throw new ToolError('not_ready', 'The pull request repository and project could not be confirmed');
+  }
+  const evaluations = rows.filter((row) => row.configuration?.type?.displayName === 'Build').map((row) => ({
+    evaluationId: typeof row.evaluationId === 'string' && /^[a-z0-9_-]{1,100}$/i.test(row.evaluationId) ? row.evaluationId : null,
+    configurationId: positiveId(row.configuration?.id),
+    buildDefinitionId: positiveId(row.configuration?.settings?.buildDefinitionId),
+    revision: positiveId(row.configuration?.revision),
+    enabled: typeof row.configuration?.isEnabled === 'boolean' ? row.configuration.isEnabled : null,
+    state: buildEvaluationState(row.status) ?? 'unknown',
+  }));
+  return { pr, repoId, evaluations, evaluationIds: rows.map((row) => typeof row.evaluationId === 'string' ? row.evaluationId.toLowerCase() : null) };
+}
 
 export function prView(s: PrSnapshot, requireReview: boolean) {
   const chip = prChipStatus(s, requireReview);
@@ -189,5 +211,13 @@ export function makeReadTools(svc: Service) {
     return { content: `Work item ${id} (${snap.type}) is ${snap.state}.`, data };
   }
 
-  return { ado_health: health, ado_link_list: linkList, ado_pr_get: prGet, ado_pr_find: prFind, ado_pr_files: prFiles, ado_pr_file_read: prFileRead, ado_pr_threads_get: prThreads, ado_pipeline_run_get: pipelineRunGet, ado_work_item_get: workItemGet };
+  async function prBuildEvaluations(a: A, run: RunCtx): Promise<ToolOut> {
+    const cfg = await svc.cfg(run.companyId);
+    const { project, repo } = await requireRepo(svc, run.companyId, cfg, { repository: str(a.repository), project: str(a.project) });
+    const prId = positiveId(a.prId); if (!prId) throw new ToolError('bad_request', 'prId is required');
+    const { pr, evaluations } = await svc.read(run.companyId, cfg, (api) => readBuildEvaluations(api, project.projectId, repo, prId));
+    return { content: `${evaluations.length} Build policy evaluation(s) on !${prId}.`, data: { prId, project: project.name, repository: pr.repository?.name ?? repo, headCommit: pr.lastMergeSourceCommit?.commitId ?? null, evaluations } };
+  }
+
+  return { ado_health: health, ado_link_list: linkList, ado_pr_get: prGet, ado_pr_build_evaluations_list: prBuildEvaluations, ado_pr_find: prFind, ado_pr_files: prFiles, ado_pr_file_read: prFileRead, ado_pr_threads_get: prThreads, ado_pipeline_run_get: pipelineRunGet, ado_work_item_get: workItemGet };
 }

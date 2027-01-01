@@ -260,8 +260,9 @@ export class Service {
 
   /**
    * A Build policy can sit "queued" with no build on the head (its pipeline was disabled when the pull request opened, or the queue event was lost),
-   * and then nothing merges. When the same head still shows that 8 minutes after the first look that saw it (see stuckClock), ask Azure DevOps to
-   * evaluate it again. That only queues the policy's own validation build on the unchanged head, so reviews stay valid. At most once per policy, head and hour.
+   * and then nothing merges. When the same head still shows that 8 minutes after the first look that saw it (see stuckClock), the stuck evaluation is
+   * detected and logged: automatic Build recovery is detection-only, no provider retry happens without an authenticated human approving the exact target.
+   * At most once per policy, head and hour.
    */
   private async healStuckBuildPolicies(companyId: string, cfg: Config, project: ProjectConfig, snap: PrSnapshot): Promise<void> {
     const due = await this.stuckClock(companyId, 'buildstuck', snap, (p) => (p.noBuild === true || p.staleBuild === true) && p.blocking);
@@ -269,8 +270,7 @@ export class Service {
       if (!p.evaluationId || !due.includes(p.evaluationId)) continue;
       const key = `policyheal:${p.evaluationId}:${snap.lastMergeSourceCommit}:${Math.floor(this.host.now() / 3600_000)}`;
       if (!(await this.store.once(companyId, key, new Date(this.host.now()).toISOString()))) continue;
-      try { await this.read(companyId, cfg, (api) => api.requeuePolicyEvaluation(project.projectId, p.evaluationId!)); this.host.log.info(p.staleBuild ? 'requeued a build policy whose build was for an older commit' : 'requeued a build policy that had no build', { pr: snap.prId, repo: snap.repoName }); this.host.metric('ado.policy.requeued', 1, { company: companyId }); }
-      catch (e) { this.host.log.warn('could not requeue a build policy', { pr: snap.prId, error: String((e as Error)?.message ?? e).slice(0, 160) }); }
+      this.host.log.info('detected a stuck Build policy, no automatic retry: a person must approve its exact target on the issue', { pr: snap.prId, repo: snap.repoName, evaluationId: p.evaluationId, staleBuild: p.staleBuild });
     }
   }
 

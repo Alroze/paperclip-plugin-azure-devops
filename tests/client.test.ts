@@ -156,6 +156,113 @@ test('signed artifact downloads: default guard, no authorization header, no redi
   } finally { await fake.stop(); }
 });
 
+test('opted-in Build PATCH treats HTTP 200 HTML as an unknown reply, without retry or credential invalidation', async () => {
+  const fake = await new FakeAdo().start();
+  fake.clients.set('cid-a:author-pat', 'author-bot');
+  try {
+    fake.fail(/^PATCH .*policy\/evaluations\/build-1/, 200, 1, { 'content-type': 'text/html' }, '<html>proxy page</html>');
+    const client = new AdoClient('author', cfgFor(fake, 'entra'), { ...deps(fake), loginBase: fake.login });
+    const api = new AdoApi(client);
+    assert.equal(await api.requeuePolicyEvaluation(fake.project.id, 'build-1', undefined, true), undefined);
+    assert.equal(fake.calls.filter((c) => c.method === 'PATCH').length, 1);
+    assert.equal(fake.tokenIssued, 1);
+    await api.connectionData();
+    assert.equal(fake.tokenIssued, 1, 'HTML success inference did not invalidate the cached credential');
+
+    fake.fail(/^PATCH .*policy\/evaluations\/build-2/, 200, 1, { 'content-type': 'text/html' }, '<html>proxy page</html>');
+    await assert.rejects(() => api.requeuePolicyEvaluation(fake.project.id, 'build-2'), (e: unknown) => e instanceof AdoError && e.code === 'ado_auth', 'non-opted-in HTML behavior is unchanged');
+  } finally { await fake.stop(); }
+});
+
+test('non-opted-in HTML policy PATCH, GET and reviewer PUT refuse after one request with normal header accounting', async () => {
+  const cases = [
+    { method: 'PATCH' as const, path: 'build/policy/evaluations/build-1', pattern: /^PATCH .*policy\/evaluations\/build-1/ },
+    { method: 'GET' as const, path: 'git/repositories/r1/pullRequests/1/policy/evaluations', pattern: /^GET .*policy\/evaluations/ },
+    { method: 'PUT' as const, role: 'reviewer' as const, path: 'git/repositories/r1/pullRequests/1/reviewers/reviewer-bot', pattern: /^PUT .*reviewers\/reviewer-bot/ },
+  ];
+  for (const { method, path, pattern, role = 'author' } of cases) {
+    const fake = await new FakeAdo().start();
+    try {
+      fake.fail(pattern, 200, 1, { 'content-type': 'text/html' }, '<html>proxy page</html>');
+      let authCalls = 0;
+      const client = new AdoClient(role, cfgFor(fake), { ...deps(fake), authHeader: async () => { authCalls++; return 'Bearer synthetic'; } });
+      await assert.rejects(() => client.request(method, path, { body: method === 'GET' ? undefined : {} }), (e: unknown) => e instanceof AdoError && e.code === 'ado_auth');
+      assert.equal(fake.calls.filter((c) => c.method === method).length, 1, `${method} sent once`);
+      assert.equal(authCalls, 1, `${method} resolved credentials once`);
+      assert.equal(client.gate.parkedSeconds(), 0, `${method} without rate headers does not park`);
+    } finally { await fake.stop(); }
+  }
+});
+
+test('non-opted-in HTML 429 uses credential handling before rate-limit handling and still records headers', async () => {
+  const cases = [
+    { method: 'PATCH' as const, role: 'author' as const, path: 'build/policy/evaluations/build-1', pattern: /^PATCH .*policy\/evaluations\/build-1/ },
+    { method: 'GET' as const, role: 'author' as const, path: 'git/repositories/r1/pullRequests/1/policy/evaluations', pattern: /^GET .*policy\/evaluations/ },
+    { method: 'PUT' as const, role: 'reviewer' as const, path: 'git/repositories/r1/pullRequests/1/reviewers/reviewer-bot', pattern: /^PUT .*reviewers\/reviewer-bot/ },
+  ];
+  for (const { method, role, path, pattern } of cases) {
+    const fake = await new FakeAdo().start();
+    try {
+      fake.fail(pattern, 429, 1, { 'content-type': 'text/html', 'retry-after': '2', 'x-ratelimit-remaining': '0' }, '<html>throttled</html>');
+      let authCalls = 0;
+      const client = new AdoClient(role, cfgFor(fake), { ...deps(fake), authHeader: async () => { authCalls++; return 'Bearer synthetic'; } });
+      await assert.rejects(() => client.request(method, path, { body: method === 'GET' ? undefined : {} }), (e: unknown) => e instanceof AdoError && e.code === 'ado_auth');
+      assert.equal(fake.calls.filter((c) => c.method === method).length, 1, `${method} sent once; GET did not retry`);
+      assert.equal(authCalls, 1);
+      assert.equal(client.gate.callsInWindow(), 1, 'response accounted before credential handling');
+      assert.equal(client.gate.remainingHint, 0, 'remaining-budget header is recorded');
+      assert.ok(client.gate.parkedSeconds() > 0, 'supplied Retry-After remains parked');
+    } finally { await fake.stop(); }
+  }
+
+  const noHeader = await new FakeAdo().start();
+  try {
+    noHeader.fail(/^PATCH .*policy\/evaluations\/build-1/, 429, 1, { 'content-type': 'text/html' }, '<html>throttled</html>');
+    const client = new AdoClient('author', cfgFor(noHeader), deps(noHeader));
+    await assert.rejects(() => client.request('PATCH', 'build/policy/evaluations/build-1', { body: {} }), (e: unknown) => e instanceof AdoError && e.code === 'ado_auth');
+    assert.equal(client.gate.parkedSeconds(), 0, 'credential handling does not add the rate-limit branch default park');
+    assert.equal(client.gate.callsInWindow(), 1);
+  } finally { await noHeader.stop(); }
+
+  const entra = await new FakeAdo().start();
+  entra.clients.set('cid-a:author-pat', 'author-bot');
+  try {
+    entra.fail(/^PATCH .*policy\/evaluations\/build-1/, 429, 1, { 'content-type': 'text/html' }, '<html>throttled</html>');
+    const api = new AdoApi(new AdoClient('author', cfgFor(entra, 'entra'), deps(entra)));
+    await assert.rejects(() => api.requeuePolicyEvaluation(entra.project.id, 'build-1'), (e: unknown) => e instanceof AdoError && e.code === 'ado_auth');
+    assert.equal(entra.tokenIssued, 1);
+    await api.connectionData();
+    assert.equal(entra.tokenIssued, 2, 'HTML 429 invalidates the cached Entra token');
+  } finally { await entra.stop(); }
+});
+
+test('opted-in Build PATCH keeps explicit credential, rate-limit and redirect refusals definite', async () => {
+  for (const [status, code] of [[401, 'ado_auth'], [429, 'ado_rate_limited'], [203, 'ado_auth'], [302, 'ado_auth']] as const) {
+    const fake = await new FakeAdo().start();
+    try {
+      fake.fail(/^PATCH .*policy\/evaluations\/build-1/, status, 1, status === 302 ? undefined : { 'content-type': 'text/html' }, status === 203 ? '<html>sign in</html>' : '<html>refused</html>');
+      const api = new AdoApi(new AdoClient('author', cfgFor(fake), deps(fake)));
+      await assert.rejects(() => api.requeuePolicyEvaluation(fake.project.id, 'build-1', undefined, true), (e: unknown) => e instanceof AdoError && e.code === code, `HTTP ${status} remains definite`);
+      assert.equal(fake.calls.filter((c) => c.method === 'PATCH').length, 1, `HTTP ${status} is not retried`);
+    } finally { await fake.stop(); }
+  }
+});
+
+test('unreadable reviewer PUT response retains prior error handling instead of Build-only unknown-reply opt-in', async () => {
+  const fake = await new FakeAdo().start();
+  try {
+    const client = new AdoClient('reviewer', cfgFor(fake), {
+      ...deps(fake),
+      fetch: async () => new Response(new ReadableStream<Uint8Array>({ start(controller) { controller.error(new Error('synthetic body-read failure')); } }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    });
+    const out = async () => {
+      try { await client.request('PUT', 'git/repositories/r1/pullRequests/1/reviewers/reviewer-bot', { body: { vote: 10 } }); return {}; }
+      catch (e) { return { error: (e as Error).message }; }
+    };
+    await assert.rejects(() => trackWrites(true, out), (e: unknown) => e instanceof UnknownWriteOutcome, 'reviewer writes still cannot report success on a body-read failure');
+  } finally { await fake.stop(); }
+});
+
 test('HTML 502 write: ado_unavailable, claim stays open -> UnknownWriteOutcome', async () => {
   const toolOut = async (p: Promise<unknown>): Promise<{ error?: string }> => {
     try { await p; return {}; } catch (e) { return { error: (e as AdoError).code }; }

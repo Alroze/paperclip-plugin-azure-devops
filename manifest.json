@@ -1340,6 +1340,34 @@
       }
     },
     {
+      "name": "ado_pr_build_evaluations_list",
+      "displayName": "List PR Build evaluations",
+      "description": "Read the Build policy configuration IDs, build definition IDs and evaluation states for a PR, including disabled and non-applicable rows. No build is queued.",
+      "parametersSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "prId": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Pull request id."
+          },
+          "repository": {
+            "type": "string",
+            "description": "Repository name or id."
+          },
+          "project": {
+            "type": "string",
+            "description": "Project; optional if only one is configured."
+          }
+        },
+        "required": [
+          "prId",
+          "repository"
+        ]
+      }
+    },
+    {
       "name": "ado_pr_find",
       "displayName": "Find pull requests",
       "description": "List pull requests of a repository, optionally for one source branch.",
@@ -2053,7 +2081,7 @@
     {
       "name": "ado_pr_policy_queue_apply",
       "displayName": "Queue build policy",
-      "description": "Queue the Build policy of a PR on its current head (the Queue button), for a manual-queue or stale policy. Always approved first (two phases, like ado_pipeline_run_create); give a reason. No actionId PROPOSES, bound to the head commit; with actionId it only CHECKS or REPLAYS. Build: changes no policy, vote or merge. With policy=reviewers it zeroes and restores the reviewer identity's own 5 or 10 vote on the head (never another reviewer's; refused without it), then asks Azure DevOps to re-evaluate the Minimum number of reviewers policy that stays queued.",
+      "description": "Queue one Build policy of a PR on its current head (the Queue button). Use ado_pr_build_evaluations_list to select its configurationId. Omit configurationId only if the PR has one enabled, applicable Build evaluation and no other Build rows. Always approved first; give a reason. No actionId PROPOSES, bound to the exact head and target; with actionId it only CHECKS or REPLAYS. Build: changes no policy, vote or merge. With policy=reviewers it zeroes and restores the reviewer identity's own 5 or 10 vote on the head (never another reviewer's; refused without it), then asks Azure DevOps to re-evaluate the Minimum number of reviewers policy that stays queued.",
       "parametersSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -2079,6 +2107,11 @@
             ],
             "default": "build",
             "description": "'reviewers' zeroes and restores the reviewer identity's own 5 or 10 vote on the head, then re-evaluates a pending Minimum number of reviewers policy that stays queued after the votes."
+          },
+          "configurationId": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Build policy configuration ID, not a build definition ID."
           },
           "reason": {
             "type": "string",

@@ -14,7 +14,7 @@ export interface AdoPullRequest {
 }
 export interface AdoPolicyEvaluation {
   evaluationId?: string; status?: string; context?: { buildId?: number; [key: string]: unknown };
-  configuration?: { isBlocking?: boolean; isEnabled?: boolean; type?: { displayName?: string; id?: string }; settings?: Record<string, unknown> };
+  configuration?: { id?: number; revision?: number; isBlocking?: boolean; isEnabled?: boolean; type?: { displayName?: string; id?: string }; settings?: Record<string, unknown> };
 }
 export interface AdoBuild { id: number; status?: string; result?: string; sourceBranch?: string; sourceVersion?: string; reason?: string; finishTime?: string; queueTime?: string; startTime?: string; buildNumber?: string; definition?: { id?: number; name?: string }; _links?: { web?: { href?: string } }; project?: { id?: string; name?: string } }
 export interface AdoWorkItem { id: number; rev?: number; fields?: Record<string, unknown>; relations?: Array<{ rel?: string; url?: string; attributes?: Record<string, unknown> }>; url?: string }

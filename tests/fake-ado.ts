@@ -41,6 +41,7 @@ export class FakeAdo {
     for (const pr of this.prs.values()) if (pr.completionQueueTime && pr.status === 'active') { pr.status = 'completed'; pr.lastMergeCommit = { commitId: 'c'.repeat(40) }; delete pr.completionQueueTime; }
   }
   evaluations = new Map<number, Array<{ status: string; configuration: { isBlocking: boolean; isEnabled: boolean; type: { displayName: string } }; context?: Record<string, unknown> }>>();
+  policyEvaluationPages: Map<number, Array<unknown>> | null = null;
   /**
    * Test hooks for GET .../pushes (the newest push to the ref asked for). `lastPusherId` is its pusher, null = no push listed. `lastPushHead` is the commit
    * it set the ref to (default: the head of the pull request on that ref). `lastPushRefUpdates` replaces its ref updates (default: that one ref update;
@@ -81,7 +82,11 @@ export class FakeAdo {
   forceCheckFlag?: boolean;
   /** Test hook: answer a request before the built-in routes (used by the release bundle adapter test). */
   extra: ((method: string, path: string, query: URLSearchParams, body: unknown, who: string) =>
-    { status: number; body?: unknown } | undefined | Promise<{ status: number; body?: unknown } | undefined>) | null = null;
+    { status: number; body?: unknown; headers?: Record<string, string> } | undefined | Promise<{ status: number; body?: unknown; headers?: Record<string, string> } | undefined>) | null = null;
+  /** Test hook: the next N policy/evaluations PATCH responses drop the connection before the body, simulating a failed body read after 2xx headers. */
+  bodyReadFailures = 0;
+  /** Test hook: apply the exact Build evaluation PATCH, then drop its 2xx response body. */
+  bodyReadFailureApplies = true;
   validPats = new Set<string>(['author-pat', 'reviewer-pat']);
   clients = new Map<string, string>(); // clientId:secret -> identity id
   tokens = new Map<string, string>(); // access token -> identity id
@@ -155,7 +160,8 @@ export class FakeAdo {
     if (!who) { res.statusCode = 203; res.setHeader('content-type', 'text/html'); return void res.end('<html>sign in</html>'); }
 
     const p = path.replace(new RegExp(`^/${this.org}`), '');
-    if (this.extra) { const r = await this.extra(req.method ?? 'GET', p, url.searchParams, body, who); if (r !== undefined) return send(r.status, r.body); }
+    if (this.extra) { const r = await this.extra(req.method ?? 'GET', p, url.searchParams, body, who); if (r !== undefined) return send(r.status, r.body, r.headers); }
+    if (this.bodyReadFailures > 0 && req.method === 'PATCH' && /policy\/evaluations\//.test(p)) { this.bodyReadFailures--; if (!this.bodyReadFailureApplies) return void res.writeHead(200, { 'content-type': 'application/json' }).end(); res.writeHead(200, { 'content-type': 'application/json' }); res.write('{"incomplete'); setImmediate(() => { try { res.socket?.destroy(); } catch {} }); return; }
     if (p === '/_apis/connectionData') return send(200, { authenticatedUser: { id: who, providerDisplayName: who === 'author-bot' ? 'Paperclip Author' : 'Paperclip Reviewer' } });
     if (p === '/_apis/projects') return send(200, { count: 1, value: [{ id: this.project.id, name: this.project.name, state: 'wellFormed' }] });
     let g: RegExpExecArray | null;
@@ -265,7 +271,9 @@ export class FakeAdo {
     if ((g = /^(?:\/[^/]+)?\/_apis\/policy\/evaluations\/([^/]+)$/.exec(p)) && req.method === 'PATCH') return send(200, { evaluationId: g[1], status: 'queued' });
     if ((g = /^(?:\/[^/]+)?\/_apis\/policy\/evaluations$/.exec(p))) {
       const art = url.searchParams.get('artifactId') ?? ''; const id = Number(art.split('/').pop());
-      return send(200, { value: (this.evaluations.get(id) ?? []).map((e, i) => ({ evaluationId: `e${i}`, ...e })) });
+      const rows = this.policyEvaluationPages?.get(id) ?? (this.evaluations.get(id) ?? []).map((e, i) => ({ evaluationId: `e${i}`, ...e }));
+      const skip = Number(url.searchParams.get('$skip') ?? 0), top = Number(url.searchParams.get('$top') ?? rows.length);
+      return send(200, { value: rows.slice(skip, skip + top) });
     }
     if ((g = /^\/[^/]+\/_apis\/git\/repositories\/([^/]+)\/items$/.exec(p)) && !url.searchParams.get('scopePath')) { const f = this.files.get(url.searchParams.get('path') ?? ''); if (f === undefined) return send(404, { message: 'no file' }); if ((url.searchParams.get('path') ?? '').endsWith('.html')) { res.statusCode = 200; res.setHeader('content-type', 'text/html'); return void res.end(f); } return send(200, f); }
     if ((g = /^\/[^/]+\/_apis\/build\/builds\/(\d+)$/.exec(p)) && req.method === 'PATCH') { const b = this.builds.get(Number(g[1])); if (!b) return send(404, { message: 'no build' }); if ((body as { status?: string }).status === 'cancelling') b.status = 'cancelling'; return send(200, b); }

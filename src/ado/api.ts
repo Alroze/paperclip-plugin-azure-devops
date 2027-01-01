@@ -13,7 +13,7 @@ const git = (repo: string) => `git/repositories/${enc(repo)}`;
 const list = <T>(r: unknown): T[] => (r && typeof r === 'object' && Array.isArray((r as { value?: unknown }).value) ? ((r as { value: T[] }).value) : []);
 
 export class AdoShapeError extends AdoError {
-  constructor() { super('ado_bad_request', 0, 'Unexpected Azure DevOps approval or build facts shape'); }
+  constructor(message = 'Unexpected Azure DevOps approval or build facts shape') { super('ado_bad_request', 0, message); }
 }
 const shape = (): never => { throw new AdoShapeError(); };
 const record = (v: unknown): Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : shape();
@@ -123,9 +123,31 @@ export class AdoApi {
   async policyEvaluations(project: string, projectId: string, prId: number): Promise<AdoPolicyEvaluation[]> {
     return list<AdoPolicyEvaluation>(await this.c.get('policy/evaluations', { artifactId: `vstfs:///CodeReview/CodeReviewId/${projectId}/${prId}` }, project, { apiVersion: '7.1-preview.1' }));
   }
+  async allPolicyEvaluations(projectId: string, prId: number): Promise<AdoPolicyEvaluation[]> {
+    const rows: AdoPolicyEvaluation[] = [];
+    const seenIds = new Set<string>();
+    const top = 100;
+    for (let skip = 0; ; skip += top) {
+      const { data, headers } = await this.c.request('GET', 'policy/evaluations', { project: projectId, apiVersion: '7.1-preview.1', query: { artifactId: `vstfs:///CodeReview/CodeReviewId/${projectId}/${prId}`, includeNotApplicable: true, '$top': top, '$skip': skip } });
+      if (headers.get('x-ms-continuationtoken')) throw new AdoShapeError('Azure DevOps advertised continuation-token pagination, which this reader does not support');
+      const page = strictValues(data);
+      for (const row of page) {
+        const evaluation = record(row);
+        const evaluationId = evaluation.evaluationId;
+        if (typeof evaluationId !== 'string' || !/^[a-z0-9_-]{1,100}$/i.test(evaluationId)) shape();
+        const seenKey = (evaluationId as string).toLowerCase();
+        if (seenIds.has(seenKey)) shape();
+        seenIds.add(seenKey);
+        text(record(record(evaluation.configuration).type).displayName);
+        rows.push(row as AdoPolicyEvaluation);
+      }
+      if (page.length < top) return rows;
+      if (skip >= 9900) shape();
+    }
+  }
   /** Asks Azure DevOps to evaluate a policy again (for a build policy: queue its pipeline on the current head). */
-  async requeuePolicyEvaluation(project: string, evaluationId: string) {
-    return (await this.c.request<{ status?: string; evaluationId?: string }>('PATCH', `policy/evaluations/${encodeURIComponent(evaluationId)}`, { project, apiVersion: '7.1-preview.1' })).data;
+  async requeuePolicyEvaluation(project: string, evaluationId: string, beforeSend?: () => Promise<void>, allowUnreadableWriteReply = false) {
+    return (await this.c.request<{ status?: string; evaluationId?: string }>('PATCH', `policy/evaluations/${encodeURIComponent(evaluationId)}`, { project, apiVersion: '7.1-preview.1', beforeSend, allowUnreadableWriteReply })).data;
   }
   /**
    * The identity that pushed `expectedHead` to `refName` (full ref name) in this repository, when the newest push to that ref is such a push; otherwise null.

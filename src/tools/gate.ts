@@ -16,7 +16,7 @@ import type { IssueRef } from '../host.ts';
 import { audit, CARD_PROBLEMS, identityId, readCard, requireReadableTask, requireRepo, roleAllowed, toRef, ToolError, workProductStep, type RunCtx, type ToolOut } from './common.ts';
 import { markUnsure } from '../write-outcome.ts';
 import { evaluateApproval, type ApprovalFacts } from './approval.ts';
-import { prView } from './read.ts';
+import { buildEvaluationState, positiveId, prView, readBuildEvaluations } from './read.ts';
 import { armAutoComplete } from '../autocomplete/engine.ts';
 import { argsMatchFixedScope, scopeOf } from '../autocomplete/scope.ts';
 import { inStagingLightScope, lightGateCandidate } from '../gate/staging-observation.ts';
@@ -53,6 +53,12 @@ const REPORTED = 'An earlier notice about this action did not reflect its real s
 const claimOf = (row: { result: unknown }): { claim?: string; claimedAt?: string; error?: string } => (row.result ?? {}) as never;
 
 /**
+ * A Build policy queue: every `ado_pr_policy_queue_apply` row that is not the reviewer refresh (fail closed: a row with no `policy` is a Build).
+ * ALR-1192: a person must accept its exact target on the issue, in every approval mode, including with pipelineRunsByApprovers enabled.
+ */
+export const isBuildQueue = (tool: string, args: Record<string, unknown>): boolean => tool === 'ado_pr_policy_queue_apply' && args.policy !== 'reviewers';
+
+/**
  * What a queued policy action does, in words every approval surface shares (the approver read, the approval card, the escalation card and the prompt).
  * Build and the reviewer refresh are different operations: each one says which it is, and the reviewer refresh names the vote it moves and the head.
  */
@@ -60,7 +66,8 @@ export function policyQueueAction(args: Record<string, unknown>): string {
   const target = `${neutralize(String(args.repository ?? '').slice(0, 80))} !${String(args.prId ?? '')}`;
   const commit = String(args.commit ?? '').slice(0, 7);
   if (args.policy === 'reviewers') return `refresh the reviewers policy on ${target} at ${commit}: zero and restore the reviewer identity's own ${String(args.reviewerVote ?? '')} vote, then requeue the Minimum number of reviewers evaluation`;
-  return `queue the Build policy on ${target} at ${commit}`;
+  if (!positiveId(args.configurationId) || !positiveId(args.buildDefinitionId)) return `queue the Build policy on ${target} at ${commit} (legacy action; repropose)`;
+  return `queue Build policy configuration ${args.configurationId} (build definition ${args.buildDefinitionId}) on ${target} at ${String(args.commit ?? '')} in ${neutralize(String(args.project ?? '').slice(0, 80))}`;
 }
 
 /** ALRAA-3019: a reviewer evaluation whose context is not empty, i.e. the head shape (evaluatedSourceCommit = the current head). */
@@ -108,10 +115,11 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (r.rowCount) unsent.delete(claim);
   }
   /** Ends an apply nobody owns any more. It may have reached Azure DevOps, so it is never run again and the issue says to look first. */
-  async function endUnknown(run: RunCtx, row: Pick<ActionRow, 'id' | 'issue_id' | 'tool'>, from: { from: ['approved'] } | { from: ['applying']; claim: string }): Promise<void> {
-    if (!(await setStatus(run, row.id, 'failed', { ...from, result: { error: 'outcome_unknown' } }))) return;
+  async function endUnknown(run: RunCtx, row: Pick<ActionRow, 'id' | 'issue_id' | 'tool'>, from: { from: string[]; claim?: string }): Promise<boolean> {
+    if (!(await setStatus(run, row.id, 'failed', { ...from, result: { error: 'outcome_unknown' } }))) return false;
     await audit(svc, host, run, row.tool, { actionId: row.id }, 'failed:outcome_unknown', row.issue_id);
     if (row.issue_id) await host.issues.comment(run.companyId, row.issue_id, `Action \`${row.id}\`: ${UNKNOWN_OUTCOME}`).catch(() => host.log.warn('the notice for an interrupted apply could not be posted', { action: row.id }));
+    return true;
   }
   /** Settles a claim without an owner. Standing runs and environment approvals carry no claim here: their own engines own their `applying` rows. */
   async function recoverClaim(run: RunCtx, row: Pick<ActionRow, 'id' | 'issue_id' | 'tool' | 'status' | 'result'>): Promise<boolean> {
@@ -215,6 +223,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (row.gate_mode === 'board') throw new ToolError('not_an_approver_action', 'This action is decided by a person on the issue');
     if (!cfg.approval.approverAgentIds.some((x) => lc(x) === lc(run.agentId))) throw new ToolError('role_denied', 'Only a configured approver may decide');
     if (lc(row.agent_id) === lc(run.agentId)) throw new ToolError('self_approval', 'You proposed this action and cannot also decide it');
+    if (isBuildQueue(row.tool, row.args_redacted)) throw new ToolError('not_an_approver_action', 'A Build policy queue is accepted by a person on the issue, in every approval mode');
     if (row.approved_by_agent_id && decision === 'approve') return { content: 'Already approved.', data: { actionId, status: row.status } };
     if (row.status !== 'awaiting_approval') throw new ToolError('wrong_state', `This action is ${row.status.replace('_', ' ')}; it cannot be decided now`);
     if (new Date(row.expires_at).getTime() < host.now()) { await setStatus(run, actionId, 'expired'); throw new ToolError('action_expired', 'This action expired; the proposer must propose it again'); }
@@ -274,12 +283,13 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (str(a.actionId)) { action = await load(run, str(a.actionId)!); if (!action) throw new ToolError('action_not_found', 'Unknown action'); target = { prId: num(action.args_redacted.prId), repository: str(action.args_redacted.repository), project: str(action.args_redacted.project) }; }
     if (action?.tool === 'ado_pr_policy_queue_apply') {
       const st = action.args_redacted; const mine = lc(action.agent_id) === lc(run.agentId);
-      const problems = [...(mine ? ['you proposed this action and cannot also decide it'] : []), ...(action.status !== 'awaiting_approval' ? [`the action is ${action.status.replace('_', ' ')}`] : [])];
       const reviewers = st.policy === 'reviewers';
+      const problems = [...(mine ? ['you proposed this action and cannot also decide it'] : []), ...(action.status !== 'awaiting_approval' ? [`the action is ${action.status.replace('_', ' ')}`] : []), ...(!reviewers && !positiveId(st.configurationId) ? ['this legacy action has no exact Build target; propose it again'] : []),
+        ...(!reviewers ? ['a Build policy queue is accepted by a person on its issue, never by an approver'] : [])];
       const operation = policyQueueAction(st);
       return { content: problems.length ? `Not ready: ${problems.join('; ')}.` : reviewers ? `Ready: you may decide this: ${operation}.` : 'Ready: you may decide this build policy queue.', data: { ready: problems.length === 0, missing: problems, mode: cfg.approval.mode, action: { id: action.id, status: action.status, tool: action.tool },
         queue: { project: neutralize(String(st.project ?? '').slice(0, 80)), repository: neutralize(String(st.repository ?? '').slice(0, 80)), prId: st.prId, commit: st.commit ?? null, policy: reviewers ? 'reviewers' : 'build', ...(reviewers ? { reviewerVote: st.reviewerVote ?? null, operation: neutralize(operation).slice(0, 300) } : {}),
-          ...(reviewers ? { reviewerEvaluations: Array.isArray(st.evaluations) ? st.evaluations.length : 0 } : { buildPolicies: Array.isArray(st.evaluations) ? st.evaluations.length : 0 }), reason: neutralize(String(st.reason ?? '').slice(0, 500)), proposedBy: neutralize(await agentName(run.companyId, action.agent_id)).slice(0, 60) } } };
+          ...(reviewers ? { reviewerEvaluations: Array.isArray(st.evaluations) ? st.evaluations.length : 0 } : { configurationId: st.configurationId ?? null, buildDefinitionId: st.buildDefinitionId ?? null, evaluationId: st.evaluationId ?? null, state: st.state ?? null }), reason: neutralize(String(st.reason ?? '').slice(0, 500)), proposedBy: neutralize(await agentName(run.companyId, action.agent_id)).slice(0, 60) } } };
     }
     if (action?.tool === 'ado_pipeline_run_create') {
       const st = action.args_redacted; const mine = lc(action.agent_id) === lc(run.agentId);
@@ -320,7 +330,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
 
   /** Shared phase machinery. describe() validates and says what the human must see; execute() runs only after acceptance. */
   async function twoPhase(run: RunCtx, tool: string, actionId: string | undefined, plan: {
-    describe: () => Promise<{ issueId: string; hash: string; args: Record<string, unknown>; prompt: string; details: string }>;
+    describe: () => Promise<{ issueId: string; hash: string; args: Record<string, unknown>; prompt: string; details: string; proposalScope?: Record<string, unknown> }>;
     /** Live state again after approval: the hash must equal the approved one, and any problem refuses execution. */
     recheck: (row: ActionRow) => Promise<{ hash: string; problems?: string[] }>;
     /** `error`: the approved action was refused or only partly done. It is recorded as failed, never as applied. */
@@ -335,10 +345,23 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       // The newest attempt for the same arguments decides: reuse a live one, wait out a recent rejection, otherwise start fresh.
       // A consumed (applied) pipeline run is spent: a new proposal is a new attempt with its own approval. Other tools keep "already applied".
       // On equal timestamps an applied row sorts last, so it never masks a pending attempt created in the same instant.
-      const newest = async () => (await host.db.query<ActionRow & { created_at: Date }>(`SELECT ${ACTION_COLS},created_at FROM ${NS}.action WHERE company_id=$1 AND tool=$2 AND args_hash=$3 ORDER BY created_at DESC, (status='applied') ASC LIMIT 1`, [run.companyId, tool, d.hash]))[0];
+      const { proposalScope } = d;
+      const proposalHash = proposalScope ? hashArgs(proposalScope) : d.hash;
+      const newest = async () => (await host.db.query<ActionRow & { created_at: Date }>(`SELECT ${ACTION_COLS},created_at FROM ${NS}.action WHERE company_id=$1 AND tool=$2 AND ${proposalScope ? 'args_redacted @> $3::jsonb' : 'args_hash=$3'} ORDER BY created_at DESC, (status='applied') ASC LIMIT 1`, [run.companyId, tool, proposalScope ? JSON.stringify(proposalScope) : d.hash]))[0];
       let latest = await newest();
       // Ending an interrupted apply answers this call: the caller has to look at Azure DevOps before a new attempt is asked for.
       if (latest && await recoverClaim(run, latest)) { latest = await newest(); if (latest?.status === 'failed') closed(latest); }
+      if (latest && isBuildQueue(tool, latest.args_redacted)) {
+        const marker = await host.db.query(`SELECT 1 AS x FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${latest.id}`]);
+        if (marker.length && [...UNDECIDED, 'rejected', 'expired'].includes(latest.status)) {
+          const at = (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${latest.id}`]))[0]?.at;
+          if (at && host.now() - new Date(at).getTime() < ABANDONED_MS && UNDECIDED.includes(latest.status)) {
+            return { content: 'This action is already being applied.', data: { actionId: latest.id, status: 'applying' } };
+          }
+          if (!(await endUnknown(run, latest, { from: [...UNDECIDED, 'rejected', 'expired'] }))) return overtaken(run, latest.id);
+          markUnsure(); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME);
+        }
+      }
       if (latest && await retireReported(run, latest)) latest = await newest();
       const live = latest && new Date(latest.expires_at).getTime() > host.now();
       // A card that can never be read must not block a new proposal: it is replaced below. A read that merely failed proves nothing, so the action stays.
@@ -365,7 +388,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       const interrupted = !!latest && latest.status !== 'applied' && ((latest.status === 'failed' && claimOf(latest).error === 'outcome_unknown') || !!latest.args_redacted.earlierAttemptInterrupted);
       if (interrupted) d.prompt += INTERRUPTED;
       const id = host.uuid();
-      const key = latest ? `${tool}:${d.hash}:${id}` : `${tool}:${d.hash}`;
+      const key = latest ? `${tool}:${proposalHash}:${id}` : `${tool}:${proposalHash}`;
       const cfg = await svc.cfg(run.companyId);
       // Approvers decide completions of pull requests, where the plugin can verify the facts. Abandon and protected pipeline runs stay with a person.
       const mode = plan.facts || (plan.agentDecides && cfg.approval.pipelineRunsByApprovers) ? cfg.approval.mode : 'board';
@@ -409,14 +432,63 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     if (row && row.tool === tool && lc(row.agent_id) === lc(run.agentId) && await recoverClaim(run, row)) row = await load(run, actionId);
     if (!row || row.tool !== tool) throw new ToolError('action_not_found', 'Unknown action');
     if (row.agent_id.toLowerCase() !== run.agentId.toLowerCase()) throw new ToolError('action_not_yours', 'This action was proposed by another agent');
+    const build = isBuildQueue(tool, row.args_redacted);
+    const marker = build ? (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0] : undefined;
+    const activeClaim = claimOf(row).claim;
+    if (row.status === 'applying' && activeClaim && running.has(activeClaim)) {
+      return { content: 'This action is already being applied.', data: { actionId: row.id, status: 'applying' } };
+    }
+    if (marker && !running.has(activeClaim ?? '')) {
+      const markerAge = host.now() - new Date(marker.at).getTime();
+      if (markerAge < ABANDONED_MS && ['approved', 'awaiting_confirmation', 'escalated', 'applying'].includes(row.status)) {
+        return { content: 'This action is already being applied.', data: { actionId: row.id, status: 'applying' } };
+      }
+      if (!(await endUnknown(run, row, { from: [...UNDECIDED, 'rejected', 'expired', 'applying'] }))) return overtaken(run, row.id);
+      markUnsure(); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME);
+    }
     if (await retireReported(run, row)) throw new ToolError('action_expired', REPORTED);
     const over = closed(row); if (over) return over;
-    if (new Date(row.expires_at).getTime() < host.now()) { await setStatus(run, row.id, 'expired'); throw new ToolError('action_expired', 'The confirmation expired; propose the action again'); }
+    if (new Date(row.expires_at).getTime() < host.now()) {
+      const old = build ? (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0] : undefined;
+      if (old && host.now() - new Date(old.at).getTime() >= ABANDONED_MS) {
+        // An expired row with an abandoned apply marker: the prior write may have landed. Preserve its uncertainty instead of calling it expired.
+        if (!(await endUnknown(run, row, { from: UNDECIDED }))) return overtaken(run, row.id);
+        markUnsure(); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME);
+      }
+      await setStatus(run, row.id, 'expired'); throw new ToolError('action_expired', 'The confirmation expired; propose the action again');
+    }
+    // ALR-1192: a Build policy queue is accepted by a verified person on its own card, whatever mode was saved (rows from before the exact-target
+    // change included). This runs on every route to the apply (replay and background settle alike), before any Azure DevOps write. A row that fails it
+    // is ended as failed, so nothing applies it later, and no agent can stand in for the person.
+    if (build) {
+      const exact = positiveId(row.args_redacted.configurationId) && positiveId(row.args_redacted.buildDefinitionId) && !!str(row.args_redacted.evaluationId);
+      const personMode = row.gate_mode === 'board' || row.gate_mode === 'both' || toPerson(row);
+      if (!exact || !personMode) {
+        // An earlier version marked the apply before writing it: that write may have landed, so the outcome is unknown, not refused.
+        const old = (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0];
+        if (old) {
+          if (!(await endUnknown(run, row, { from: ['approved', 'awaiting_confirmation', 'escalated'] }))) return overtaken(run, row.id);
+          markUnsure(); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME);
+        }
+        const error = exact ? 'build_needs_person' : 'legacy_build_action';
+        if (!(await setStatus(run, row.id, 'failed', { result: { error } }))) return overtaken(run, row.id);
+        await audit(svc, host, run, tool, row.args_redacted, `refused:${error}`, row.issue_id);
+        throw new ToolError(error, exact ? 'A Build policy queue is accepted only by a person on its issue, in every approval mode. Nothing was queued; propose it again.' : 'This Build policy queue was proposed before its exact target was recorded, so it cannot be applied. Nothing was queued; propose it again and select the Build configuration.');
+      }
+    }
     // Who still has to decide? Approvers (agents) first when the mode asks for them; a person when the mode is board or both, or after escalation.
     const needsAgent = row.gate_mode !== 'board' && !row.approved_by_agent_id && !toPerson(row);
     if (needsAgent) return { content: 'Still waiting for an approver. They decide with ado_pr_approval_post; the plugin applies the action once approved.', data: { actionId: row.id, status: row.status } };
     const needsHuman = row.gate_mode === 'board' || row.gate_mode === 'both' || toPerson(row);
     if (needsHuman) {
+      // For Build only, an abandoned marker records a possible earlier write. Resolve that uncertainty before card status/readability can imply a safe refusal.
+      if (build) {
+        const old = (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0];
+        if (old && host.now() - new Date(old.at).getTime() >= ABANDONED_MS) {
+          if (!(await endUnknown(run, row, { from: ['approved', 'awaiting_confirmation', 'escalated'] }))) return overtaken(run, row.id);
+          markUnsure(); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME);
+        }
+      }
       const read = await readCard(host, run.companyId, row.issue_id, row.interaction_id);
       if ('problem' in read) throw new ToolError(read.problem, CARD_PROBLEMS[read.problem]);
       const inter = read.card;
@@ -427,11 +499,37 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       }
       // A person approves these cards. The host would let any agent with a run resolve one, so an agent's acceptance counts for nothing.
       if (inter.resolvedByAgentId) { await setStatus(run, row.id, 'failed', { result: { error: 'action_resolved_by_agent' } }); await audit(svc, host, run, tool, row.args_redacted, 'refused:resolved_by_agent', row.issue_id); throw new ToolError('action_resolved_by_agent', 'An agent resolved the confirmation. Only a person may approve it here; propose the action again.'); }
+      // ALR-1192: a Build acceptance counts only with the host's record of an authenticated person. No recorded person means no write.
+      // But an old apply marker means the write may have already landed: check for that before refusing as unverified human approval.
+      if (build && !inter.resolvedByUserId?.trim()) {
+        const old = (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0];
+        if (old) {
+          if (host.now() - new Date(old.at).getTime() < ABANDONED_MS) {
+            if (!(await endUnknown(run, row, { from: ['approved', 'awaiting_confirmation', 'escalated'] }))) return overtaken(run, row.id);
+            markUnsure(); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME);
+          }
+          await endUnknown(run, row, { from: ['approved', 'awaiting_confirmation', 'escalated'] }); return overtaken(run, row.id);
+        }
+        if (!(await setStatus(run, row.id, 'failed', { result: { error: 'unverified_human_approval' } }))) return overtaken(run, row.id);
+        await audit(svc, host, run, tool, row.args_redacted, 'refused:unverified_human_approval', row.issue_id);
+        throw new ToolError('unverified_human_approval', 'The acceptance of this Build policy queue has no verified person behind it, so nothing was queued. Propose it again and have a person accept the card.');
+      }
       // The card was read before this write: a replacement, a rejection or an expiry in between has ended the action, and it stays ended.
       if (!(await setStatus(run, row.id, 'approved', { approvedBy: inter.resolvedByUserId }))) return overtaken(run, row.id);
     } else if (row.status !== 'approved' && !(await setStatus(run, row.id, 'approved'))) return overtaken(run, row.id);
     const re = await plan.recheck(row);
-    if (re.hash !== row.args_hash) { if (!(await setStatus(run, row.id, 'expired'))) return overtaken(run, row.id); await audit(svc, host, run, tool, row.args_redacted, 'refused:state_changed', row.issue_id); throw new ToolError('state_changed', 'The pull request or pipeline changed after approval; propose the action again'); }
+    if (re.hash !== row.args_hash) {
+      // Head / repository / selected-target drift after approval: refuse the NEW write. But an abandoned apply marker means
+      // a prior write may already have landed, so its uncertainty is preserved instead of calling it expired.
+      const old = build ? (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0] : undefined;
+      if (build && old && host.now() - new Date(old.at).getTime() >= ABANDONED_MS) {
+        if (!(await endUnknown(run, row, { from: ['approved', 'awaiting_confirmation', 'escalated'] }))) return overtaken(run, row.id);
+        markUnsure(); throw new ToolError('outcome_unknown', UNKNOWN_OUTCOME);
+      }
+      if (!(await setStatus(run, row.id, 'expired'))) return overtaken(run, row.id);
+      await audit(svc, host, run, tool, row.args_redacted, 'refused:state_changed', row.issue_id);
+      throw new ToolError('state_changed', 'The pull request or pipeline changed after approval; propose the action again');
+    }
     if (re.problems?.length) { await audit(svc, host, run, tool, row.args_redacted, 'refused:not_ready', row.issue_id, { problems: re.problems }); throw new ToolError('not_ready', `Not ready any more: ${re.problems.join('; ')}.`); }
     // Earlier versions marked an apply with this key and left the row approved. Such an apply may have run, so it is not run again.
     const old = (await host.db.query<{ at: Date }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [run.companyId, `apply:${row.id}`]))[0];
@@ -683,17 +781,36 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
   async function policyQueue(a0: A, run: RunCtx): Promise<ToolOut> {
     const { stored, a } = await storedArgs(run, a0);
     const cfg = await svc.cfg(run.companyId);
-    const { project, repo } = await requireRepo(svc, run.companyId, cfg, { repository: str(stored?.repository ?? a.repository), project: str(stored?.project ?? a.project) });
-    const prId = num(stored?.prId ?? a.prId); if (!prId) throw new ToolError('bad_request', 'prId is required');
     const kindRaw = str(stored?.policy ?? a.policy) ?? 'build'; if (kindRaw !== 'build' && kindRaw !== 'reviewers') throw new ToolError('bad_request', "policy must be 'build' or 'reviewers'");
     const kind: 'build' | 'reviewers' = kindRaw;
-    const typeName = kind === 'build' ? 'Build' : 'Minimum number of reviewers';
+    const { project, repo } = await requireRepo(svc, run.companyId, cfg, { repository: str(stored?.repository ?? a.repository), project: str((kind === 'build' ? stored?.projectId : stored?.project) ?? a.project) });
+    const prId = (kind === 'build' ? positiveId : num)(stored?.prId ?? a.prId); if (!prId) throw new ToolError('bad_request', 'prId is required');
+    const configurationId = positiveId(stored?.configurationId ?? a.configurationId);
+    if (!stored && a.configurationId !== undefined && (kind !== 'build' || !configurationId)) throw new ToolError('bad_request', 'configurationId must be a positive integer and is only for Build policies');
+    const buildNow = async () => {
+      if (stored && (!configurationId || !positiveId(stored.buildDefinitionId) || !str(stored.evaluationId))) return null;
+      const { pr, repoId, evaluations, evaluationIds } = await readBuildEvaluations(svc.api(run.companyId, cfg, 'author'), project.projectId, repo, prId);
+      const matches = configurationId ? evaluations.filter((row) => row.configurationId === configurationId) : evaluations;
+      const target = matches.length === 1 ? matches[0] : undefined;
+      const evaluationId = target?.evaluationId;
+      const commit = pr.lastMergeSourceCommit?.commitId;
+      if (pr.status !== 'active' || pr.isDraft || !commit || !/^[0-9a-f]{40}$/i.test(commit) || !pr.targetRefName
+        || !target?.configurationId || !target.buildDefinitionId || !evaluationId || target.enabled !== true
+        || target.state === 'notApplicable' || target.state === 'unknown'
+        || evaluationIds.filter((id) => id === evaluationId.toLowerCase()).length !== 1) return null;
+      return { ...target, evaluationId, org: cfg.organization.name, projectId: project.projectId, repoId, prId, commit, targetRef: pr.targetRefName };
+    };
+    const buildHashForReplay = (target: NonNullable<Awaited<ReturnType<typeof buildNow>>>, row: ActionRow) => {
+      const hash = hashArgs(target);
+      return hash === row.args_hash ? hash : hashArgs({ ...target, repository: repo });
+    };
+    const typeName = 'Minimum number of reviewers';
     // Read only: nothing is persisted and the automatic heal does not run, so proposing, refusing or re-checking writes no vote and no policy.
     const readNow = async () => {
       const snap = await svc.snapshotReadOnly(run.companyId, cfg, project, repo, prId);
       const evals = await svc.api(run.companyId, cfg, 'author').policyEvaluations(project.name, project.projectId, prId);
       // Reviewers: only the stuck state the refresh is for (queued, empty context, or exactly the current head as evaluatedSourceCommit, ALRAA-3019), the same predicate the automatic path uses. Other states get no write.
-      const builds = evals.filter((e) => e.evaluationId && e.configuration?.isEnabled !== false && (kind === 'build' ? e.configuration?.type?.displayName === typeName : isStuckReviewerEvaluation(e, snap.lastMergeSourceCommit)));
+      const builds = evals.filter((e) => e.evaluationId && e.configuration?.isEnabled !== false && isStuckReviewerEvaluation(e, snap.lastMergeSourceCommit));
       return { snap, builds };
     };
     const live = async () => {
@@ -701,9 +818,9 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       const problems: string[] = [];
       if (snap.status !== 'active') problems.push(`the pull request is ${snap.status}`);
       if (snap.isDraft) problems.push('it is a draft');
-      if (!builds.length) problems.push(kind === 'build' ? 'it has no enabled Build policy' : 'it has no queued Minimum number of reviewers evaluation without context, or showing the current head as its only context (nothing is stuck)');
+      if (!builds.length) problems.push('it has no queued Minimum number of reviewers evaluation without context, or showing the current head as its only context (nothing is stuck)');
       // ALRAA-3019: the queued reviewer evaluations that show the current head as their only context (the head shape).
-      const headShape = kind === 'reviewers' ? builds.filter(isHeadShape) : [];
+      const headShape = builds.filter(isHeadShape);
       // Reviewers: the refresh moves the reviewer identity's own vote, so that vote (5 or 10, on this head) is the precondition and part of the hash.
       let ownVote: number | null = null;
       let me = '';
@@ -722,11 +839,13 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       }
       // The head-shape ids enter the hash only when there are some, so the hash of the empty-context shape is unchanged.
       const headIds = headShape.map((e) => e.evaluationId).sort();
-      const hash = hashArgs({ projectId: project.projectId, repository: snap.repoName, prId, commit: snap.lastMergeSourceCommit, evaluations: builds.map((e) => e.evaluationId).sort(), ...(kind === 'build' ? {} : { policy: kind, reviewerVote: ownVote }), ...(headIds.length ? { onHead: headIds } : {}) });
+      const hash = hashArgs({ projectId: project.projectId, repository: snap.repoName, prId, commit: snap.lastMergeSourceCommit, evaluations: builds.map((e) => e.evaluationId).sort(), policy: 'reviewers', reviewerVote: ownVote, ...(headIds.length ? { onHead: headIds } : {}) });
       return { snap, builds, problems, hash, ownVote, reviewerId: me };
     };
     return twoPhase(run, 'ado_pr_policy_queue_apply', str(a.actionId), {
-      agentDecides: true,
+      // Build-policy retries always need an authenticated human: no configured agent may stand in,
+      // even with pipelineRunsByApprovers enabled. Only the reviewer refresh keeps agent-driven approval.
+      agentDecides: kind === 'reviewers',
       describe: async () => {
         const given = str(a.issueId);
         if (given && !/^[0-9a-f-]{36}$/i.test(given)) throw new ToolError('bad_request', 'issueId must be a UUID');
@@ -734,24 +853,43 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         if (!issue) throw new ToolError('no_issue_for_confirmation', 'Queueing a build policy needs an issue to ask on: this run has no single checked-out issue. Pass issueId (an issue assigned to you and in progress).');
         if (given && ((issue as IssueRef).assigneeAgentId !== run.agentId || (issue as IssueRef).status !== 'in_progress')) throw new ToolError('issue_not_yours', 'issueId must be an in-progress issue assigned to you');
         const reason = neutralize(String(a.reason ?? '').slice(0, 500));
-        if (cfg.approval.mode !== 'board' && cfg.approval.pipelineRunsByApprovers && !reason.trim()) throw new ToolError('bad_request', 'Queueing a build policy needs a reason: the approver decides on it');
+        if (kind === 'build' && !reason.trim()) throw new ToolError('bad_request', 'Queueing a build policy needs a reason: a person confirms it on the issue before it is queued');
+        if (kind === 'reviewers' && cfg.approval.mode !== 'board' && cfg.approval.pipelineRunsByApprovers && !reason.trim()) throw new ToolError('bad_request', 'Queueing a build policy needs a reason: the approver decides on it');
+        if (kind === 'build') {
+          const target = await buildNow();
+          if (!target) throw new ToolError('not_ready', 'Cannot prove a unique, enabled and applicable Build target on this PR head. Use ado_pr_build_evaluations_list and select its configurationId.');
+          const { state, ...proposalScope } = target;
+          const args = { ...target, repository: repo, project: project.name, reason };
+          return { issueId: issue.id, hash: hashArgs(target), proposalScope, args, prompt: `Approve: ${policyQueueAction(args)}?`,
+            details: `Evaluation: ${target.evaluationId} (${state}). This queues one build and does not change a policy, vote or merge.\n\nReason: ${reason || 'not given'}` };
+        }
         const l = await live();
         if (l.problems.length) throw new ToolError('not_ready', `Cannot queue the build policy: ${l.problems.join('; ')}.`);
-        const names = l.builds.map((e) => neutralize(String((e.configuration?.settings as Record<string, unknown> | undefined)?.displayName ?? 'Build').slice(0, 80)));
         return { issueId: issue.id, hash: l.hash,
-          args: { projectId: project.projectId, project: project.name, repository: l.snap.repoName, prId, commit: l.snap.lastMergeSourceCommit, evaluations: l.builds.map((e) => e.evaluationId), reason, ...(kind === 'build' ? {} : { policy: kind, reviewerVote: l.ownVote }) },
-          prompt: kind === 'build' ? `Queue the build policy on ${l.snap.repoName} !${prId}?` : `Refresh the reviewers policy on ${l.snap.repoName} !${prId}?`,
-          details: `Pull request **${l.snap.repoName} !${prId}** at commit \`${l.snap.lastMergeSourceCommit.slice(0, 12)}\`. ${kind === 'build'
-            ? `This starts the Build policy run(s): ${names.join(', ')}. It does not change a policy, vote or merge.`
-            : `This zeroes and then restores the reviewer identity's own ${l.ownVote} vote on this pull request (about 2 seconds at 0), then asks Azure DevOps to evaluate the pending ${typeName} policy again. It never changes another reviewer's vote, and it does not merge.`}\n\nReason: ${reason || 'not given'}` };
+          args: { projectId: project.projectId, project: project.name, repository: l.snap.repoName, prId, commit: l.snap.lastMergeSourceCommit, evaluations: l.builds.map((e) => e.evaluationId), reason, policy: kind, reviewerVote: l.ownVote },
+          prompt: `Refresh the reviewers policy on ${l.snap.repoName} !${prId}?`,
+          details: `Pull request **${l.snap.repoName} !${prId}** at commit \`${l.snap.lastMergeSourceCommit.slice(0, 12)}\`. This zeroes and then restores the reviewer identity's own ${l.ownVote} vote on this pull request (about 2 seconds at 0), then asks Azure DevOps to evaluate the pending ${typeName} policy again. It never changes another reviewer's vote, and it does not merge.\n\nReason: ${reason || 'not given'}` };
       },
-      recheck: async () => { const l = await live(); return { hash: l.hash, problems: l.problems }; },
+      recheck: async (row) => {
+        if (kind === 'build') { const target = await buildNow(); return { hash: target ? buildHashForReplay(target, row) : '' }; }
+        const l = await live(); return { hash: l.hash, problems: l.problems };
+      },
       execute: async (row) => {
-        const l = await live(); const api = svc.api(run.companyId, cfg, 'author'); const out: Array<{ evaluationId: string; before: string | null; after: string | null; refresh?: string; requeue?: 'failed' }> = [];
+        const api = svc.api(run.companyId, cfg, 'author');
         if (kind === 'build') {
-          for (const e of l.builds) { const r = await api.requeuePolicyEvaluation(project.name, e.evaluationId!); out.push({ evaluationId: e.evaluationId!, before: e.status ?? null, after: r?.status ?? null }); }
-          return { summary: `Build policy queued on ${l.snap.repoName} !${prId}.`, data: { prId, commit: l.snap.lastMergeSourceCommit, evaluations: out } };
+          const evaluationId = str(row.args_redacted.evaluationId)!;
+          const done = await api.requeuePolicyEvaluation(project.projectId, evaluationId, async () => {
+            const target = await buildNow();
+            if (!target || target.evaluationId !== evaluationId || buildHashForReplay(target, row) !== row.args_hash) throw new ToolError('state_changed', 'The PR head or selected Build policy changed after approval; propose it again');
+          }, true);
+          const { commit, state, buildDefinitionId } = row.args_redacted;
+          const after = buildEvaluationState(done?.status);
+          if (!after) {
+            return { summary: `Build policy configuration ${configurationId} queue outcome is unknown on ${repo} !${prId}; check Azure DevOps before trying again.`, error: 'outcome_unknown', data: { prId, commit, configurationId, buildDefinitionId, outcome: 'unknown', evaluations: [{ evaluationId, before: state, after: null, outcome: 'unknown' }] } };
+          }
+          return { summary: `Build policy configuration ${configurationId} queued on ${repo} !${prId}.`, data: { prId, commit, configurationId, buildDefinitionId, evaluations: [{ evaluationId, before: state, after }] } };
         }
+        const l = await live(); const out: Array<{ evaluationId: string; before: string | null; after: string | null; refresh?: string; requeue?: 'failed' }> = [];
         // Reviewers: the approved tuple (head, pending evaluations, the reviewer's own 5 or 10 vote) must be exactly what the approver saw, read again
         // here. Any other state writes nothing. The approved vote is carried into the service guard, which writes only while the vote still reads it.
         if (l.problems.length || (l.ownVote !== 5 && l.ownVote !== 10)) {

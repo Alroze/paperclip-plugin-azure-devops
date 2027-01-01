@@ -31,6 +31,7 @@ import { gitAccessStatus } from './gitaccess.ts';
 import { fileURLToPath } from 'node:url';
 import { failureExcerpt, failureWeight, prChipStatus } from './ado/model.ts';
 import { BundleStore } from './bundle/store.ts';
+import { requeueBoardPolicyEvaluation } from './board-policy-requeue.ts';
 import { revokeBundle } from './bundle/engine.ts';
 import { bundleDeps, releaseBundleJob } from './bundle/adapter.ts';
 import { issueAvailable, loadIssueAdo, loadOverview, type ViewDeps } from './ado-data.ts';
@@ -427,16 +428,14 @@ const plugin = definePlugin({
       const prId = Number(p.prId);
       if (!UUID.test(project) || !Number.isInteger(prId) || prId < 1) throw new BadRequest('projectId and prId are required');
       const name = cfg.projects.find((x) => x.projectId === project)?.name ?? project;
-      const evals = await svc.read(companyId, cfg, (api) => api.policyEvaluations(name, project, prId));
-      const out = [];
       const only = typeof p.evaluationId === 'string' ? p.evaluationId : '';
-      for (const e of evals) {
-        if (!e.evaluationId || e.configuration?.isEnabled === false) continue;
-        if (only ? e.evaluationId !== only : e.configuration?.type?.displayName !== 'Build') continue;
-        const r = await svc.read(companyId, cfg, (api) => api.requeuePolicyEvaluation(name, e.evaluationId!)).catch((err) => ({ status: `error: ${String((err as Error)?.message ?? err).slice(0, 160)}` }));
-        out.push({ evaluationId: e.evaluationId, before: e.status, after: r?.status ?? null });
+      if (!only) throw new BadRequest('evaluationId is required; Build retries must use the exact-target approval tool');
+      try {
+        return { requeued: await requeueBoardPolicyEvaluation(svc, companyId, cfg, name, project, prId, only) };
+      } catch (e) {
+        if ((e as Error).message === 'Build retries must use the exact-target approval tool') throw new BadRequest((e as Error).message);
+        throw e;
       }
-      return { requeued: out };
     });
     // Board-only: set the reviewer bot's vote to 0 and back, so Azure DevOps evaluates a stale reviewer policy again. Needs a changed vote; the same vote twice does not raise an event.
     ctx.actions.register('refresh-reviewer-vote', async (p, a) => {
