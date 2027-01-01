@@ -3,6 +3,7 @@ import type { Db } from './host.ts';
 import { NS } from './namespace.ts';
 import { pgTextArray } from './pg-array.ts';
 import type { PrSnapshot, WiSnapshot } from './ado/model.ts';
+import { randomUUID } from 'node:crypto';
 
 export interface PrRow extends PrSnapshot { companyId: string; reviewRequestedAt: string | null; fetchedAt: string; changedAt: string; etag: string | null; nextReconcileAt: string | null }
 export interface LinkRow { id: string; companyId: string; issueId: string; kind: 'pull_request' | 'work_item' | 'build'; org: string; projectId: string; repoId: string; externalId: string; source: string; confidence: 'exact' | 'likely'; authorAgentId: string | null; createdByRunId: string | null; releasedAt: string | null }
@@ -290,32 +291,34 @@ export class Store {
   // (the fence: the only gate to a provider write) -> recordSendOutcome (terminal). Each transition is one conditional statement, so the
   // database decides any race between two processes, including a process that restarts with a new Store on the same database.
 
-  /** Takes the local claim on one pull request head before anything is sent. Succeeds when no hold exists or the one that exists has a known terminal outcome. A pending hold (claimed or may_send) on the same head refuses the claim. */
-  async claimSendHold(companyId: string, s: PrHeadScope, owner: string, nowIso: string): Promise<boolean> {
-    return (await this.db.execute(
-      `INSERT INTO ${NS}.effect (company_id,effect_key,at,owner,outcome) VALUES ($1,$2,$3,$4,'claimed')
-       ON CONFLICT (company_id,effect_key) DO UPDATE SET at=EXCLUDED.at, owner=EXCLUDED.owner, outcome='claimed'
+  /** Takes the local claim on one pull request head before anything is sent. Succeeds when no hold exists or the one that exists has a known terminal outcome. A pending hold (claimed or may_send) on the same head refuses the claim. Returns the claim-generation token that fences every later transition on this hold. */
+  async claimSendHold(companyId: string, s: PrHeadScope, owner: string, nowIso: string): Promise<{ ok: boolean; generation: string | null }> {
+    const generation = randomUUID();
+    const r = await this.db.execute(
+      `INSERT INTO ${NS}.effect (company_id,effect_key,at,owner,outcome,generation) VALUES ($1,$2,$3,$4,'claimed',$6)
+       ON CONFLICT (company_id,effect_key) DO UPDATE SET at=EXCLUDED.at, owner=EXCLUDED.owner, outcome='claimed', generation=EXCLUDED.generation
        WHERE ${NS}.effect.outcome = ANY($5::text[])`,
-      [companyId, sendHoldKey(s), nowIso, owner, pgTextArray(CLEARED_HOLDS)])).rowCount > 0;
+      [companyId, sendHoldKey(s), nowIso, owner, pgTextArray(CLEARED_HOLDS), generation]);
+    return { ok: r.rowCount > 0, generation: r.rowCount > 0 ? generation : null };
   }
-  /** The hold on one pull request head, or null. Reads only. A terminal state means the hold has cleared. */
+  /** The hold on one pull request head, or null. Reads only. A terminal state means the hold has cleared. Includes the claim-generation token that fences later transitions. */
   async sendHold(companyId: string, s: PrHeadScope): Promise<SendHold | null> {
-    const r = (await this.db.query<{ outcome: string; owner: string; at: Date | string }>(`SELECT outcome,owner,at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 LIMIT 1`, [companyId, sendHoldKey(s)]))[0];
-    return r ? { state: r.outcome as SendHoldState, owner: r.owner, at: iso(r.at) ?? '' } : null;
+    const r = (await this.db.query<{ outcome: string; owner: string; at: string; generation: string | null }>(`SELECT outcome,owner,to_char(at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at,generation FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 LIMIT 1`, [companyId, sendHoldKey(s)]))[0];
+    return r ? { state: r.outcome as SendHoldState, owner: r.owner, at: r.at, generation: r.generation ?? '' } : null;
   }
-  /** The fence before any provider write. The claim moves to may_send only while it is still this owner's claimed row (owner and timestamp). Returns false when the claim was recovered or advanced; the caller must then send nothing. */
-  async markSendMayOccur(companyId: string, s: PrHeadScope, owner: string, at: string): Promise<boolean> {
-    return (await this.db.execute(`UPDATE ${NS}.effect SET outcome='may_send' WHERE company_id=$1 AND effect_key=$2 AND owner=$3 AND at=$4::timestamptz AND outcome='claimed'`, [companyId, sendHoldKey(s), owner, at])).rowCount > 0;
+  /** The fence before any provider write. The claim moves to may_send only while it is still this claim's row (owner, timestamp and generation). Returns false when the claim was recovered or advanced; the caller must then send nothing. */
+  async markSendMayOccur(companyId: string, s: PrHeadScope, owner: string, at: string, generation: string): Promise<boolean> {
+    return (await this.db.execute(`UPDATE ${NS}.effect SET outcome='may_send' WHERE company_id=$1 AND effect_key=$2 AND owner=$3 AND at=$4::timestamptz AND generation=$5 AND outcome='claimed'`, [companyId, sendHoldKey(s), owner, at, generation])).rowCount > 0;
   }
-  /** Recovers an abandoned claim. Expiry (graceMs) is only the precondition, not the proof. The proof is the delete itself: it removes exactly the claimed row the caller read (owner and timestamp). markSendMayOccur requires that same row, so once the delete commits the original owner's fence fails and it sends nothing; once that fence has succeeded this delete matches no row. A may_send, applied or refused row is never removed here. */
-  async recoverAbandonedClaim(companyId: string, s: PrHeadScope, observed: { owner: string; at: string }, nowIso: string, graceMs: number): Promise<boolean> {
+  /** Recovers an abandoned claim. Expiry (graceMs) is only the precondition, not the proof. The proof is the delete itself: it removes exactly the claimed row the caller read (owner, timestamp and generation). markSendMayOccur requires that same row, so once the delete commits the original owner's fence fails and it sends nothing; once that fence has succeeded this delete matches no row. A may_send, applied or refused row is never removed here. */
+  async recoverAbandonedClaim(companyId: string, s: PrHeadScope, observed: { owner: string; at: string; generation: string }, nowIso: string, graceMs: number): Promise<boolean> {
     if (!(Date.parse(nowIso) - Date.parse(observed.at) >= graceMs)) return false;
-    return (await this.db.execute(`DELETE FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 AND owner=$3 AND at=$4::timestamptz AND outcome='claimed'`, [companyId, sendHoldKey(s), observed.owner, observed.at])).rowCount > 0;
+    return (await this.db.execute(`DELETE FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 AND owner=$3 AND at=$4::timestamptz AND generation=$5 AND outcome='claimed'`, [companyId, sendHoldKey(s), observed.owner, observed.at, observed.generation])).rowCount > 0;
   }
-  /** Terminal evidence for a send that may have occurred. Only the owner that dispatched can record it, and only applied or refused clears the hold; any other outcome throws. A failed save, a changed head, a matching readback or an ambiguous response has no path here, so the hold stays. Returns false when the hold is not may_send for this owner and timestamp. */
-  async recordSendOutcome(companyId: string, s: PrHeadScope, owner: string, at: string, outcome: 'applied' | 'refused'): Promise<boolean> {
+  /** Terminal evidence for a send that may have occurred. Only the owner that dispatched can record it, and only applied or refused clears the hold; any other outcome throws. A failed save, a changed head, a matching readback or an ambiguous response has no path here, so the hold stays. Returns false when the hold is not may_send for this owner, timestamp and generation. */
+  async recordSendOutcome(companyId: string, s: PrHeadScope, owner: string, at: string, generation: string, outcome: 'applied' | 'refused'): Promise<boolean> {
     if (outcome !== 'applied' && outcome !== 'refused') throw new TypeError('only applied or refused clears a send hold');
-    return (await this.db.execute(`UPDATE ${NS}.effect SET outcome=$5 WHERE company_id=$1 AND effect_key=$2 AND owner=$3 AND at=$4::timestamptz AND outcome='may_send'`, [companyId, sendHoldKey(s), owner, at, outcome])).rowCount > 0;
+    return (await this.db.execute(`UPDATE ${NS}.effect SET outcome=$6 WHERE company_id=$1 AND effect_key=$2 AND owner=$3 AND at=$4::timestamptz AND generation=$5 AND outcome='may_send'`, [companyId, sendHoldKey(s), owner, at, generation, outcome])).rowCount > 0;
   }
 
   async audit(a: { id: string; companyId: string; at: string; agentId?: string | null; runId?: string | null; issueId?: string | null; action: string; target?: unknown; outcome: string; detail?: unknown }): Promise<void> {
@@ -346,17 +349,21 @@ export class Store {
 export interface PrHeadScope { org: string; projectId: string; repoId: string; prId: number; head: string }
 /** claimed: a local claim, nothing sent. may_send: a provider write may have reached Azure DevOps. applied / refused: known terminal outcomes that clear the hold. */
 export type SendHoldState = 'claimed' | 'may_send' | 'applied' | 'refused';
-export interface SendHold { state: SendHoldState; owner: string; at: string }
+/** The hold on one pull request head. `generation` is the claim-generation token that fences markSendMayOccur, recoverAbandonedClaim and recordSendOutcome. */
+export interface SendHold { state: SendHoldState; owner: string; at: string; generation: string }
 
 const SEND_HOLD_PREFIX = 'send-hold:';
 const CLEARED_HOLDS = ['applied', 'refused'] as const;
 
-/** The effect key of one exact pull request head. Two heads, or two pull requests, never share a key. */
+/** The effect key of one exact pull request head. Two heads, or two pull requests, never share a key.
+ * Uses JSON encoding for the scope tuple to avoid delimiter collisions. */
 export function sendHoldKey(s: PrHeadScope): string {
   if (!s.org || !s.projectId || !s.repoId) throw new TypeError('send hold needs an org, project and repository');
   if (!Number.isSafeInteger(s.prId) || s.prId <= 0) throw new TypeError('send hold needs a positive pull request id');
   if (!/^[0-9a-f]{40}$/i.test(s.head)) throw new TypeError('send hold needs a full commit id for the head');
-  return `${SEND_HOLD_PREFIX}${s.org.toLowerCase()}/${s.projectId.toLowerCase()}/${s.repoId.toLowerCase()}/${s.prId}@${s.head.toLowerCase()}`;
+  // JSON-encode the scope components to avoid delimiter collisions
+  const scope = JSON.stringify([s.org.toLowerCase(), s.projectId.toLowerCase(), s.repoId.toLowerCase(), s.prId]);
+  return `${SEND_HOLD_PREFIX}${scope}@${s.head.toLowerCase()}`;
 }
 
 export async function prsForBuild(db: Db, companyId: string, projectId: string, sourceBranch: string): Promise<Array<{ repoId: string; prId: number }>> {
