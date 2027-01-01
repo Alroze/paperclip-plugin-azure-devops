@@ -1,4 +1,4 @@
-import { homedir } from 'node:os';
+import { userInfo } from 'node:os';
 // A Host backed by a real throwaway Postgres (real SQL, real migration) and in-memory issues, for service-level scenario tests.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -12,18 +12,34 @@ import { SendRefused } from '../src/ado/client.ts';
 import type { ToolOut } from '../src/tools/common.ts';
 import { UnknownWriteOutcome } from '../src/write-outcome.ts';
 
-// Every statement the plugin sends is also checked by the REAL host guard (plugin-database.js) when the host install is present.
-const HOST_DB = process.env.PC_HOST_PLUGIN_DB ?? `${process.env.PC_HOST_NODE_MODULES ?? `${homedir()}/.paperclip/cli/current/node_modules`}/@paperclipai/server/dist/services/plugin-database.js`;
-const guard = await import(HOST_DB).catch(() => null) as null | { validatePluginRuntimeQuery(sql: string, ns: string, core: string[]): void; validatePluginRuntimeExecute(sql: string, ns: string): void };
+// Normal CI uses repo dependencies only. Set PC_REQUIRE_HOST_SQL_GUARD=1 to make a real
+// installed host guard mandatory; a supplied PC_HOST_PLUGIN_DB path is used verbatim.
+const requiredGuard = process.env.PC_REQUIRE_HOST_SQL_GUARD === '1';
+const hostGuardPath = process.env.PC_HOST_PLUGIN_DB ?? (() => {
+  if (process.env.PC_HOST_NODE_MODULES) return `${process.env.PC_HOST_NODE_MODULES}/@paperclipai/server/dist/services/plugin-database.js`;
+  // Prefer the actual user home from passwd, not OpenCode's service-home HOME.
+  return `${userInfo().homedir}/.paperclip/cli/current/node_modules/@paperclipai/server/dist/services/plugin-database.js`;
+})();
+type HostGuard = { validatePluginRuntimeQuery(sql: string, ns: string, core: string[]): void; validatePluginRuntimeExecute(sql: string, ns: string): void };
+let guard: HostGuard | null = null;
+try {
+  const loaded = await import(hostGuardPath) as Partial<HostGuard>;
+  if (typeof loaded.validatePluginRuntimeQuery === 'function' && typeof loaded.validatePluginRuntimeExecute === 'function') guard = loaded as HostGuard;
+} catch (error) {
+  if (requiredGuard) throw new Error(`REAL Paperclip SQL guard is unavailable: ${hostGuardPath}`, { cause: error });
+}
+if (!guard && requiredGuard) throw new Error(`REAL Paperclip SQL guard is unavailable or incompatible: ${hostGuardPath}`);
+console.log(guard ? `SQL guard: REAL host guard loaded from ${hostGuardPath}` : 'SQL guard: optional host guard not found; normal CI portability mode');
+export const hasRealHostGuard = (): boolean => guard !== null;
 function checkParams(sql: string, params: unknown[] = []): void {
   const seen = new Set<number>();
   for (const m of sql.matchAll(/\$(\d+)/g)) { const i = Number(m[1]); if (i < 1 || i > params.length) throw new Error(`placeholder ${i} has no parameter`); seen.add(i); }
   if (params.length && seen.size !== params.length) throw new Error(`${params.length} params but ${seen.size} referenced`);
   params.forEach((p, i) => { if (p === undefined) throw new Error(`param ${i + 1} is undefined`); });
 }
-export const guarded = (pg: Db): Db => (!guard ? pg : {
-  query: async (sql, params) => { guard.validatePluginRuntimeQuery(sql, NS, ['issues', 'agents', 'projects', 'heartbeat_runs']); checkParams(sql, params); return pg.query(sql, params); },
-  execute: async (sql, params) => { guard.validatePluginRuntimeExecute(sql, NS); checkParams(sql, params); return pg.execute(sql, params); },
+export const guarded = (pg: Db): Db => ({
+  query: async (sql, params) => { guard?.validatePluginRuntimeQuery(sql, NS, ['issues', 'agents', 'projects', 'heartbeat_runs']); checkParams(sql, params); return pg.query(sql, params); },
+  execute: async (sql, params) => { guard?.validatePluginRuntimeExecute(sql, NS); checkParams(sql, params); return pg.execute(sql, params); },
 });
 
 export const COMPANY = '11111111-1111-4111-8111-aaaaaaaaaaaa';
@@ -68,6 +84,7 @@ export async function makeHarness(fake: FakeAdo, configOver: Record<string, unkn
   await pg.query(readFileSync(new URL('../migrations/009_effect_owner_outcome.sql', import.meta.url), 'utf8'));
   await pg.query(readFileSync(new URL('../migrations/010_pr_author.sql', import.meta.url), 'utf8'));
   for (let i = 0; i < 2; i++) await pg.query(readFileSync(new URL('../migrations/011_build_view.sql', import.meta.url), 'utf8'));
+  await pg.query(readFileSync(new URL('../migrations/012_send_hold_generation.sql', import.meta.url), 'utf8'));
   const now = { t: Date.parse('2026-10-25T10:00:00Z') };
   const issues = new Map<string, TestIssue>();
   const interactions = new Map<string, InteractionState & { issueId: string; prompt: string }>();
